@@ -6,7 +6,7 @@ from uc.dtype import dtypes
 from uc.errors import AssertFailure
 from uc.linearize import (
   AccumStmt, AllocStmt, AssertCloseStmt, AssertStmt, ComputeStmt, CopyStmt,
-  Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, StoreStmt,
+  Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt, ZeroStmt,
 )
 from uc.symbolic import exec_alu, exec_cast
 from uc.uop import Ops, UOp
@@ -48,7 +48,15 @@ def _exec_stmts(stmts: list, bufs: dict[int, np.ndarray], vals: dict[UOp, object
     elif isinstance(st, StoreStmt):
       idx = int(get_val(st.idx))
       v = get_val(st.val)
-      bufs[st.alloc.id][idx] = st.alloc.dtype.np(v)
+      np_t = np.uint16 if st.alloc.dtype == dtypes.bf16 else st.alloc.dtype.np
+      bufs[st.alloc.id][idx] = np_t(v)
+    elif isinstance(st, ZeroStmt):
+      bufs[st.alloc.id].fill(0)
+    elif isinstance(st, ScatterAddStmt):
+      idx = int(get_val(st.idx))
+      v = get_val(st.val)
+      np_t = np.uint16 if st.alloc.dtype == dtypes.bf16 else st.alloc.dtype.np
+      bufs[st.alloc.id][idx] = np_t(bufs[st.alloc.id][idx] + np_t(v))
     elif isinstance(st, ComputeStmt):
       u = st.out
       if u.op is Ops.CAST:

@@ -104,24 +104,91 @@ def exec_alu(op: Ops, dtype: DType, args: tuple):
       if op is Ops.CMPEQ: return bool(a == b)
       if op is Ops.CMPNE: return bool(a != b)
 
+  if dtype == dtypes.f16:
+    with np.errstate(all="ignore"):
+      a = np.float16(args[0])
+      if op is Ops.NEG: return float(np.float16(-a))
+      if op is Ops.SQRT: return float(np.float16(np.sqrt(a)))
+      if op is Ops.EXP2: return float(np.float16(np.exp2(a)))
+      if op is Ops.LOG2: return float(np.float16(np.log2(a)))
+      if op is Ops.SIN: return float(np.float16(np.sin(a)))
+      if op is Ops.RECIP: return float(np.float16(np.reciprocal(a)))
+      b = np.float16(args[1])
+      if op is Ops.ADD: return float(np.float16(a + b))
+      if op is Ops.SUB: return float(np.float16(a - b))
+      if op is Ops.MUL: return float(np.float16(a * b))
+      if op is Ops.DIV: return float(np.float16(a / b))
+      if op is Ops.MAX: return float(np.float16(np.maximum(a, b)))
+      if op is Ops.MIN: return float(np.float16(np.minimum(a, b)))
+      if op is Ops.CMPLT: return bool(a < b)
+      if op is Ops.CMPEQ: return bool(a == b)
+      if op is Ops.CMPNE: return bool(a != b)
+
+  if dtype.is_int and dtype.np is not None:
+    nt = dtype.np
+    with np.errstate(all="ignore"):
+      a = nt(args[0])
+      if op is Ops.NEG: return (-a).item()
+      b = nt(args[1])
+      if op is Ops.ADD: return (a + b).item()
+      if op is Ops.SUB: return (a - b).item()
+      if op is Ops.MUL: return (a * b).item()
+      if op is Ops.DIV:
+        if int(b) == 0: raise CompileError("integer division by zero")
+        return nt(int(abs(int(a)) // abs(int(b))) * (-1 if (int(a) < 0) ^ (int(b) < 0) else 1)).item()
+      if op is Ops.MOD:
+        if int(b) == 0: raise CompileError("integer modulo by zero")
+        q = (abs(int(a)) // abs(int(b))) * (-1 if (int(a) < 0) ^ (int(b) < 0) else 1)
+        return nt(int(a) - q * int(b)).item()
+      if op is Ops.MAX: return (a if a >= b else b).item()
+      if op is Ops.MIN: return (a if a <= b else b).item()
+      if op is Ops.CMPLT: return bool(a < b)
+      if op is Ops.CMPEQ: return bool(a == b)
+      if op is Ops.CMPNE: return bool(a != b)
+      if op is Ops.AND: return (a & b).item()
+      if op is Ops.OR: return (a | b).item()
+      if op is Ops.XOR: return (a ^ b).item()
+      if op is Ops.SHL: return (a << b).item()
+      if op is Ops.SHR: return (a >> b).item()
+
   raise CompileError(f"unsupported ALU op {op.name} on {dtype}")
+
+
+def bf16_to_f32(v: int) -> float:
+  return float(np.uint32(int(v) << 16).view(np.float32))
+
+
+def f32_to_bf16(v: float) -> int:
+  bits = int(np.float32(v).view(np.uint32))
+  # Round to nearest even
+  rb = bits + 0x7FFF + ((bits >> 16) & 1)
+  return (rb >> 16) & 0xFFFF
 
 
 def exec_cast(src_dtype: DType, dst_dtype: DType, val):
   """Single source of truth for scalar cast semantics."""
   if dst_dtype == src_dtype:
     return val
+  if src_dtype == dtypes.bf16:
+    f = bf16_to_f32(val)
+    return exec_cast(dtypes.f32, dst_dtype, f)
+  if dst_dtype == dtypes.bf16:
+    f = exec_cast(src_dtype, dtypes.f32, val)
+    return f32_to_bf16(f)
   if dst_dtype == dtypes.bool:
     return bool(val != 0)
   if src_dtype == dtypes.bool:
     if dst_dtype == dtypes.i32: return 1 if val else 0
     if dst_dtype == dtypes.f32: return 1.0 if val else 0.0
+    if dst_dtype == dtypes.f16: return float(np.float16(1.0 if val else 0.0))
     return dst_dtype.np(1 if val else 0).item()
-  if src_dtype == dtypes.f32 and dst_dtype == dtypes.i32:
+  if src_dtype.is_float and dst_dtype.is_int:
     with np.errstate(all="ignore"):
-      return int(np.trunc(np.float32(val)).astype(np.int32))
+      return dst_dtype.np(np.trunc(src_dtype.np(val))).item()
   if dst_dtype == dtypes.f32:
     return float(np.float32(val))
+  if dst_dtype == dtypes.f16:
+    return float(np.float16(val))
   if dst_dtype == dtypes.i32:
     return wrap_i32(int(val))
   return dst_dtype.np(val).item()

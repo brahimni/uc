@@ -17,7 +17,7 @@ from uc.dtype import DType, dtypes
 from uc.errors import CompileError
 from uc.linearize import (
   AccumStmt, AllocStmt, AssertCloseStmt, AssertStmt, ComputeStmt, CopyStmt,
-  Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, StoreStmt,
+  Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt, ZeroStmt,
 )
 from uc.symbolic import I32_MIN
 from uc.uop import Ops, UOp
@@ -56,11 +56,30 @@ static inline bool uc_isclose(float a, float b, float atol, float rtol) {
   if (isinf(a) && isinf(b)) return (signbit(a) == signbit(b));
   return fabsf(a - b) <= atol + rtol * fabsf(b);
 }
+static inline float uc_bf16_to_f32(uint16_t b) {
+  uint32_t u = ((uint32_t)b) << 16;
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+static inline uint16_t uc_f32_to_bf16(float f) {
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  uint32_t rb = u + 0x7FFFu + ((u >> 16) & 1u);
+  return (uint16_t)(rb >> 16);
+}
 """
 
 
 def _ctype(dt: DType) -> str:
   if dt == dtypes.i32: return "int32_t"
+  if dt == dtypes.i64: return "int64_t"
+  if dt == dtypes.u32: return "uint32_t"
+  if dt == dtypes.u16: return "uint16_t"
+  if dt == dtypes.bf16: return "uint16_t"
+  if dt == dtypes.u8: return "uint8_t"
+  if dt == dtypes.i8: return "int8_t"
+  if dt == dtypes.f16: return "_Float16"
   if dt == dtypes.f32: return "float"
   if dt == dtypes.bool: return "bool"
   return dt.cname
@@ -74,6 +93,20 @@ def _c_const(dt: DType, val) -> str:
     if iv == I32_MIN:
       return "(-2147483647 - 1)"
     return f"{iv}"
+  if dt == dtypes.i64:
+    iv = int(val)
+    if iv == -(1 << 63):
+      return "(-9223372036854775807LL - 1)"
+    return f"{iv}LL"
+  if dt in (dtypes.u8, dtypes.u16, dtypes.bf16, dtypes.u32):
+    return f"{int(val)}u"
+  if dt == dtypes.i8:
+    return f"(int8_t){int(val)}"
+  if dt == dtypes.f16:
+    fv = float(val)
+    if math.isnan(fv): return "(_Float16)NAN"
+    if math.isinf(fv): return "(_Float16)(-INFINITY)" if fv < 0 else "(_Float16)INFINITY"
+    return f"(_Float16){fv.hex()}f"
   if dt == dtypes.f32:
     fv = float(val)
     if math.isnan(fv):
@@ -89,10 +122,17 @@ def _c_expr(u: UOp, ref) -> str:
   if op is Ops.CAST:
     sdt, ddt = u.src[0].dtype, u.dtype
     x = ref(u.src[0])
+    if sdt == dtypes.bf16:
+      xf = f"uc_bf16_to_f32({x})"
+      if ddt == dtypes.f32: return xf
+      if ddt == dtypes.bool: return f"(({xf}) != 0.0f)"
+      return f"(({_ctype(ddt)})({xf}))"
+    if ddt == dtypes.bf16:
+      return f"uc_f32_to_bf16((float)({x}))"
     if ddt == dtypes.bool:
       return f"(({x}) != 0)"
-    if sdt == dtypes.f32 and ddt == dtypes.i32:
-      return f"((int32_t)({x}))"
+    if sdt.is_float and ddt.is_int:
+      return f"(({_ctype(ddt)})({x}))"
     return f"(({_ctype(ddt)})({x}))"
   if op is Ops.WHERE:
     return f"(({ref(u.src[0])}) ? ({ref(u.src[1])}) : ({ref(u.src[2])}))"
@@ -113,20 +153,26 @@ def _c_expr(u: UOp, ref) -> str:
     if op is Ops.MUL: return f"(({a}) * ({b}))"
     if op is Ops.DIV:
       return f"uc_idiv({a}, {b})" if dt == dtypes.i32 else f"(({a}) / ({b}))"
-    if op is Ops.MOD: return f"uc_imod({a}, {b})"
+    if op is Ops.MOD: return f"uc_imod({a}, {b})" if dt == dtypes.i32 else f"(({a}) % ({b}))"
     if op is Ops.MAX:
-      return f"uc_imax({a}, {b})" if dt == dtypes.i32 else f"uc_fmaxf({a}, {b})"
+      if dt == dtypes.i32: return f"uc_imax({a}, {b})"
+      if dt.is_int: return f"(({a}) >= ({b}) ? ({a}) : ({b}))"
+      if dt == dtypes.f16: return f"(_Float16)uc_fmaxf((float)({a}), (float)({b}))"
+      return f"uc_fmaxf({a}, {b})"
     if op is Ops.MIN:
-      return f"uc_imin({a}, {b})" if dt == dtypes.i32 else f"uc_fminf({a}, {b})"
+      if dt == dtypes.i32: return f"uc_imin({a}, {b})"
+      if dt.is_int: return f"(({a}) <= ({b}) ? ({a}) : ({b}))"
+      if dt == dtypes.f16: return f"(_Float16)uc_fminf((float)({a}), (float)({b}))"
+      return f"uc_fminf({a}, {b})"
     if op is Ops.CMPLT: return f"(({a}) < ({b}))"
     if op is Ops.CMPEQ: return f"(({a}) == ({b}))"
     if op is Ops.CMPNE: return f"(({a}) != ({b}))"
     if op is Ops.AND:
-      return f"(({a}) & ({b}))" if dt == dtypes.i32 else f"(({a}) && ({b}))"
+      return f"(({a}) & ({b}))" if dt.is_int else f"(({a}) && ({b}))"
     if op is Ops.OR:
-      return f"(({a}) | ({b}))" if dt == dtypes.i32 else f"(({a}) || ({b}))"
+      return f"(({a}) | ({b}))" if dt.is_int else f"(({a}) || ({b}))"
     if op is Ops.XOR:
-      return f"(({a}) ^ ({b}))" if dt == dtypes.i32 else f"(({a}) != ({b}))"
+      return f"(({a}) ^ ({b}))" if dt.is_int else f"(({a}) != ({b}))"
     if op is Ops.SHL: return f"uc_shl({a}, {b})"
     if op is Ops.SHR: return f"(({a}) >> ({b}))"
   raise CompileError(f"cannot render C op {op.name} on {dt}")
@@ -164,6 +210,11 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
       body_lines.append(f"{indent}{ct} {get_name(st.out)} = {buf_name[st.alloc.id]}[{ref(st.idx)}];")
     elif isinstance(st, StoreStmt):
       body_lines.append(f"{indent}{buf_name[st.alloc.id]}[{ref(st.idx)}] = {ref(st.val)};")
+    elif isinstance(st, ZeroStmt):
+      ct = _ctype(st.alloc.dtype)
+      body_lines.append(f"{indent}memset({buf_name[st.alloc.id]}, 0, {st.alloc.size} * sizeof({ct}));")
+    elif isinstance(st, ScatterAddStmt):
+      body_lines.append(f"{indent}{buf_name[st.alloc.id]}[{ref(st.idx)}] += {ref(st.val)};")
     elif isinstance(st, ComputeStmt):
       ct = _ctype(st.out.dtype)
       body_lines.append(f"{indent}{ct} {get_name(st.out)} = {_c_expr(st.out, ref)};")
@@ -185,11 +236,15 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
       elif st.rop == "mul":
         body_lines.append(f"{indent}{an} = {an} * ({vn});")
       elif st.rop == "max":
-        fn = "uc_imax" if dt == dtypes.i32 else "uc_fmaxf"
-        body_lines.append(f"{indent}{an} = {fn}({an}, {vn});")
+        if dt == dtypes.i32: body_lines.append(f"{indent}{an} = uc_imax({an}, {vn});")
+        elif dt.is_int: body_lines.append(f"{indent}{an} = ({an} >= ({vn}) ? {an} : ({vn}));")
+        elif dt == dtypes.f16: body_lines.append(f"{indent}{an} = (_Float16)uc_fmaxf((float){an}, (float)({vn}));")
+        else: body_lines.append(f"{indent}{an} = uc_fmaxf({an}, {vn});")
       else:
-        fn = "uc_imin" if dt == dtypes.i32 else "uc_fminf"
-        body_lines.append(f"{indent}{an} = {fn}({an}, {vn});")
+        if dt == dtypes.i32: body_lines.append(f"{indent}{an} = uc_imin({an}, {vn});")
+        elif dt.is_int: body_lines.append(f"{indent}{an} = ({an} <= ({vn}) ? {an} : ({vn}));")
+        elif dt == dtypes.f16: body_lines.append(f"{indent}{an} = (_Float16)uc_fminf((float){an}, (float)({vn}));")
+        else: body_lines.append(f"{indent}{an} = uc_fminf({an}, {vn});")
     elif isinstance(st, AssertStmt):
       if len(st.args) == 1:
         cond = ref(st.args[0])

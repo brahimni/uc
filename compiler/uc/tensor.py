@@ -1,0 +1,851 @@
+"""Week 6: Lazy PyTorch-flavoured Tensor front end (docs/tensor-api.md).
+
+Every method builds Stage 1 UOps; nothing runs until `.realize()`, `.numpy()`, `.item()`, or `.tolist()`.
+"""
+from __future__ import annotations
+from contextlib import contextmanager
+import math
+import os
+import numpy as np
+from uc.autodiff import backward as _backward
+from uc.dtype import DType, dtypes
+from uc.errors import CompileError
+from uc.parse import shape_of
+from uc.schedule import Buffer, make_leaf_uop, np_storage_dtype, normalize_device, realize_uops
+from uc.uop import Ops, UOp
+
+_rng = np.random.default_rng(0)
+
+
+def _broadcast_shape(s1: tuple[int, ...], s2: tuple[int, ...]) -> tuple[int, ...]:
+  r = max(len(s1), len(s2))
+  a = (1,) * (r - len(s1)) + s1
+  b = (1,) * (r - len(s2)) + s2
+  out = []
+  for x, y in zip(a, b):
+    if x == y:
+      out.append(x)
+    elif x == 1:
+      out.append(y)
+    elif y == 1:
+      out.append(x)
+    else:
+      raise ValueError(f"cannot broadcast shapes {s1} and {s2}")
+  return tuple(out)
+
+
+def _normalize_axes(axis, ndim: int) -> tuple[int, ...]:
+  if axis is None:
+    return tuple(range(ndim))
+  if isinstance(axis, int):
+    a = axis + ndim if axis < 0 else axis
+    if not 0 <= a < ndim:
+      raise ValueError(f"axis {axis} out of range for ndim={ndim}")
+    return (a,)
+  out = []
+  for ax in axis:
+    a = ax + ndim if ax < 0 else ax
+    if not 0 <= a < ndim:
+      raise ValueError(f"axis {ax} out of range for ndim={ndim}")
+    out.append(a)
+  return tuple(sorted(set(out)))
+
+
+def _infer_dtype_from_data(data) -> DType:
+  if isinstance(data, np.ndarray):
+    return dtypes.from_np(data.dtype)
+  if isinstance(data, bool):
+    return dtypes.bool
+  if isinstance(data, int):
+    return dtypes.i32
+  if isinstance(data, float):
+    return dtypes.f32
+  arr = np.asarray(data)
+  if arr.dtype == np.int64:
+    return dtypes.i32
+  if arr.dtype == np.float64:
+    return dtypes.f32
+  return dtypes.from_np(arr.dtype)
+
+
+def _uop_expand_to(u: UOp, target: tuple[int, ...]) -> UOp:
+  xs = shape_of(u)
+  if xs == target:
+    return u
+  if xs == ():
+    return UOp(Ops.EXPAND, u.dtype, (u,), target)
+  if len(xs) < len(target):
+    u = UOp(Ops.RESHAPE, u.dtype, (u,), (1,) * (len(target) - len(xs)) + xs)
+    xs = shape_of(u)
+  if xs == target:
+    return u
+  return UOp(Ops.EXPAND, u.dtype, (u,), target)
+
+
+class Tensor:
+  training: bool = False
+  _grad_enabled: bool = True
+  __hash__ = object.__hash__
+
+  def __init__(self, data, dtype: DType | None = None, device: str | None = None, requires_grad: bool = False):
+    if isinstance(data, Tensor):
+      t = data if dtype is None or data.dtype == dtype else data.cast(dtype)
+      if device is not None and normalize_device(device) != normalize_device(t._device):
+        t = t.to(device)
+      self._uop = t._uop
+      self._buf = t._buf
+      self._live_bufs = t._live_bufs
+      self._device = device if device is not None else t._device
+      self._parents = ()
+      self.requires_grad = bool(requires_grad)
+      self.grad = None
+      return
+
+    dev = device or os.environ.get("UC_DEVICE") or "CPU"
+    if dtype is None:
+      dtype = _infer_dtype_from_data(data)
+    st_dt = np_storage_dtype(dtype)
+    arr = np.asarray(data, dtype=st_dt)
+    buf = Buffer.from_numpy(arr, dtype, dev)
+    self._uop = make_leaf_uop(buf, tuple(arr.shape))
+    self._buf: Buffer | None = buf
+    self._live_bufs: frozenset[Buffer] = frozenset((buf,))
+    self._device: str = dev
+    self._parents: tuple[Tensor, ...] = ()
+    self.requires_grad: bool = bool(requires_grad)
+    self.grad: Tensor | None = None
+
+  @classmethod
+  def _from_uop(cls, uop: UOp, parents: tuple[Tensor, ...], device: str) -> Tensor:
+    self = object.__new__(cls)
+    self._uop = uop
+    self._buf = None
+    live: set[Buffer] = set()
+    for p in parents:
+      if p._buf is not None:
+        live.add(p._buf)
+      live.update(p._live_bufs)
+    self._live_bufs = frozenset(live)
+    self._device = device
+    need_grad = cls._grad_enabled and any(p.requires_grad for p in parents)
+    self._parents = parents if need_grad else ()
+    self.requires_grad = need_grad
+    self.grad = None
+    return self
+
+  @classmethod
+  def _from_buf(cls, buf: Buffer, shape: tuple[int, ...], device: str, requires_grad: bool = False) -> Tensor:
+    self = object.__new__(cls)
+    self._uop = make_leaf_uop(buf, tuple(shape))
+    self._buf = buf
+    self._live_bufs = frozenset((buf,))
+    self._device = device
+    self._parents = ()
+    self.requires_grad = bool(requires_grad)
+    self.grad = None
+    return self
+
+  # ------------------------------------------------------------------ context / seed
+  @classmethod
+  @contextmanager
+  def no_grad(cls):
+    prev = cls._grad_enabled
+    cls._grad_enabled = False
+    try:
+      yield
+    finally:
+      cls._grad_enabled = prev
+
+  @staticmethod
+  def manual_seed(seed: int) -> None:
+    global _rng
+    _rng = np.random.default_rng(int(seed))
+
+  # ------------------------------------------------------------------ creation
+  @classmethod
+  def zeros(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    return cls(np.zeros(shape, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+
+  @classmethod
+  def ones(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    return cls(np.ones(shape, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+
+  @classmethod
+  def full(cls, shape, value, dtype: DType | None = None, device: str | None = None, requires_grad: bool = False) -> Tensor:
+    if dtype is None:
+      dtype = _infer_dtype_from_data(value)
+    return cls(np.full(shape, value, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+
+  @classmethod
+  def empty(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    return cls(np.zeros(shape, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+
+  @classmethod
+  def arange(cls, start, stop=None, step=1, dtype: DType | None = None, device: str | None = None) -> Tensor:
+    if stop is None:
+      start, stop = 0, start
+    if dtype is None:
+      dtype = dtypes.i32 if all(isinstance(x, int) for x in (start, stop, step)) else dtypes.f32
+    return cls(np.arange(start, stop, step, dtype=dtype.np), dtype=dtype, device=device)
+
+  @classmethod
+  def eye(cls, n: int, dtype: DType = dtypes.f32, device: str | None = None) -> Tensor:
+    return cls(np.eye(n, dtype=dtype.np), dtype=dtype, device=device)
+
+  @classmethod
+  def rand(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    return cls(_rng.random(shape, dtype=np.float32), dtype=dtype, device=device, requires_grad=requires_grad)
+
+  @classmethod
+  def randn(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    return cls(_rng.standard_normal(shape, dtype=np.float32), dtype=dtype, device=device, requires_grad=requires_grad)
+
+  @classmethod
+  def uniform(cls, *shape, low: float = 0.0, high: float = 1.0, dtype: DType = dtypes.f32,
+              device: str | None = None, requires_grad: bool = False) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    arr = _rng.uniform(low, high, shape).astype(np.float32)
+    return cls(arr, dtype=dtype, device=device, requires_grad=requires_grad)
+
+  # ------------------------------------------------------------------ properties
+  @property
+  def shape(self) -> tuple[int, ...]:
+    return shape_of(self._uop)
+
+  @property
+  def dtype(self) -> DType:
+    return self._uop.dtype
+
+  @property
+  def device(self) -> str:
+    return self._device
+
+  @property
+  def ndim(self) -> int:
+    return len(self.shape)
+
+  @property
+  def T(self) -> Tensor:
+    return self.transpose()
+
+  def numel(self) -> int:
+    return math.prod(self.shape)
+
+  def realize(self) -> Tensor:
+    if self._buf is not None:
+      return self
+    res = realize_uops([self._uop], device=self._device)
+    buf = res[self._uop]
+    self._uop = make_leaf_uop(buf, self.shape)
+    self._buf = buf
+    self._live_bufs = frozenset((buf,))
+    return self
+
+  def numpy(self) -> np.ndarray:
+    self.realize()
+    assert self._buf is not None
+    arr = self._buf.data[:max(0, self.numel())] if self.numel() == 0 else self._buf.data
+    out = arr.reshape(self.shape).copy()
+    if self.dtype == dtypes.bf16:
+      return (out.astype(np.uint32) << 16).view(np.float32)
+    return out
+
+  def item(self):
+    if self.numel() != 1:
+      raise ValueError(f"item() requires 1 element, got shape {self.shape}")
+    return self.numpy().reshape(()).item()
+
+  def tolist(self):
+    return self.numpy().tolist()
+
+  def to(self, device: str) -> Tensor:
+    if normalize_device(device) == normalize_device(self._device):
+      return self
+    arr = self.numpy()
+    return Tensor(arr, dtype=self.dtype, device=device, requires_grad=self.requires_grad)
+
+  def cast(self, dtype: DType) -> Tensor:
+    if self.dtype == dtype:
+      return self
+    return Tensor._from_uop(UOp(Ops.CAST, dtype, (self._uop,)), (self,), self._device)
+
+  def contiguous(self) -> Tensor:
+    return Tensor._from_uop(UOp(Ops.CONTIGUOUS, self.dtype, (self._uop,)), (self,), self._device)
+
+  def detach(self) -> Tensor:
+    t = Tensor._from_uop(UOp(Ops.DETACH, self.dtype, (self._uop,)), (), self._device)
+    t.requires_grad = False
+    t._parents = ()
+    t._live_bufs = self._live_bufs
+    t._buf = self._buf
+    return t
+
+  def assign(self, other) -> Tensor:
+    """Versioned in-place overwrite: previously built lazy graphs keep seeing the old Buffer."""
+    other_t = other if isinstance(other, Tensor) else Tensor(other, dtype=self.dtype, device=self._device)
+    if other_t.shape != self.shape:
+      raise ValueError(f"assign shape mismatch: {self.shape} vs {other_t.shape}")
+    if other_t.dtype != self.dtype:
+      raise ValueError(f"assign dtype mismatch: {self.dtype} vs {other_t.dtype}")
+    other_t.realize()
+    assert other_t._buf is not None
+    # Point self at the new Buffer; existing lazy tensors keep their strong ref to the old Buffer
+    self._buf = other_t._buf
+    self._uop = make_leaf_uop(other_t._buf, self.shape)
+    self._live_bufs = frozenset((other_t._buf,))
+    self._parents = ()
+    return self
+
+  def uir(self) -> str:
+    return self._uop.render()
+
+  def backward(self) -> None:
+    _backward(self)
+
+  # ------------------------------------------------------------------ coercion & broadcast helpers
+  def _coerce(self, other) -> Tensor:
+    if isinstance(other, Tensor):
+      return other
+    if isinstance(other, bool):
+      return Tensor._from_uop(UOp.const(dtypes.bool, other), (), self._device)
+    if isinstance(other, (int, float, np.integer, np.floating)):
+      dt = self.dtype if self.dtype.is_float or isinstance(other, (float, np.floating)) else dtypes.i32
+      if dt == dtypes.bf16:
+        dt = dtypes.f32
+      return Tensor._from_uop(UOp.const(dt, other), (), self._device)
+    return Tensor(other, device=self._device)
+
+  def _broadcast_to(self, target: tuple[int, ...]) -> Tensor:
+    """Broadcast self to target shape using Tensor ops so autograd tracks EXPAND/RESHAPE 1-to-1."""
+    if self.shape == target:
+      return self
+    if self.shape == ():
+      return Tensor._from_uop(UOp(Ops.EXPAND, self.dtype, (self._uop,), target), (self,), self._device)
+    cur = self
+    if cur.ndim < len(target):
+      cur = cur.reshape(*((1,) * (len(target) - cur.ndim) + cur.shape))
+    return cur.expand(*target)
+
+  def _binop(self, other, op: Ops, out_dt: DType | None = None, reverse: bool = False) -> Tensor:
+    o = self._coerce(other)
+    a, b = (o, self) if reverse else (self, o)
+    if a.dtype != b.dtype:
+      raise CompileError(f"{op.name}: dtype mismatch {a.dtype} vs {b.dtype}")
+    out_s = _broadcast_shape(a.shape, b.shape)
+    ab = a._broadcast_to(out_s)
+    bb = b._broadcast_to(out_s)
+    dt = out_dt if out_dt is not None else a.dtype
+    return Tensor._from_uop(UOp(op, dt, (ab._uop, bb._uop)), (ab, bb), self._device)
+
+  def _unary(self, op: Ops) -> Tensor:
+    return Tensor._from_uop(UOp(op, self.dtype, (self._uop,)), (self,), self._device)
+
+  # ------------------------------------------------------------------ elementwise
+  def __add__(self, other): return self._binop(other, Ops.ADD)
+  def __radd__(self, other): return self._binop(other, Ops.ADD, reverse=True)
+  def __sub__(self, other): return self._binop(other, Ops.SUB)
+  def __rsub__(self, other): return self._binop(other, Ops.SUB, reverse=True)
+  def __mul__(self, other): return self._binop(other, Ops.MUL)
+  def __rmul__(self, other): return self._binop(other, Ops.MUL, reverse=True)
+
+  def __truediv__(self, other):
+    o = self._coerce(other)
+    if not self.dtype.is_float or not o.dtype.is_float:
+      raise TypeError(f"true division requires float tensors, got {self.dtype} / {o.dtype}")
+    return self._binop(o, Ops.DIV)
+
+  def __rtruediv__(self, other):
+    o = self._coerce(other)
+    if not self.dtype.is_float or not o.dtype.is_float:
+      raise TypeError(f"true division requires float tensors, got {o.dtype} / {self.dtype}")
+    return self._binop(o, Ops.DIV, reverse=True)
+
+  def __mod__(self, other): return self._binop(other, Ops.MOD)
+  def __rmod__(self, other): return self._binop(other, Ops.MOD, reverse=True)
+  def __neg__(self): return self._unary(Ops.NEG)
+  def neg(self): return self._unary(Ops.NEG)
+
+  def __pow__(self, k):
+    if isinstance(k, int) and not isinstance(k, bool):
+      if k == 0:
+        return Tensor.ones(*self.shape, dtype=self.dtype, device=self._device)
+      if k == 1:
+        return self
+      if k < 0:
+        return self.reciprocal() ** (-k)
+      # Binary exponentiation preserves negative bases cleanly!
+      res = None
+      base = self
+      n = k
+      while n > 0:
+        if n & 1:
+          res = base if res is None else res * base
+        n >>= 1
+        if n > 0:
+          base = base * base
+      return res
+    return (self.log() * float(k)).exp()
+
+  def maximum(self, other): return self._binop(other, Ops.MAX)
+  def minimum(self, other): return self._binop(other, Ops.MIN)
+
+  def __lt__(self, other): return self._binop(other, Ops.CMPLT, out_dt=dtypes.bool)
+  def __gt__(self, other): return self._binop(other, Ops.CMPLT, out_dt=dtypes.bool, reverse=True)
+  def __le__(self, other): return (self > other).logical_not()
+  def __ge__(self, other): return (self < other).logical_not()
+  def __eq__(self, other): return self._binop(other, Ops.CMPEQ, out_dt=dtypes.bool)
+  def __ne__(self, other): return self._binop(other, Ops.CMPNE, out_dt=dtypes.bool)
+
+  def logical_not(self): return self._unary(Ops.NOT)
+
+  def where(self, a, b) -> Tensor:
+    if isinstance(a, Tensor):
+      ta = a
+      tb = a._coerce(b)
+    elif isinstance(b, Tensor):
+      tb = b
+      ta = b._coerce(a)
+    else:
+      dt = _infer_dtype_from_data(a) if not (isinstance(b, (float, np.floating)) and not isinstance(a, (float, np.floating))) else _infer_dtype_from_data(b)
+      ta = Tensor._from_uop(UOp.const(dt, a), (), self._device)
+      tb = Tensor._from_uop(UOp.const(dt, b), (), self._device)
+    if ta.dtype != tb.dtype:
+      raise CompileError(f"where: dtype mismatch {ta.dtype} vs {tb.dtype}")
+    out_s = _broadcast_shape(_broadcast_shape(self.shape, ta.shape), tb.shape)
+    cb = self._broadcast_to(out_s)
+    ab = ta._broadcast_to(out_s)
+    bb = tb._broadcast_to(out_s)
+    return Tensor._from_uop(UOp(Ops.WHERE, ta.dtype, (cb._uop, ab._uop, bb._uop)), (cb, ab, bb), self._device)
+
+  def exp2(self): return self._unary(Ops.EXP2)
+  def log2(self): return self._unary(Ops.LOG2)
+  def sqrt(self): return self._unary(Ops.SQRT)
+  def sin(self): return self._unary(Ops.SIN)
+  def reciprocal(self): return self._unary(Ops.RECIP)
+  def exp(self): return (self * (1.0 / math.log(2.0))).exp2()
+  def log(self): return self.log2() * math.log(2.0)
+  def rsqrt(self): return self.sqrt().reciprocal()
+  def cos(self): return (self + (math.pi / 2.0)).sin()
+  def abs(self): return (self < 0.0).where(-self, self) if self.dtype.is_float else (self < 0).where(-self, self)
+  def relu(self): return (self > (0.0 if self.dtype.is_float else 0)).where(self, 0.0 if self.dtype.is_float else 0)
+  def sigmoid(self): return (1.0 + (-self).exp()).reciprocal()
+  def tanh(self):
+    e2x = (2.0 * self).exp()
+    return (e2x - 1.0) / (e2x + 1.0)
+  def silu(self): return self * self.sigmoid()
+  def gelu(self):
+    # tanh approximation (GPT-2)
+    c = math.sqrt(2.0 / math.pi)
+    return 0.5 * self * (1.0 + (c * (self + 0.044715 * (self ** 3))).tanh())
+  def clip(self, lo, hi): return self.maximum(lo).minimum(hi)
+
+  # ------------------------------------------------------------------ reductions
+  def _reduce(self, rop: str, axis=None, keepdim: bool = False) -> Tensor:
+    axes = _normalize_axes(axis, self.ndim)
+    if not axes:
+      return self
+    out = Tensor._from_uop(UOp(Ops.REDUCE, self.dtype, (self._uop,), (rop, axes)), (self,), self._device)
+    if keepdim:
+      aset = set(axes)
+      ks = tuple(1 if i in aset else d for i, d in enumerate(self.shape))
+      out = out.reshape(ks)
+    return out
+
+  def sum(self, axis=None, keepdim: bool = False) -> Tensor: return self._reduce("add", axis, keepdim)
+  def max(self, axis=None, keepdim: bool = False) -> Tensor: return self._reduce("max", axis, keepdim)
+  def min(self, axis=None, keepdim: bool = False) -> Tensor: return self._reduce("min", axis, keepdim)
+
+  def mean(self, axis=None, keepdim: bool = False) -> Tensor:
+    axes = _normalize_axes(axis, self.ndim)
+    n = math.prod(self.shape[a] for a in axes)
+    return self._reduce("add", axis, keepdim) / float(n)
+
+  def var(self, axis=None, keepdim: bool = False) -> Tensor:
+    m = self.mean(axis=axis, keepdim=True)
+    d = self - m
+    return (d * d).mean(axis=axis, keepdim=keepdim)
+
+  def argmax(self, axis: int = -1) -> Tensor:
+    a = axis + self.ndim if axis < 0 else axis
+    d = self.shape[a]
+    m = self.max(axis=a, keepdim=True)
+    is_max = (self == m)
+    idx_shape = tuple(d if i == a else 1 for i in range(self.ndim))
+    idxs = Tensor.arange(d, dtype=dtypes.i32, device=self._device).reshape(idx_shape).expand(self.shape)
+    big = Tensor.full(self.shape, d, dtype=dtypes.i32, device=self._device)
+    return is_max.where(idxs, big).min(axis=a)
+
+  def logsumexp(self, axis: int = -1) -> Tensor:
+    m = self.max(axis=axis, keepdim=True)
+    return m.squeeze(axis) + (self - m).exp().sum(axis=axis).log()
+
+  def softmax(self, axis: int = -1) -> Tensor:
+    m = self.max(axis=axis, keepdim=True)
+    e = (self - m).exp()
+    return e / e.sum(axis=axis, keepdim=True)
+
+  def log_softmax(self, axis: int = -1) -> Tensor:
+    m = self.max(axis=axis, keepdim=True)
+    shifted = self - m
+    return shifted - shifted.exp().sum(axis=axis, keepdim=True).log()
+
+  # ------------------------------------------------------------------ movement ops
+  def reshape(self, *shape) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    total = self.numel()
+    neg_idx = None
+    prod = 1
+    out = []
+    for i, s in enumerate(shape):
+      if s == -1:
+        if neg_idx is not None:
+          raise ValueError("reshape: only one -1 allowed")
+        neg_idx = i
+        out.append(0)
+      else:
+        out.append(int(s))
+        prod *= int(s)
+    if neg_idx is not None:
+      if prod == 0 or total % prod != 0:
+        raise ValueError(f"cannot reshape {self.shape} to {shape}")
+      out[neg_idx] = total // prod
+    target = tuple(out)
+    if target == self.shape:
+      return self
+    if math.prod(target) != total:
+      raise ValueError(f"cannot reshape {self.shape} to {target}")
+    return Tensor._from_uop(UOp(Ops.RESHAPE, self.dtype, (self._uop,), target), (self,), self._device)
+
+  def permute(self, *order) -> Tensor:
+    if len(order) == 1 and isinstance(order[0], (tuple, list)):
+      order = tuple(order[0])
+    perm = tuple(int(p) for p in order)
+    if perm == tuple(range(self.ndim)):
+      return self
+    return Tensor._from_uop(UOp(Ops.PERMUTE, self.dtype, (self._uop,), perm), (self,), self._device)
+
+  def expand(self, *shape) -> Tensor:
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+      shape = tuple(shape[0])
+    xs = self.shape
+    target = tuple(xs[i] if s == -1 else int(s) for i, s in enumerate(shape))
+    if target == xs:
+      return self
+    return Tensor._from_uop(UOp(Ops.EXPAND, self.dtype, (self._uop,), target), (self,), self._device)
+
+  def pad(self, padding) -> Tensor:
+    pairs = tuple((int(b), int(e)) for b, e in padding)
+    if len(pairs) != self.ndim:
+      raise ValueError(f"pad: need {self.ndim} pairs, got {len(pairs)}")
+    if any(b < 0 or e < 0 for b, e in pairs):
+      raise ValueError(f"pad: negative padding {pairs}")
+    if all(b == 0 and e == 0 for b, e in pairs):
+      return self
+    return Tensor._from_uop(UOp(Ops.PAD, self.dtype, (self._uop,), pairs), (self,), self._device)
+
+  def shrink(self, arg) -> Tensor:
+    pairs = tuple((int(s), int(e)) for s, e in arg)
+    if len(pairs) != self.ndim:
+      raise ValueError(f"shrink: need {self.ndim} pairs, got {len(pairs)}")
+    if all(s == 0 and e == d for (s, e), d in zip(pairs, self.shape)):
+      return self
+    return Tensor._from_uop(UOp(Ops.SHRINK, self.dtype, (self._uop,), pairs), (self,), self._device)
+
+  def flip(self, *axes) -> Tensor:
+    if len(axes) == 1 and isinstance(axes[0], (tuple, list)):
+      axes = tuple(axes[0])
+    norm = tuple(sorted(set(a + self.ndim if a < 0 else a for a in axes)))
+    if not norm:
+      return self
+    return Tensor._from_uop(UOp(Ops.FLIP, self.dtype, (self._uop,), norm), (self,), self._device)
+
+  def transpose(self, a: int = -2, b: int = -1) -> Tensor:
+    if self.ndim < 2:
+      return self
+    ax = a + self.ndim if a < 0 else a
+    bx = b + self.ndim if b < 0 else b
+    p = list(range(self.ndim))
+    p[ax], p[bx] = p[bx], p[ax]
+    return self.permute(*p)
+
+  def flatten(self, start_dim: int = 0) -> Tensor:
+    s = start_dim + self.ndim if start_dim < 0 else start_dim
+    return self.reshape(*self.shape[:s], -1)
+
+  def unsqueeze(self, dim: int) -> Tensor:
+    d = dim + self.ndim + 1 if dim < 0 else dim
+    return self.reshape(*self.shape[:d], 1, *self.shape[d:])
+
+  def squeeze(self, dim: int | None = None) -> Tensor:
+    if dim is None:
+      return self.reshape(*[d for d in self.shape if d != 1]) if any(d == 1 for d in self.shape) else self
+    d = dim + self.ndim if dim < 0 else dim
+    if self.shape[d] != 1:
+      raise ValueError(f"cannot squeeze dim {dim} of size {self.shape[d]}")
+    return self.reshape(*self.shape[:d], *self.shape[d + 1:])
+
+  def gather(self, idx: Tensor, axis: int = 0) -> Tensor:
+    a = axis + self.ndim if axis < 0 else axis
+    return Tensor._from_uop(UOp(Ops.GATHER, self.dtype, (self._uop, idx._uop), a), (self, idx), self._device)
+
+  def __getitem__(self, key) -> Tensor:
+    if not isinstance(key, tuple):
+      key = (key,)
+    # Expand Ellipsis
+    n_ell = sum(1 for k in key if k is Ellipsis)
+    if n_ell > 1:
+      raise IndexError("only one Ellipsis allowed")
+    non_none = sum(1 for k in key if k is not None and k is not Ellipsis)
+    expanded = []
+    for k in key:
+      if k is Ellipsis:
+        expanded.extend([slice(None)] * (self.ndim - non_none))
+      else:
+        expanded.append(k)
+    while sum(1 for k in expanded if k is not None) < self.ndim:
+      expanded.append(slice(None))
+
+    cur = self
+    shrink_arg = []
+    squeeze_axes = []
+    unsqueeze_axes = []
+    gather_ops = []
+    axis = 0
+    for k in expanded:
+      if k is None:
+        unsqueeze_axes.append(axis)
+        continue
+      d = cur.shape[axis]
+      if isinstance(k, int):
+        idx = k + d if k < 0 else k
+        if not 0 <= idx < d:
+          raise IndexError(f"index {k} out of bounds for axis {axis} with size {d}")
+        shrink_arg.append((idx, idx + 1))
+        squeeze_axes.append(axis)
+        axis += 1
+      elif isinstance(k, slice):
+        s, e, step = k.indices(d)
+        if step != 1:
+          raise NotImplementedError("only slice step=1 is supported")
+        shrink_arg.append((s, e))
+        axis += 1
+      elif isinstance(k, Tensor):
+        shrink_arg.append((0, d))
+        gather_ops.append((axis, k))
+        axis += 1
+      else:
+        raise TypeError(f"unsupported index type {type(k)}")
+
+    cur = cur.shrink(shrink_arg)
+    # Apply gathers from rightmost to leftmost adjusted? Track shift as rank grows!
+    shift = 0
+    for ax, idx_t in gather_ops:
+      cur = cur.gather(idx_t, axis=ax + shift)
+      shift += idx_t.ndim - 1
+    # Adjust squeeze axes for any gathers? In practice squeeze axes are before gathers or disjoint.
+    for ax in reversed(squeeze_axes):
+      # Only squeeze if no gather replaced this axis
+      cur = cur.squeeze(ax)
+    for ax in unsqueeze_axes:
+      cur = cur.unsqueeze(ax)
+    return cur
+
+  @classmethod
+  def cat(cls, *ts: Tensor, dim: int = 0) -> Tensor:
+    if len(ts) == 1 and isinstance(ts[0], (list, tuple)):
+      ts = tuple(ts[0])
+    if len(ts) == 1:
+      return ts[0]
+    ndim = ts[0].ndim
+    d = dim + ndim if dim < 0 else dim
+    total = sum(t.shape[d] for t in ts)
+    offset = 0
+    acc = None
+    for t in ts:
+      pairs = tuple((offset, total - offset - t.shape[d]) if i == d else (0, 0) for i in range(ndim))
+      pt = t.pad(pairs)
+      acc = pt if acc is None else acc + pt
+      offset += t.shape[d]
+    return acc
+
+  @classmethod
+  def stack(cls, ts, dim: int = 0) -> Tensor:
+    return cls.cat(*[t.unsqueeze(dim) for t in ts], dim=dim)
+
+  def split(self, size: int, dim: int = -1) -> list[Tensor]:
+    d = dim + self.ndim if dim < 0 else dim
+    total = self.shape[d]
+    out = []
+    for start in range(0, total, size):
+      end = min(start + size, total)
+      pairs = tuple((start, end) if i == d else (0, self.shape[i]) for i in range(self.ndim))
+      out.append(self.shrink(pairs))
+    return out
+
+  # ------------------------------------------------------------------ linalg & NN
+  def matmul(self, other: Tensor) -> Tensor:
+    a, b = self, other
+    a_1d = a.ndim == 1
+    b_1d = b.ndim == 1
+    if a_1d:
+      a = a.unsqueeze(0)
+    if b_1d:
+      b = b.unsqueeze(-1)
+    M, K = a.shape[-2], a.shape[-1]
+    K2, N = b.shape[-2], b.shape[-1]
+    if K != K2:
+      raise ValueError(f"matmul shape mismatch: {self.shape} @ {other.shape}")
+    batch = _broadcast_shape(a.shape[:-2], b.shape[:-2])
+    a_b = (1,) * (len(batch) - len(a.shape[:-2])) + a.shape[:-2]
+    b_b = (1,) * (len(batch) - len(b.shape[:-2])) + b.shape[:-2]
+    a_exp = a.reshape(*a_b, M, 1, K).expand(*batch, M, N, K)
+    b_t = b.transpose(-2, -1)
+    b_exp = b_t.reshape(*b_b, 1, N, K).expand(*batch, M, N, K)
+    out = (a_exp * b_exp).sum(axis=-1)
+    if a_1d and b_1d:
+      return out.reshape(())
+    if a_1d:
+      return out.squeeze(-2)
+    if b_1d:
+      return out.squeeze(-1)
+    return out
+
+  def __matmul__(self, other: Tensor) -> Tensor:
+    return self.matmul(other)
+
+  def linear(self, w: Tensor, b: Tensor | None = None) -> Tensor:
+    y = self @ w.transpose(-2, -1)
+    return y + b if b is not None else y
+
+  def _pool2d(self, kh: int, kw: int, sh: int, sw: int) -> Tensor:
+    """Pure movement-op 2D sliding window view: (N, C, H, W) -> (N, C, Hout, Wout, kh, kw)."""
+    N, C, H, W = self.shape
+    Hout = (H - kh) // sh + 1
+    Wout = (W - kw) // sw + 1
+    # Fast reshape/shrink/permute windowing (zero copy, differentiable)
+    h_use = (Hout - 1) * sh + kh
+    w_use = (Wout - 1) * sw + kw
+    x = self
+    if h_use != H or w_use != W:
+      x = x.shrink(((0, N), (0, C), (0, h_use), (0, w_use)))
+    if sh == 1 and sw == 1:
+      # Shift-cat-free windowing via pad+shrink stack? Actually tile via repeat along H/W
+      # For small kh,kw, gathering rows/cols via shrink+stack is super clean and simplifies nicely!
+      rows = []
+      for i in range(kh):
+        cols = []
+        for j in range(kw):
+          cols.append(x.shrink(((0, N), (0, C), (i, i + Hout), (j, j + Wout))))
+        rows.append(Tensor.stack(cols, dim=-1))
+      return Tensor.stack(rows, dim=-2)
+    # General stride (sh, sw): pad right edge to exact multiples so trailing shrink always stays in bounds
+    pad_h = max(0, (kh - 1) + Hout * sh - x.shape[2])
+    pad_w = max(0, (kw - 1) + Wout * sw - x.shape[3])
+    if pad_h or pad_w:
+      x = x.pad(((0, 0), (0, 0), (0, pad_h), (0, pad_w)))
+    rows = []
+    for i in range(kh):
+      cols = []
+      for j in range(kw):
+        sub = x.shrink(((0, N), (0, C), (i, i + Hout * sh), (j, j + Wout * sw)))
+        if sh > 1:
+          sub = sub.reshape(N, C, Hout, sh, Wout * sw).shrink(((0, N), (0, C), (0, Hout), (0, 1), (0, Wout * sw))).squeeze(3)
+        if sw > 1:
+          sub = sub.reshape(N, C, Hout, Wout, sw).shrink(((0, N), (0, C), (0, Hout), (0, Wout), (0, 1))).squeeze(4)
+        cols.append(sub)
+      rows.append(Tensor.stack(cols, dim=-1))
+    return Tensor.stack(rows, dim=-2)
+
+  def conv2d(self, w: Tensor, b: Tensor | None = None, stride: int | tuple[int, int] = 1,
+             padding: int | tuple[int, int] = 0) -> Tensor:
+    sh, sw = (stride, stride) if isinstance(stride, int) else stride
+    ph, pw = (padding, padding) if isinstance(padding, int) else padding
+    Cout, Cin, kh, kw = w.shape
+    N = self.shape[0]
+    x = self if (ph == 0 and pw == 0) else self.pad(((0, 0), (0, 0), (ph, ph), (pw, pw)))
+    win = x._pool2d(kh, kw, sh, sw)  # (N, Cin, Hout, Wout, kh, kw)
+    Hout, Wout = win.shape[2], win.shape[3]
+    # Reshape to (N, Hout, Wout, Cin*kh*kw) @ (Cin*kh*kw, Cout)
+    col = win.permute(0, 2, 3, 1, 4, 5).reshape(N * Hout * Wout, Cin * kh * kw)
+    wm = w.reshape(Cout, Cin * kh * kw).transpose()
+    y = (col @ wm).reshape(N, Hout, Wout, Cout).permute(0, 3, 1, 2)
+    if b is not None:
+      y = y + b.reshape(1, Cout, 1, 1)
+    return y
+
+  def max_pool2d(self, kernel: int | tuple[int, int] = 2, stride: int | tuple[int, int] | None = None,
+                 padding: int | tuple[int, int] = 0) -> Tensor:
+    kh, kw = (kernel, kernel) if isinstance(kernel, int) else kernel
+    sh, sw = (kh, kw) if stride is None else ((stride, stride) if isinstance(stride, int) else stride)
+    ph, pw = (padding, padding) if isinstance(padding, int) else padding
+    x = self
+    if ph != 0 or pw != 0:
+      # Max-pool padding counts as -inf (NOT 0!)
+      ones = Tensor.ones(*self.shape, dtype=dtypes.bool, device=self._device)
+      mask = ones.pad(((0, 0), (0, 0), (ph, ph), (pw, pw)))
+      xp = self.pad(((0, 0), (0, 0), (ph, ph), (pw, pw)))
+      x = mask.where(xp, float("-inf"))
+    win = x._pool2d(kh, kw, sh, sw)
+    return win.max(axis=(-2, -1))
+
+  def avg_pool2d(self, kernel: int | tuple[int, int], stride: int | tuple[int, int] | None = None) -> Tensor:
+    kh, kw = (kernel, kernel) if isinstance(kernel, int) else kernel
+    sh, sw = (kh, kw) if stride is None else ((stride, stride) if isinstance(stride, int) else stride)
+    win = self._pool2d(kh, kw, sh, sw)
+    return win.mean(axis=(-2, -1))
+
+  def layernorm(self, axis: int = -1, eps: float = 1e-5) -> Tensor:
+    m = self.mean(axis=axis, keepdim=True)
+    d = self - m
+    v = (d * d).mean(axis=axis, keepdim=True)
+    return d * (v + eps).rsqrt()
+
+  def rmsnorm(self, axis: int = -1, eps: float = 1e-6) -> Tensor:
+    return self * ((self * self).mean(axis=axis, keepdim=True) + eps).rsqrt()
+
+  def cross_entropy(self, labels: Tensor) -> Tensor:
+    # logits: (N, C), labels: (N,)
+    lsm = self.log_softmax(axis=-1)
+    n = self.shape[0]
+    row_idx = Tensor.arange(n, dtype=dtypes.i32, device=self._device)
+    # Build (N,) gather by flattening (N, C) -> (N*C,) with index row*C + labels
+    C = self.shape[1]
+    flat_idx = row_idx * C + labels
+    picked = lsm.reshape(n * C).gather(flat_idx, axis=0)
+    return -picked.mean()
+
+  def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False) -> Tensor:
+    B, H, T, D = self.shape
+    Hk = k.shape[1]
+    if Hk != H:
+      rep = H // Hk
+      Tk = k.shape[2]
+      k = k.unsqueeze(2).expand(B, Hk, rep, Tk, D).reshape(B, H, Tk, D)
+      v = v.unsqueeze(2).expand(B, Hk, rep, Tk, v.shape[3]).reshape(B, H, Tk, v.shape[3])
+    s = (self @ k.transpose(-2, -1)) * (1.0 / math.sqrt(D))
+    if is_causal:
+      Tk = k.shape[2]
+      rows = Tensor.arange(T, dtype=dtypes.i32, device=self._device).reshape(1, 1, T, 1).expand(B, H, T, Tk)
+      cols = Tensor.arange(Tk, dtype=dtypes.i32, device=self._device).reshape(1, 1, 1, Tk).expand(B, H, T, Tk)
+      mask = (cols <= rows)
+      s = mask.where(s, float("-inf"))
+    p = s.softmax(axis=-1)
+    return p @ v
+
+  def dropout(self, p: float = 0.5) -> Tensor:
+    if not Tensor.training or p == 0.0:
+      return self
+    mask = (Tensor.rand(*self.shape, device=self._device) >= p).cast(self.dtype)
+    return self * mask * (1.0 / (1.0 - p))

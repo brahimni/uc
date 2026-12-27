@@ -24,7 +24,7 @@ from uc.errors import AssertFailure, CompileError
 from uc.ir import BufferAlloc, ExecScope, MemSpace
 from uc.linearize import (
   AccumStmt, AssertCloseStmt, AssertStmt, ComputeStmt, Kernel,
-  LoadStmt, LoopStmt, ReduceStmt, StoreStmt,
+  LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt, ZeroStmt,
 )
 from uc.parse import Check, shape_of
 from uc.symbolic import I32_MAX, I32_MIN, simplify
@@ -33,14 +33,46 @@ from uc.verify import verify_kernel, verify_stage1
 
 _RED_INIT = {
   ("add", dtypes.i32): 0,
+  ("add", dtypes.i64): 0,
+  ("add", dtypes.u32): 0,
+  ("add", dtypes.u16): 0,
+  ("add", dtypes.u8): 0,
+  ("add", dtypes.i8): 0,
+  ("add", dtypes.f16): 0.0,
   ("add", dtypes.f32): 0.0,
   ("mul", dtypes.i32): 1,
+  ("mul", dtypes.i64): 1,
+  ("mul", dtypes.u32): 1,
+  ("mul", dtypes.u16): 1,
+  ("mul", dtypes.u8): 1,
+  ("mul", dtypes.i8): 1,
+  ("mul", dtypes.f16): 1.0,
   ("mul", dtypes.f32): 1.0,
   ("max", dtypes.i32): I32_MIN,
+  ("max", dtypes.i64): -(1 << 63),
+  ("max", dtypes.i8): -128,
+  ("max", dtypes.u8): 0,
+  ("max", dtypes.u16): 0,
+  ("max", dtypes.u32): 0,
+  ("max", dtypes.f16): float("-inf"),
   ("max", dtypes.f32): float("-inf"),
   ("min", dtypes.i32): I32_MAX,
+  ("min", dtypes.i64): (1 << 63) - 1,
+  ("min", dtypes.i8): 127,
+  ("min", dtypes.u8): 255,
+  ("min", dtypes.u16): 65535,
+  ("min", dtypes.u32): (1 << 32) - 1,
+  ("min", dtypes.f16): float("inf"),
   ("min", dtypes.f32): float("inf"),
 }
+
+
+def zero_const(dt) -> UOp:
+  if dt.is_float and dt != dtypes.bf16:
+    return UOp.const(dt, 0.0)
+  if dt == dtypes.bool:
+    return UOp.const(dt, False)
+  return UOp.const(dt, 0)
 
 
 def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -129,9 +161,29 @@ def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp
     res = UOp(Ops.LOAD, u.dtype, (p, flat))
   elif u.op is Ops.CONST:
     res = u
-  elif u.op is Ops.CONTIGUOUS:
-    # Unmaterialized contiguous (shouldn't happen under policy, but safe identity)
+  elif u.op is Ops.CONTIGUOUS or u.op is Ops.DETACH:
+    # Unmaterialized contiguous/detach: pass straight through
     res = _lower_expr(u.src[0], idxs, ctx, mat_set)
+  elif u.op is Ops.GATHER:
+    src, idx = u.src
+    axis = int(u.arg)
+    S = shape_of(src)
+    idx_s = shape_of(idx)
+    idx_r = len(idx_s)
+    pre = idxs[:axis]
+    mid = idxs[axis:axis + idx_r]
+    post = idxs[axis + idx_r:]
+    D = S[axis]
+    k = _lower_expr(idx, mid, ctx, mat_set)
+    k_i32 = k if k.dtype == dtypes.i32 else simplify(UOp(Ops.CAST, dtypes.i32, (k,)))
+    k_norm = simplify(UOp(
+      Ops.WHERE, dtypes.i32,
+      (UOp(Ops.CMPLT, dtypes.bool, (k_i32, _c_i32(0))), UOp(Ops.ADD, dtypes.i32, (k_i32, _c_i32(D))), k_i32),
+    ))
+    k_clamped = simplify(UOp(
+      Ops.MAX, dtypes.i32, (_c_i32(0), UOp(Ops.MIN, dtypes.i32, (k_norm, _c_i32(D - 1)))),
+    ))
+    res = _lower_expr(src, (*pre, k_clamped, *post), ctx, mat_set)
   elif u.op is Ops.INDEX:
     static_idxs = tuple(_c_i32(i) for i in u.arg)
     res = _lower_expr(u.src[0], static_idxs, ctx, mat_set)
@@ -168,7 +220,7 @@ def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp
   elif u.op is Ops.PAD:
     # Sound PAD lowering: wrap the pad node itself in WHERE(valid, inner, 0) with clamped inner indices.
     xs = shape_of(u.src[0])
-    zero = UOp.const(u.dtype, 0.0 if u.dtype == dtypes.f32 else (False if u.dtype == dtypes.bool else 0))
+    zero = zero_const(u.dtype)
     if any(d == 0 for d in xs):
       res = zero
     else:
@@ -365,6 +417,43 @@ def _build_kernel(name: str, out_ranges: tuple[UOp, ...], roots: list[UOp],
   return k
 
 
+def build_scatter_add_kernel(name: str, node: UOp, out_alloc: BufferAlloc,
+                             buf_allocs: dict[UOp, BufferAlloc], mat_nodes: set[UOp]) -> Kernel:
+  """Build a kernel that zeros out_alloc and scatters val into out_alloc along axis."""
+  idx_u, val_u = node.src
+  src_shape, axis = node.arg
+  axis = int(axis)
+  val_shape = shape_of(val_u)
+  idx_shape = shape_of(idx_u)
+  idx_r = len(idx_shape)
+  D = src_shape[axis]
+  ctx = _KernelCtx(buf_allocs=buf_allocs)
+  out_ranges = tuple(ctx.new_range(d) for d in val_shape)
+  pre = out_ranges[:axis]
+  mid = out_ranges[axis:axis + idx_r]
+  post = out_ranges[axis + idx_r:]
+  k = _lower_expr(idx_u, mid, ctx, mat_nodes)
+  k_i32 = k if k.dtype == dtypes.i32 else simplify(UOp(Ops.CAST, dtypes.i32, (k,)))
+  k_norm = simplify(UOp(
+    Ops.WHERE, dtypes.i32,
+    (UOp(Ops.CMPLT, dtypes.bool, (k_i32, _c_i32(0))), UOp(Ops.ADD, dtypes.i32, (k_i32, _c_i32(D))), k_i32),
+  ))
+  k_clamped = simplify(UOp(
+    Ops.MAX, dtypes.i32, (_c_i32(0), UOp(Ops.MIN, dtypes.i32, (k_norm, _c_i32(D - 1)))),
+  ))
+  flat_dst = _flat_index((*pre, k_clamped, *post), src_shape)
+  val = simplify(_lower_expr(val_u, out_ranges, ctx, mat_nodes))
+  k_inner = _build_kernel(
+    name, out_ranges, [val, flat_dst], ctx,
+    lambda: [ScatterAddStmt(out_alloc, flat_dst, val)],
+    extra_params=[out_alloc],
+  )
+  # Prepend ZeroStmt so output buffer starts at zero
+  k_full = Kernel(name=name, params=k_inner.params, body=[ZeroStmt(out_alloc), *k_inner.body])
+  verify_kernel(k_full)
+  return k_full
+
+
 def _tensor_consumers(checks: list[Check]) -> tuple[set[UOp], dict[UOp, int]]:
   """Return (all_reachable_nodes, non_check_tensor_consumer_counts)."""
   roots = [a for c in checks for a in c.args]
@@ -478,19 +567,24 @@ def run_tensor_program(checks: list[Check], backend: str) -> int:
 
   def _needs_mat_reduce(r: UOp) -> bool:
     """True if reduce `r` cannot be safely epilogue-fused into a single output kernel."""
-    cur = r
-    while True:
-      us = users_of.get(cur, ())
-      in_checks = cur in check_roots
-      if len(us) == 0:
-        return False
-      if len(us) > 1 or in_checks:
-        return True
-      u = us[0]
-      if u.op in ALU1_OPS or u.op in ALU2_OPS or u.op in (Ops.CAST, Ops.WHERE):
-        cur = u
-        continue
+    seen_fw: set[UOp] = set()
+    stk = list(users_of.get(r, ()))
+    if r in check_roots and stk:
       return True
+    hit_checks: set[UOp] = set()
+    while stk:
+      u = stk.pop()
+      if u in seen_fw:
+        continue
+      seen_fw.add(u)
+      if u.op not in ALU1_OPS and u.op not in ALU2_OPS and u.op not in (Ops.CAST, Ops.WHERE, Ops.RESHAPE, Ops.PERMUTE, Ops.FLIP, Ops.SHRINK):
+        return True
+      if u in check_roots:
+        hit_checks.add(u)
+        if len(hit_checks) > 1 or users_of.get(u):
+          return True
+      stk.extend(users_of.get(u, ()))
+    return False
 
   mat_nodes: set[UOp] = set()
   for n in nodes:

@@ -55,6 +55,7 @@ BUFFER_OPS = frozenset({Ops.BUFFER, Ops.STORE, Ops.END, Ops.COPY, Ops.PARAM, Ops
 TENSOR_OPS = frozenset({
   Ops.TENSOR, Ops.EXPAND, Ops.REDUCE, Ops.INDEX, Ops.CONTIGUOUS,
   Ops.RESHAPE, Ops.PERMUTE, Ops.PAD, Ops.SHRINK, Ops.FLIP,
+  Ops.GATHER, Ops.SCATTER_ADD, Ops.DETACH,
 })
 MOVEMENT_OPS = frozenset({Ops.EXPAND, Ops.RESHAPE, Ops.PERMUTE, Ops.PAD, Ops.SHRINK, Ops.FLIP})
 
@@ -105,7 +106,24 @@ def shape_of(u: UOp) -> tuple[int, ...]:
       _shape_cache[node] = ()
       continue
     if op is Ops.TENSOR:
+      if len(node.arg) == 3 and node.arg[0] == "buf":
+        _shape_cache[node] = tuple(node.arg[2])
+      else:
+        _shape_cache[node] = tuple(node.arg[0])
+      continue
+    if op is Ops.SCATTER_ADD:
       _shape_cache[node] = tuple(node.arg[0])
+      continue
+    if op is Ops.GATHER:
+      if not expanded:
+        stack.append((node, True))
+        stack.append((node.src[0], False))
+        stack.append((node.src[1], False))
+        continue
+      src_s = _shape_cache[node.src[0]]
+      idx_s = _shape_cache[node.src[1]]
+      axis = int(node.arg)
+      _shape_cache[node] = src_s[:axis] + idx_s + src_s[axis + 1:]
       continue
     if op in (Ops.EXPAND, Ops.RESHAPE):
       _shape_cache[node] = tuple(node.arg)

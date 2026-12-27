@@ -88,9 +88,22 @@ class ReduceStmt:
   body: list
 
 
+@dataclass(frozen=True)
+class ZeroStmt:
+  alloc: BufferAlloc
+
+
+@dataclass(frozen=True)
+class ScatterAddStmt:
+  alloc: BufferAlloc
+  idx: UOp
+  val: UOp
+
+
 Stmt = (
   AllocStmt | CopyStmt | LoadStmt | StoreStmt | ComputeStmt
-  | LoopStmt | ReduceStmt | AccumStmt | AssertStmt | AssertCloseStmt
+  | LoopStmt | ReduceStmt | AccumStmt | ZeroStmt | ScatterAddStmt
+  | AssertStmt | AssertCloseStmt
 )
 
 
@@ -128,6 +141,10 @@ def _render_stmts(stmts: list[Stmt]) -> str:
         fmt(st.body, indent)
       elif isinstance(st, AccumStmt):
         lines.append(f"{indent}{nm(st.acc)} {st.rop}= {nm(st.val)}")
+      elif isinstance(st, ZeroStmt):
+        lines.append(f"{indent}zero b{st.alloc.id}")
+      elif isinstance(st, ScatterAddStmt):
+        lines.append(f"{indent}scatter_add b{st.alloc.id}[{nm(st.idx)}] += {nm(st.val)}")
       elif isinstance(st, AssertStmt):
         args = ", ".join(nm(a) for a in st.args)
         lines.append(f"{indent}assert({args})  # line {st.line}")
@@ -156,6 +173,30 @@ class Kernel:
   def render(self) -> str:
     ps = ", ".join(f"b{a.id}:{a.dtype}[{a.size}]" for a in self.params)
     return f"kernel {self.name}({ps}):\n" + _render_stmts(self.body)
+
+  def est_flops(self) -> int:
+    def walk(sl: list, mult: int) -> int:
+      total = 0
+      for st in sl:
+        if isinstance(st, LoopStmt):
+          total += walk(st.body, mult * st.bound)
+        elif isinstance(st, ReduceStmt):
+          total += walk(st.body, mult)
+        elif isinstance(st, AccumStmt) and st.acc.dtype.is_float:
+          total += mult
+        elif isinstance(st, ComputeStmt) and st.out.dtype.is_float:
+          total += mult
+      return total
+    return walk(self.body, 1)
+
+  def est_bytes(self) -> int:
+    seen: set[int] = set()
+    total = 0
+    for p in self.params:
+      if p.id not in seen:
+        seen.add(p.id)
+        total += p.nbytes
+    return total
 
 
 # ---------------------------------------------------------------------------

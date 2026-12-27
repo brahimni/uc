@@ -135,13 +135,25 @@ def verify_stage3_bounds(roots: Iterable[UOp]) -> None:
 
 def _verify_stmts(stmts, alloc_map: dict, acc_map: dict) -> None:
   from uc.linearize import (
-    AccumStmt, AllocStmt, CopyStmt, LoadStmt, LoopStmt, ReduceStmt, StoreStmt,
+    AccumStmt, AllocStmt, CopyStmt, LoadStmt, LoopStmt, ReduceStmt,
+    ScatterAddStmt, StoreStmt, ZeroStmt,
   )
 
   for st in stmts:
     if isinstance(st, AllocStmt):
       if st.alloc.id not in alloc_map:
         raise CompileError(f"AllocStmt for unknown BufferAlloc {st.alloc.id}")
+    elif isinstance(st, ZeroStmt):
+      if st.alloc.id not in alloc_map:
+        raise CompileError(f"ZeroStmt for unknown BufferAlloc {st.alloc.id}")
+    elif isinstance(st, ScatterAddStmt):
+      if st.alloc.id not in alloc_map:
+        raise CompileError(f"ScatterAddStmt references unallocated buffer {st.alloc.id}")
+      if st.val.dtype != st.alloc.dtype:
+        raise CompileError("ScatterAddStmt dtype mismatch")
+      lo, hi = bounds(st.idx)
+      if not (0 <= lo and hi < st.alloc.size):
+        raise CompileError(f"ScatterAddStmt index out of bounds: [{lo}, {hi}] vs size {st.alloc.size}")
     elif isinstance(st, CopyStmt):
       if st.dst.id not in alloc_map or st.src.id not in alloc_map:
         raise CompileError("CopyStmt references unallocated buffer")
@@ -191,6 +203,47 @@ def verify_stage3_program(prog) -> None:
       raise CompileError(f"invalid BufferAlloc size {a.size} for buf {a.id}")
     alloc_map[a.id] = a
   _verify_stmts(prog.body, alloc_map, {})
+
+
+def verify_stage2(schedule, live_input_ids: set[int], lifespans: dict[int, tuple[int, int]]) -> None:
+  """Verify Stage 2 Bufferization & Memory Planner safety invariants (docs/v1-design.md §4)."""
+  from uc.ir import MemSpace
+  produced: set[int] = set(live_input_ids)
+  pooled: list[tuple[int, int, int, int, int, str]] = []  # (id, birth, death, off, end, dev)
+  seen_ids: set[int] = set()
+
+  for step, item in enumerate(schedule):
+    dev = item.out_alloc.device
+    for p in item.input_allocs:
+      if p.id not in produced:
+        raise CompileError(f"Stage 2 violation: kernel {step} reads unproduced BufferAlloc {p.id}")
+      if p.device != dev:
+        raise CompileError(f"Stage 2 violation: cross-device edge ({p.device} -> {dev}) without COPY")
+      if p.space is not MemSpace.GLOBAL:
+        raise CompileError(f"Stage 2 violation: kernel param {p.id} not in GLOBAL space")
+    oa = item.out_alloc
+    if oa.space is not MemSpace.GLOBAL:
+      raise CompileError(f"Stage 2 violation: output alloc {oa.id} not in GLOBAL space")
+    produced.add(oa.id)
+    if oa.id in lifespans and oa.id not in seen_ids:
+      seen_ids.add(oa.id)
+      b, d = lifespans[oa.id]
+      pooled.append((oa.id, b, d, oa.byte_offset, oa.byte_offset + oa.nbytes, dev))
+
+  # Disjointness check: any two pooled buffers overlapping in bytes MUST have disjoint [birth, death]
+  for i in range(len(pooled)):
+    id1, b1, d1, s1, e1, dev1 = pooled[i]
+    for j in range(i + 1, len(pooled)):
+      id2, b2, d2, s2, e2, dev2 = pooled[j]
+      if dev1 != dev2:
+        continue
+      bytes_overlap = s1 < e2 and s2 < e1
+      life_overlap = not (d1 < b2 or d2 < b1)
+      if bytes_overlap and life_overlap:
+        raise CompileError(
+          f"Stage 2 violation: pooled BufferAllocs {id1} [{b1},{d1}]@{s1}..{e1} and "
+          f"{id2} [{b2},{d2}]@{s2}..{e2} overlap in both time and memory!"
+        )
 
 
 def verify_kernel(kernel) -> None:

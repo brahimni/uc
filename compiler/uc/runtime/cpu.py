@@ -90,6 +90,8 @@ def run_kernel_c(kernel: Kernel, bufs: dict[int, np.ndarray]) -> None:
     *(bufs[p.id].ctypes.data for p in kernel.params)
   )
   stats.kernels += 1
+  stats.flops += kernel.est_flops()
+  stats.bytes += kernel.est_bytes()
   rc = lib.uc_kernel(ptrs)
   if rc != 0:
     raise AssertFailure(f"line {rc}: assert failed in C kernel {kernel.name}")

@@ -77,6 +77,7 @@ class Ops(Enum):
   DETACH = auto()
   ASSIGN = auto()
   GATHER = auto()
+  SCATTER_ADD = auto()
   REDISTRIBUTE = auto()
 
   # Untyped lambda calculus (Week 1.3)
@@ -139,6 +140,9 @@ def _const_norm(dtype, val):
     if math.isnan(f):
       return float("nan"), ("f16", b"\x00\x7e")
     return f, ("f16", struct.pack("<e", f))
+  if dtype == dtypes.bf16:
+    v = int(val) & 0xFFFF
+    return v, ("bf16", v)
   return val, (dtype, val)
 
 

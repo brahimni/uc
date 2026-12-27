@@ -55,8 +55,16 @@ class AdamW(_Optimizer):
     self.eps = float(eps)
     self.weight_decay = float(weight_decay)
     self.t = 0
-    self.m: list[Tensor] = [Tensor.zeros(*p.shape, dtype=p.dtype, device=p.device) for p in self.params]
-    self.v: list[Tensor] = [Tensor.zeros(*p.shape, dtype=p.dtype, device=p.device) for p in self.params]
+    self.m: list[Tensor] = [
+      Tensor.zeros(*p.shape, dtype=p.dtype, device=p.device[0] if isinstance(p.device, tuple) else p.device).shard(p._placement.devices, p._placement.shard_axis)
+      if p._placement is not None else Tensor.zeros(*p.shape, dtype=p.dtype, device=p.device)
+      for p in self.params
+    ]
+    self.v: list[Tensor] = [
+      Tensor.zeros(*p.shape, dtype=p.dtype, device=p.device[0] if isinstance(p.device, tuple) else p.device).shard(p._placement.devices, p._placement.shard_axis)
+      if p._placement is not None else Tensor.zeros(*p.shape, dtype=p.dtype, device=p.device)
+      for p in self.params
+    ]
 
   def step(self) -> None:
     self.t += 1
@@ -74,8 +82,16 @@ class AdamW(_Optimizer):
         m_hat = m / bc1
         v_hat = v / bc2
         p_upd = p * (1.0 - lr * wd) - lr * m_hat / (v_hat.sqrt() + self.eps)
-        # Batch-realize (m, v, p_upd) together so g and intermediate stats fuse cleanly!
-        res = realize_uops([m._uop, v._uop, p_upd._uop], device=p.device)
-        self.m[i].assign(Tensor._from_buf(res[m._uop], p.shape, p.device))
-        self.v[i].assign(Tensor._from_buf(res[v._uop], p.shape, p.device))
-        p.assign(Tensor._from_buf(res[p_upd._uop], p.shape, p.device))
+        if p._placement is not None:
+          m.realize()
+          v.realize()
+          p_upd.realize()
+          self.m[i].assign(m)
+          self.v[i].assign(v)
+          p.assign(p_upd)
+        else:
+          # Batch-realize (m, v, p_upd) together so g and intermediate stats fuse cleanly!
+          res = realize_uops([m._uop, v._uop, p_upd._uop], device=p.device)
+          self.m[i].assign(Tensor._from_buf(res[m._uop], p.shape, p.device))
+          self.v[i].assign(Tensor._from_buf(res[v._uop], p.shape, p.device))
+          p.assign(Tensor._from_buf(res[p_upd._uop], p.shape, p.device))

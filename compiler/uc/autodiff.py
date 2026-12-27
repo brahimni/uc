@@ -205,6 +205,10 @@ def _vjp_uop(u: UOp, g: UOp) -> tuple[UOp | None, ...]:
 
 def backward(loss) -> None:
   """Reverse-mode autodiff from scalar Tensor `loss` to all reachable `requires_grad=True` leaves."""
+  if loss._placement is not None:
+    from uc.multi import backward_multi
+    backward_multi(loss)
+    return
   from uc.tensor import Tensor
 
   if loss.numel() != 1:

@@ -88,7 +88,26 @@ class Tensor:
   __hash__ = object.__hash__
 
   def __init__(self, data, dtype: DType | None = None, device: str | None = None, requires_grad: bool = False):
+    self._placement = None
+    self._shards = None
+    self._logical_shape = None
+    self._logical_dtype = None
+    self._multi_vjp = None
     if isinstance(data, Tensor):
+      if data._placement is not None:
+        t = data if dtype is None or data.dtype == dtype else data.cast(dtype)
+        self._uop = None
+        self._buf = None
+        self._live_bufs = frozenset()
+        self._placement = t._placement
+        self._shards = t._shards
+        self._logical_shape = t._logical_shape
+        self._logical_dtype = t._logical_dtype
+        self._device = t._device
+        self._parents = ()
+        self.requires_grad = bool(requires_grad)
+        self.grad = None
+        return
       t = data if dtype is None or data.dtype == dtype else data.cast(dtype)
       if device is not None and normalize_device(device) != normalize_device(t._device):
         t = t.to(device)
@@ -120,6 +139,11 @@ class Tensor:
     self = object.__new__(cls)
     self._uop = uop
     self._buf = None
+    self._placement = None
+    self._shards = None
+    self._logical_shape = None
+    self._logical_dtype = None
+    self._multi_vjp = None
     live: set[Buffer] = set()
     for p in parents:
       if p._buf is not None:
@@ -139,6 +163,11 @@ class Tensor:
     self._uop = make_leaf_uop(buf, tuple(shape))
     self._buf = buf
     self._live_bufs = frozenset((buf,))
+    self._placement = None
+    self._shards = None
+    self._logical_shape = None
+    self._logical_dtype = None
+    self._multi_vjp = None
     self._device = device
     self._parents = ()
     self.requires_grad = bool(requires_grad)
@@ -221,14 +250,14 @@ class Tensor:
   # ------------------------------------------------------------------ properties
   @property
   def shape(self) -> tuple[int, ...]:
-    return shape_of(self._uop)
+    return self._logical_shape if self._placement is not None else shape_of(self._uop)
 
   @property
   def dtype(self) -> DType:
-    return self._uop.dtype
+    return self._logical_dtype if self._placement is not None else self._uop.dtype
 
   @property
-  def device(self) -> str:
+  def device(self):
     return self._device
 
   @property
@@ -242,7 +271,15 @@ class Tensor:
   def numel(self) -> int:
     return math.prod(self.shape)
 
+  def shard(self, devices: tuple[str, ...], axis: int | None = None) -> Tensor:
+    from uc.multi import shard_tensor
+    return shard_tensor(self, devices, axis)
+
   def realize(self) -> Tensor:
+    if self._placement is not None:
+      from uc.multi import realize_multi
+      realize_multi(self)
+      return self
     if self._buf is not None:
       return self
     res = realize_uops([self._uop], device=self._device)
@@ -253,6 +290,9 @@ class Tensor:
     return self
 
   def numpy(self) -> np.ndarray:
+    if self._placement is not None:
+      from uc.multi import numpy_multi
+      return numpy_multi(self)
     self.realize()
     assert self._buf is not None
     arr = self._buf.data[:max(0, self.numel())] if self.numel() == 0 else self._buf.data
@@ -270,20 +310,32 @@ class Tensor:
     return self.numpy().tolist()
 
   def to(self, device: str) -> Tensor:
+    if self._placement is not None:
+      from uc.multi import _gather_to_single
+      return _gather_to_single(self, device)
     if normalize_device(device) == normalize_device(self._device):
       return self
     arr = self.numpy()
     return Tensor(arr, dtype=self.dtype, device=device, requires_grad=self.requires_grad)
 
   def cast(self, dtype: DType) -> Tensor:
+    if self._placement is not None:
+      from uc.multi import multi_cast
+      return multi_cast(self, dtype)
     if self.dtype == dtype:
       return self
     return Tensor._from_uop(UOp(Ops.CAST, dtype, (self._uop,)), (self,), self._device)
 
   def contiguous(self) -> Tensor:
+    if self._placement is not None:
+      from uc.multi import multi_contiguous
+      return multi_contiguous(self)
     return Tensor._from_uop(UOp(Ops.CONTIGUOUS, self.dtype, (self._uop,)), (self,), self._device)
 
   def detach(self) -> Tensor:
+    if self._placement is not None:
+      from uc.multi import _make_sharded
+      return _make_sharded(self._shards, self._placement, self.shape, self.dtype, parents=(), requires_grad=False)
     t = Tensor._from_uop(UOp(Ops.DETACH, self.dtype, (self._uop,)), (), self._device)
     t.requires_grad = False
     t._parents = ()
@@ -293,6 +345,11 @@ class Tensor:
 
   def assign(self, other) -> Tensor:
     """Versioned in-place overwrite: previously built lazy graphs keep seeing the old Buffer."""
+    if self._placement is not None:
+      from uc.multi import assign_multi
+      other_t = other if isinstance(other, Tensor) else Tensor(other, dtype=self.dtype, device=self._device[0])
+      assign_multi(self, other_t)
+      return self
     other_t = other if isinstance(other, Tensor) else Tensor(other, dtype=self.dtype, device=self._device)
     if other_t.shape != self.shape:
       raise ValueError(f"assign shape mismatch: {self.shape} vs {other_t.shape}")
@@ -308,6 +365,8 @@ class Tensor:
     return self
 
   def uir(self) -> str:
+    if self._placement is not None:
+      return f"Multi({self._placement}, shards=[{', '.join(s.uir() for s in self._shards)}])"
     return self._uop.render()
 
   def backward(self) -> None:
@@ -317,17 +376,21 @@ class Tensor:
   def _coerce(self, other) -> Tensor:
     if isinstance(other, Tensor):
       return other
+    dev = self._device[0] if isinstance(self._device, tuple) else self._device
     if isinstance(other, bool):
-      return Tensor._from_uop(UOp.const(dtypes.bool, other), (), self._device)
+      return Tensor._from_uop(UOp.const(dtypes.bool, other), (), dev)
     if isinstance(other, (int, float, np.integer, np.floating)):
       dt = self.dtype if self.dtype.is_float or isinstance(other, (float, np.floating)) else dtypes.i32
       if dt == dtypes.bf16:
         dt = dtypes.f32
-      return Tensor._from_uop(UOp.const(dt, other), (), self._device)
-    return Tensor(other, device=self._device)
+      return Tensor._from_uop(UOp.const(dt, other), (), dev)
+    return Tensor(other, device=dev)
 
   def _broadcast_to(self, target: tuple[int, ...]) -> Tensor:
     """Broadcast self to target shape using Tensor ops so autograd tracks EXPAND/RESHAPE 1-to-1."""
+    if self._placement is not None:
+      from uc.multi import _broadcast_multi
+      return _broadcast_multi(self, target)
     if self.shape == target:
       return self
     if self.shape == ():
@@ -340,6 +403,9 @@ class Tensor:
   def _binop(self, other, op: Ops, out_dt: DType | None = None, reverse: bool = False) -> Tensor:
     o = self._coerce(other)
     a, b = (o, self) if reverse else (self, o)
+    if a._placement is not None or b._placement is not None:
+      from uc.multi import multi_binop
+      return multi_binop(a, b, op, out_dt=out_dt)
     if a.dtype != b.dtype:
       raise CompileError(f"{op.name}: dtype mismatch {a.dtype} vs {b.dtype}")
     out_s = _broadcast_shape(a.shape, b.shape)
@@ -349,6 +415,9 @@ class Tensor:
     return Tensor._from_uop(UOp(op, dt, (ab._uop, bb._uop)), (ab, bb), self._device)
 
   def _unary(self, op: Ops) -> Tensor:
+    if self._placement is not None:
+      from uc.multi import multi_unary
+      return multi_unary(self, op)
     return Tensor._from_uop(UOp(op, self.dtype, (self._uop,)), (self,), self._device)
 
   # ------------------------------------------------------------------ elementwise
@@ -410,6 +479,7 @@ class Tensor:
   def logical_not(self): return self._unary(Ops.NOT)
 
   def where(self, a, b) -> Tensor:
+    dev = self._device[0] if isinstance(self._device, tuple) else self._device
     if isinstance(a, Tensor):
       ta = a
       tb = a._coerce(b)
@@ -418,8 +488,11 @@ class Tensor:
       ta = b._coerce(a)
     else:
       dt = _infer_dtype_from_data(a) if not (isinstance(b, (float, np.floating)) and not isinstance(a, (float, np.floating))) else _infer_dtype_from_data(b)
-      ta = Tensor._from_uop(UOp.const(dt, a), (), self._device)
-      tb = Tensor._from_uop(UOp.const(dt, b), (), self._device)
+      ta = Tensor._from_uop(UOp.const(dt, a), (), dev)
+      tb = Tensor._from_uop(UOp.const(dt, b), (), dev)
+    if self._placement is not None or ta._placement is not None or tb._placement is not None:
+      from uc.multi import multi_where
+      return multi_where(self, ta, tb)
     if ta.dtype != tb.dtype:
       raise CompileError(f"where: dtype mismatch {ta.dtype} vs {tb.dtype}")
     out_s = _broadcast_shape(_broadcast_shape(self.shape, ta.shape), tb.shape)
@@ -455,6 +528,9 @@ class Tensor:
     axes = _normalize_axes(axis, self.ndim)
     if not axes:
       return self
+    if self._placement is not None:
+      from uc.multi import multi_reduce
+      return multi_reduce(self, rop, axes, keepdim)
     out = Tensor._from_uop(UOp(Ops.REDUCE, self.dtype, (self._uop,), (rop, axes)), (self,), self._device)
     if keepdim:
       aset = set(axes)
@@ -526,6 +602,9 @@ class Tensor:
       return self
     if math.prod(target) != total:
       raise ValueError(f"cannot reshape {self.shape} to {target}")
+    if self._placement is not None:
+      from uc.multi import multi_reshape
+      return multi_reshape(self, target)
     return Tensor._from_uop(UOp(Ops.RESHAPE, self.dtype, (self._uop,), target), (self,), self._device)
 
   def permute(self, *order) -> Tensor:
@@ -534,6 +613,9 @@ class Tensor:
     perm = tuple(int(p) for p in order)
     if perm == tuple(range(self.ndim)):
       return self
+    if self._placement is not None:
+      from uc.multi import multi_permute
+      return multi_permute(self, perm)
     return Tensor._from_uop(UOp(Ops.PERMUTE, self.dtype, (self._uop,), perm), (self,), self._device)
 
   def expand(self, *shape) -> Tensor:
@@ -543,6 +625,9 @@ class Tensor:
     target = tuple(xs[i] if s == -1 else int(s) for i, s in enumerate(shape))
     if target == xs:
       return self
+    if self._placement is not None:
+      from uc.multi import multi_expand
+      return multi_expand(self, target)
     return Tensor._from_uop(UOp(Ops.EXPAND, self.dtype, (self._uop,), target), (self,), self._device)
 
   def pad(self, padding) -> Tensor:
@@ -553,6 +638,9 @@ class Tensor:
       raise ValueError(f"pad: negative padding {pairs}")
     if all(b == 0 and e == 0 for b, e in pairs):
       return self
+    if self._placement is not None:
+      from uc.multi import multi_pad
+      return multi_pad(self, pairs)
     return Tensor._from_uop(UOp(Ops.PAD, self.dtype, (self._uop,), pairs), (self,), self._device)
 
   def shrink(self, arg) -> Tensor:
@@ -561,6 +649,9 @@ class Tensor:
       raise ValueError(f"shrink: need {self.ndim} pairs, got {len(pairs)}")
     if all(s == 0 and e == d for (s, e), d in zip(pairs, self.shape)):
       return self
+    if self._placement is not None:
+      from uc.multi import multi_shrink
+      return multi_shrink(self, pairs)
     return Tensor._from_uop(UOp(Ops.SHRINK, self.dtype, (self._uop,), pairs), (self,), self._device)
 
   def flip(self, *axes) -> Tensor:
@@ -569,6 +660,9 @@ class Tensor:
     norm = tuple(sorted(set(a + self.ndim if a < 0 else a for a in axes)))
     if not norm:
       return self
+    if self._placement is not None:
+      from uc.multi import multi_flip
+      return multi_flip(self, norm)
     return Tensor._from_uop(UOp(Ops.FLIP, self.dtype, (self._uop,), norm), (self,), self._device)
 
   def transpose(self, a: int = -2, b: int = -1) -> Tensor:
@@ -597,6 +691,9 @@ class Tensor:
     return self.reshape(*self.shape[:d], *self.shape[d + 1:])
 
   def gather(self, idx: Tensor, axis: int = 0) -> Tensor:
+    if self._placement is not None or idx._placement is not None:
+      from uc.multi import multi_gather
+      return multi_gather(self, idx, axis)
     a = axis + self.ndim if axis < 0 else axis
     return Tensor._from_uop(UOp(Ops.GATHER, self.dtype, (self._uop, idx._uop), a), (self, idx), self._device)
 
@@ -668,6 +765,9 @@ class Tensor:
       ts = tuple(ts[0])
     if len(ts) == 1:
       return ts[0]
+    if any(getattr(t, "_placement", None) is not None for t in ts):
+      from uc.multi import multi_cat
+      return multi_cat(ts, dim)
     ndim = ts[0].ndim
     d = dim + ndim if dim < 0 else dim
     total = sum(t.shape[d] for t in ts)
@@ -696,6 +796,9 @@ class Tensor:
 
   # ------------------------------------------------------------------ linalg & NN
   def matmul(self, other: Tensor) -> Tensor:
+    if self._placement is not None or other._placement is not None:
+      from uc.multi import multi_matmul
+      return multi_matmul(self, other)
     a, b = self, other
     a_1d = a.ndim == 1
     b_1d = b.ndim == 1
@@ -816,6 +919,9 @@ class Tensor:
     return self * ((self * self).mean(axis=axis, keepdim=True) + eps).rsqrt()
 
   def cross_entropy(self, labels: Tensor) -> Tensor:
+    if self._placement is not None or labels._placement is not None:
+      from uc.multi import multi_cross_entropy
+      return multi_cross_entropy(self, labels)
     # logits: (N, C), labels: (N,)
     lsm = self.log_softmax(axis=-1)
     n = self.shape[0]

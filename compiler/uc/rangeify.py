@@ -274,7 +274,11 @@ def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp
         res = acc_uop
   elif u.op in ALU1_OPS or u.op in ALU2_OPS or u.op in (Ops.CAST, Ops.WHERE):
     lsrc = tuple(_lower_expr(s, idxs, ctx, mat_set) for s in u.src)
-    res = simplify(UOp(u.op, u.dtype, lsrc, u.arg))
+    node = UOp(u.op, u.dtype, lsrc, u.arg)
+    if all(s.op is Ops.CONST for s in lsrc) or u.dtype == dtypes.i32 or u.dtype == dtypes.bool:
+      res = simplify(node)
+    else:
+      res = node
   else:
     raise CompileError(f"rangeify: unsupported Stage 1 op {u.op.name}")
 

@@ -6,7 +6,7 @@ from uc.dtype import dtypes
 from uc.errors import AssertFailure
 from uc.linearize import (
   AccumStmt, AllocStmt, AssertCloseStmt, AssertStmt, ComputeStmt, CopyStmt,
-  Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt, ZeroStmt,
+  IfStmt, Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt, ZeroStmt,
 )
 from uc.symbolic import exec_alu, exec_cast
 from uc.uop import Ops, UOp
@@ -69,6 +69,9 @@ def _exec_stmts(stmts: list, bufs: dict[int, np.ndarray], vals: dict[UOp, object
       r = st.range_uop
       for i in range(st.bound):
         vals[r] = i
+        _exec_stmts(st.body, bufs, vals)
+    elif isinstance(st, IfStmt):
+      if bool(get_val(st.cond)):
         _exec_stmts(st.body, bufs, vals)
     elif isinstance(st, ReduceStmt):
       vals[st.out] = get_val(st.init)

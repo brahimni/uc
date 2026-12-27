@@ -1,4 +1,4 @@
-"""Weeks 3–5: CPU runtime — compile C99 with clang to a cached .so and execute via ctypes."""
+"""Weeks 3–7: CPU runtime — persistent pthread worker pool + cached clang .so compilation."""
 from __future__ import annotations
 import ctypes
 import hashlib
@@ -14,6 +14,110 @@ from uc.renderer_c import render_c, render_kernel_c
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 _DEFAULT_FLAGS = ("-O2", "-fwrapv", "-ffp-contract=off")
+_OPT_FLAGS = ("-O3", "-fwrapv", "-ffp-contract=fast")
+
+_POOL_C_SRC = r"""
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#define MAX_WORKERS 64
+
+typedef void (*uc_fn_t)(int tid, int nthreads, void **args);
+
+static pthread_t g_threads[MAX_WORKERS];
+static int g_started = 0;
+static int g_nthreads = 1;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv_work = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_cv_done = PTHREAD_COND_INITIALIZER;
+
+static volatile uint64_t g_gen = 0;
+static volatile int g_remaining = 0;
+static volatile int g_stop = 0;
+static uc_fn_t g_fn = NULL;
+static void **g_args = NULL;
+
+static void *worker_main(void *arg) {
+  int tid = (int)(intptr_t)arg;
+  uint64_t seen = 0;
+  for (;;) {
+    int spins = 0;
+    while (__atomic_load_n(&g_gen, __ATOMIC_ACQUIRE) == seen) {
+      if (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) return NULL;
+      if (++spins > 4000) {
+        pthread_mutex_lock(&g_mu);
+        while (__atomic_load_n(&g_gen, __ATOMIC_ACQUIRE) == seen && !g_stop) {
+          pthread_cond_wait(&g_cv_work, &g_mu);
+        }
+        pthread_mutex_unlock(&g_mu);
+        if (g_stop) return NULL;
+      }
+    }
+    seen = __atomic_load_n(&g_gen, __ATOMIC_ACQUIRE);
+    if (tid < g_nthreads) {
+      g_fn(tid, g_nthreads, g_args);
+      if (__atomic_sub_fetch(&g_remaining, 1, __ATOMIC_RELEASE) == 0) {
+        pthread_mutex_lock(&g_mu);
+        pthread_cond_signal(&g_cv_done);
+        pthread_mutex_unlock(&g_mu);
+      }
+    }
+  }
+}
+
+static void ensure_pool(int n) {
+  if (n > MAX_WORKERS) n = MAX_WORKERS;
+  if (n <= g_started + 1) return;
+  pthread_mutex_lock(&g_mu);
+  for (int t = g_started + 1; t < n; t++) {
+    pthread_create(&g_threads[t], NULL, worker_main, (void*)(intptr_t)t);
+    g_started++;
+  }
+  pthread_mutex_unlock(&g_mu);
+}
+
+void uc_pool_run(void *fn_ptr, int nthreads, void **args) {
+  uc_fn_t fn = (uc_fn_t)fn_ptr;
+  if (nthreads <= 1) {
+    fn(0, 1, args);
+    return;
+  }
+  if (nthreads > MAX_WORKERS) nthreads = MAX_WORKERS;
+  ensure_pool(nthreads);
+  g_fn = fn;
+  g_args = args;
+  g_nthreads = nthreads;
+  __atomic_store_n(&g_remaining, nthreads - 1, __ATOMIC_RELEASE);
+  pthread_mutex_lock(&g_mu);
+  __atomic_add_fetch(&g_gen, 1, __ATOMIC_RELEASE);
+  pthread_cond_broadcast(&g_cv_work);
+  pthread_mutex_unlock(&g_mu);
+
+  fn(0, nthreads, args);
+
+  int spins = 0;
+  while (__atomic_load_n(&g_remaining, __ATOMIC_ACQUIRE) > 0) {
+    if (++spins > 8000) {
+      pthread_mutex_lock(&g_mu);
+      while (__atomic_load_n(&g_remaining, __ATOMIC_ACQUIRE) > 0) {
+        pthread_cond_wait(&g_cv_done, &g_mu);
+      }
+      pthread_mutex_unlock(&g_mu);
+    }
+  }
+}
+"""
+
+_POOL_LIB: ctypes.CDLL | None = None
+_DEFAULT_NTHREADS = max(1, min(64, os.cpu_count() or 1))
+
+
+def get_num_threads() -> int:
+  val = os.environ.get("UC_THREADS")
+  if val:
+    return max(1, min(64, int(val)))
+  return _DEFAULT_NTHREADS
 
 
 def _cache_dir() -> pathlib.Path:
@@ -27,8 +131,9 @@ def _cache_dir() -> pathlib.Path:
     return fallback
 
 
-def _build_lib(src: str, flags: tuple[str, ...]) -> ctypes.CDLL:
-  key = hashlib.sha256((" ".join(flags) + "\n" + src).encode("utf-8")).hexdigest()[:24]
+def _build_lib(src: str, flags: tuple[str, ...], extra_flags: tuple[str, ...] = ()) -> ctypes.CDLL:
+  all_flags = flags + extra_flags
+  key = hashlib.sha256((" ".join(all_flags) + "\n" + src).encode("utf-8")).hexdigest()[:24]
   if key in _LIB_CACHE:
     return _LIB_CACHE[key]
 
@@ -41,7 +146,7 @@ def _build_lib(src: str, flags: tuple[str, ...]) -> ctypes.CDLL:
     try:
       with os.fdopen(fd_c, "w") as f:
         f.write(src)
-      cmd = ["clang", "-shared", "-fPIC", *flags, c_tmp, "-o", so_tmp, "-lm"]
+      cmd = ["clang", "-shared", "-fPIC", *all_flags, c_tmp, "-o", so_tmp, "-lm"]
       proc = subprocess.run(cmd, capture_output=True, text=True)
       if proc.returncode != 0:
         raise CompileError(f"clang failed:\n{proc.stderr}\n--- C source ---\n{src}")
@@ -57,6 +162,15 @@ def _build_lib(src: str, flags: tuple[str, ...]) -> ctypes.CDLL:
   return lib
 
 
+def _get_pool_lib() -> ctypes.CDLL:
+  global _POOL_LIB
+  if _POOL_LIB is None:
+    _POOL_LIB = _build_lib(_POOL_C_SRC, ("-O3",), ("-pthread",))
+    _POOL_LIB.uc_pool_run.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    _POOL_LIB.uc_pool_run.restype = None
+  return _POOL_LIB
+
+
 def compile_c(src: str, flags: tuple[str, ...] = _DEFAULT_FLAGS) -> ctypes.CDLL:
   """Compile C99 source exporting `int uc_main(void)`."""
   lib = _build_lib(src, flags)
@@ -65,11 +179,21 @@ def compile_c(src: str, flags: tuple[str, ...] = _DEFAULT_FLAGS) -> ctypes.CDLL:
   return lib
 
 
-def compile_kernel_c(src: str, flags: tuple[str, ...] = _DEFAULT_FLAGS) -> ctypes.CDLL:
-  """Compile C99 source exporting `int uc_kernel(void **args)`."""
+def compile_kernel_c(src: str, flags: tuple[str, ...] | None = None,
+                     is_par: bool = False, is_par_reduce: bool = False) -> ctypes.CDLL:
+  """Compile C99 kernel source (serial, parallel, or two-stage parallel reduction)."""
+  if flags is None:
+    flags = _DEFAULT_FLAGS if os.environ.get("UC_OPT") == "0" else _OPT_FLAGS
   lib = _build_lib(src, flags)
-  lib.uc_kernel.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-  lib.uc_kernel.restype = ctypes.c_int
+  if is_par or is_par_reduce:
+    lib.uc_kernel_par.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    lib.uc_kernel_par.restype = None
+    if is_par_reduce:
+      lib.uc_kernel_reduce_final.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+      lib.uc_kernel_reduce_final.restype = ctypes.c_int
+  else:
+    lib.uc_kernel.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.uc_kernel.restype = ctypes.c_int
   return lib
 
 
@@ -83,15 +207,43 @@ def run_c(prog: LinearProgram) -> None:
 
 
 def run_kernel_c(kernel: Kernel, bufs: dict[int, np.ndarray]) -> None:
-  """Render, compile, and launch a single Kernel on CPU."""
+  """Render, compile, and launch a single Kernel on CPU (serial or pthread-parallel)."""
   src = render_kernel_c(kernel)
-  lib = compile_kernel_c(src)
-  ptrs = (ctypes.c_void_p * len(kernel.params))(
-    *(bufs[p.id].ctypes.data for p in kernel.params)
-  )
+  is_pr = kernel.par_reduce is not None
+  is_par = kernel.has_parallel_loop()
+  lib = compile_kernel_c(src, is_par=is_par, is_par_reduce=is_pr)
+
   stats.kernels += 1
   stats.flops += kernel.est_flops()
   stats.bytes += kernel.est_bytes()
-  rc = lib.uc_kernel(ptrs)
-  if rc != 0:
-    raise AssertFailure(f"line {rc}: assert failed in C kernel {kernel.name}")
+
+  if is_pr:
+    nt = get_num_threads()
+    dt = kernel.par_reduce.red_acc.dtype
+    np_dt = np.uint16 if dt == "bf16" else dt.np
+    partials = np.zeros(max(1, nt * kernel.par_reduce.out_size), dtype=np_dt)
+    ptrs = (ctypes.c_void_p * (len(kernel.params) + 1))(
+      *(bufs[p.id].ctypes.data for p in kernel.params),
+      partials.ctypes.data,
+    )
+    pool = _get_pool_lib()
+    fn_addr = ctypes.cast(lib.uc_kernel_par, ctypes.c_void_p)
+    pool.uc_pool_run(fn_addr, nt, ptrs)
+    rc = lib.uc_kernel_reduce_final(ptrs, nt)
+    if rc != 0:
+      raise AssertFailure(f"line {rc}: assert failed in C kernel {kernel.name}")
+  elif is_par:
+    nt = get_num_threads()
+    ptrs = (ctypes.c_void_p * len(kernel.params))(
+      *(bufs[p.id].ctypes.data for p in kernel.params)
+    )
+    pool = _get_pool_lib()
+    fn_addr = ctypes.cast(lib.uc_kernel_par, ctypes.c_void_p)
+    pool.uc_pool_run(fn_addr, nt, ptrs)
+  else:
+    ptrs = (ctypes.c_void_p * len(kernel.params))(
+      *(bufs[p.id].ctypes.data for p in kernel.params)
+    )
+    rc = lib.uc_kernel(ptrs)
+    if rc != 0:
+      raise AssertFailure(f"line {rc}: assert failed in C kernel {kernel.name}")

@@ -100,10 +100,53 @@ class ScatterAddStmt:
   val: UOp
 
 
+@dataclass(frozen=True)
+class IfStmt:
+  cond: UOp
+  body: list
+
+
+@dataclass(frozen=True)
+class ParReducePlan:
+  """Two-stage parallel reduction metadata (Phase 1: per-thread partial, Phase 2: combine + epilogue)."""
+  out_alloc: BufferAlloc
+  out_size: int
+  red_loop: LoopStmt
+  red_acc: UOp
+  rop: str
+  init: UOp
+  out_loops: tuple[LoopStmt, ...] = ()
+  epilogue: list = ()
+
+
+@dataclass(frozen=True)
+class RegTilePlan:
+  """Cache-blocked + register-tiled SGEMM microkernel metadata."""
+  mr: int
+  nr: int
+  bk: int
+  bm: int
+  bn: int
+  M: int
+  N: int
+  K: int
+  a_alloc: BufferAlloc
+  b_alloc: BufferAlloc
+  c_alloc: BufferAlloc
+  a_sm: int
+  a_sk: int
+  b_sk: int
+  b_sn: int
+  c_sm: int
+  c_sn: int
+  acc_uop: UOp
+  has_relu: bool = False
+
+
 Stmt = (
   AllocStmt | CopyStmt | LoadStmt | StoreStmt | ComputeStmt
   | LoopStmt | ReduceStmt | AccumStmt | ZeroStmt | ScatterAddStmt
-  | AssertStmt | AssertCloseStmt
+  | IfStmt | AssertStmt | AssertCloseStmt
 )
 
 
@@ -145,6 +188,9 @@ def _render_stmts(stmts: list[Stmt]) -> str:
         lines.append(f"{indent}zero b{st.alloc.id}")
       elif isinstance(st, ScatterAddStmt):
         lines.append(f"{indent}scatter_add b{st.alloc.id}[{nm(st.idx)}] += {nm(st.val)}")
+      elif isinstance(st, IfStmt):
+        lines.append(f"{indent}if {nm(st.cond)}:")
+        fmt(st.body, indent + "  ")
       elif isinstance(st, AssertStmt):
         args = ", ".join(nm(a) for a in st.args)
         lines.append(f"{indent}assert({args})  # line {st.line}")
@@ -169,6 +215,22 @@ class Kernel:
   name: str
   params: list[BufferAlloc]
   body: list[Stmt]
+  par_reduce: ParReducePlan | None = None
+  reg_tile: RegTilePlan | None = None
+
+  def has_parallel_loop(self) -> bool:
+    if self.reg_tile is not None or self.par_reduce is not None:
+      return True
+    def walk(sl: list) -> bool:
+      for st in sl:
+        if isinstance(st, LoopStmt):
+          if st.scope is ExecScope.PARALLEL or walk(st.body):
+            return True
+        elif isinstance(st, IfStmt):
+          if walk(st.body):
+            return True
+      return False
+    return walk(self.body)
 
   def render(self) -> str:
     ps = ", ".join(f"b{a.id}:{a.dtype}[{a.size}]" for a in self.params)
@@ -181,6 +243,8 @@ class Kernel:
         if isinstance(st, LoopStmt):
           total += walk(st.body, mult * st.bound)
         elif isinstance(st, ReduceStmt):
+          total += walk(st.body, mult)
+        elif isinstance(st, IfStmt):
           total += walk(st.body, mult)
         elif isinstance(st, AccumStmt) and st.acc.dtype.is_float:
           total += mult

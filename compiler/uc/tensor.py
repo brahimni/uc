@@ -493,7 +493,7 @@ class Tensor:
   def softmax(self, axis: int = -1) -> Tensor:
     m = self.max(axis=axis, keepdim=True)
     e = (self - m).exp()
-    return e / e.sum(axis=axis, keepdim=True)
+    return e * e.sum(axis=axis, keepdim=True).reciprocal()
 
   def log_softmax(self, axis: int = -1) -> Tensor:
     m = self.max(axis=axis, keepdim=True)

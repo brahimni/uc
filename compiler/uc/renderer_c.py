@@ -1,12 +1,11 @@
-"""Weeks 3–5: Render Stage 4 LinearProgram / Kernel -> portable C99 source.
+"""Weeks 3–7: Render Stage 4 LinearProgram / Kernel -> high-performance portable C99.
 
-Compiles with `clang -O2 -fwrapv -ffp-contract=off -shared -fPIC -lm`.
-Guards all C UB traps:
-  * INT32_MIN rendered as (-2147483647 - 1)
-  * f32 constants rendered with exact C99 hex floats + f suffix
-  * f32 max/min propagate NaN (raw fmaxf/fminf drop NaN)
-  * i32 div/mod guard INT32_MIN / -1 and INT32_MIN % -1
-  * i32 shl uses uint32_t cast to avoid UB on negative left operand
+Supports:
+  * Standard scalar kernels (`uc_kernel`) with `__restrict__` pointers
+  * Parallel loops (`ExecScope.PARALLEL`) inside `uc_kernel_par(tid, nthreads, args)`
+  * SIMD & unroll pragmas (`ExecScope.SIMD`, `ExecScope.UNROLL`)
+  * Two-stage parallel reductions (`ParReducePlan`) with 4x ILP vector accumulators
+  * Register-blocked cache-tiled SGEMM microkernels (`RegTilePlan`, 4x8 NEON/vector float4)
 """
 from __future__ import annotations
 import itertools
@@ -15,12 +14,16 @@ import os
 import sys
 from uc.dtype import DType, dtypes
 from uc.errors import CompileError
+from uc.ir import ExecScope
 from uc.linearize import (
   AccumStmt, AllocStmt, AssertCloseStmt, AssertStmt, ComputeStmt, CopyStmt,
-  Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt, ZeroStmt,
+  IfStmt, Kernel, LinearProgram, LoadStmt, LoopStmt, ParReducePlan, ReduceStmt,
+  RegTilePlan, ScatterAddStmt, StoreStmt, ZeroStmt,
 )
 from uc.symbolic import I32_MIN
 from uc.uop import Ops, UOp
+
+_USE_FAST_EXP2 = False
 
 _PREAMBLE = """\
 #include <stdbool.h>
@@ -28,6 +31,9 @@ _PREAMBLE = """\
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+
+typedef float uc_f32x4 __attribute__((ext_vector_type(4)));
+typedef int32_t uc_i32x4 __attribute__((ext_vector_type(4)));
 
 static inline float uc_fmaxf(float a, float b) {
   return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
@@ -67,6 +73,24 @@ static inline uint16_t uc_f32_to_bf16(float f) {
   memcpy(&u, &f, sizeof(u));
   uint32_t rb = u + 0x7FFFu + ((u >> 16) & 1u);
   return (uint16_t)(rb >> 16);
+}
+static inline float uc_exp2f_fast(float x) {
+  // Branchless NEON-vectorizable range-reduced degree-6 2^x (< 2e-7 rel err)
+  float xc = x < -126.0f ? -126.0f : (x > 127.0f ? 127.0f : x);
+  float kf = floorf(xc + 0.5f);
+  float f = xc - kf;
+  int32_t k = (int32_t)kf;
+  float p = 1.5403530e-4f;
+  p = p * f + 1.3333558e-3f;
+  p = p * f + 9.6181291e-3f;
+  p = p * f + 5.5504109e-2f;
+  p = p * f + 2.4022651e-1f;
+  p = p * f + 6.9314718e-1f;
+  p = p * f + 1.0f;
+  uint32_t bits = (uint32_t)(k + 127) << 23;
+  float s;
+  memcpy(&s, &bits, sizeof(s));
+  return x <= -126.0f ? 0.0f : (x >= 128.0f ? INFINITY : p * s);
 }
 """
 
@@ -109,10 +133,8 @@ def _c_const(dt: DType, val) -> str:
     return f"(_Float16){fv.hex()}f"
   if dt == dtypes.f32:
     fv = float(val)
-    if math.isnan(fv):
-      return "NAN"
-    if math.isinf(fv):
-      return "(-INFINITY)" if fv < 0 else "INFINITY"
+    if math.isnan(fv): return "NAN"
+    if math.isinf(fv): return "(-INFINITY)" if fv < 0 else "INFINITY"
     return f"{fv.hex()}f"
   raise CompileError(f"cannot render C literal for {dt}: {val!r}")
 
@@ -131,8 +153,6 @@ def _c_expr(u: UOp, ref) -> str:
       return f"uc_f32_to_bf16((float)({x}))"
     if ddt == dtypes.bool:
       return f"(({x}) != 0)"
-    if sdt.is_float and ddt.is_int:
-      return f"(({_ctype(ddt)})({x}))"
     return f"(({_ctype(ddt)})({x}))"
   if op is Ops.WHERE:
     return f"(({ref(u.src[0])}) ? ({ref(u.src[1])}) : ({ref(u.src[2])}))"
@@ -142,7 +162,8 @@ def _c_expr(u: UOp, ref) -> str:
     if op is Ops.NEG: return f"(-({a}))"
     if op is Ops.NOT: return f"(!({a}))"
     if op is Ops.SQRT: return f"sqrtf({a})"
-    if op is Ops.EXP2: return f"exp2f({a})"
+    if op is Ops.EXP2:
+      return f"uc_exp2f_fast({a})" if _USE_FAST_EXP2 else f"exp2f({a})"
     if op is Ops.LOG2: return f"log2f({a})"
     if op is Ops.SIN: return f"sinf({a})"
     if op is Ops.RECIP: return f"(1.0f / ({a}))"
@@ -176,6 +197,22 @@ def _c_expr(u: UOp, ref) -> str:
     if op is Ops.SHL: return f"uc_shl({a}, {b})"
     if op is Ops.SHR: return f"(({a}) >> ({b}))"
   raise CompileError(f"cannot render C op {op.name} on {dt}")
+
+
+def _emit_accum(an: str, vn: str, rop: str, dt: DType) -> str:
+  if rop == "add":
+    return f"{an} = {an} + ({vn});"
+  if rop == "mul":
+    return f"{an} = {an} * ({vn});"
+  if rop == "max":
+    if dt == dtypes.i32: return f"{an} = uc_imax({an}, {vn});"
+    if dt.is_int: return f"{an} = ({an} >= ({vn}) ? {an} : ({vn}));"
+    if dt == dtypes.f16: return f"{an} = (_Float16)uc_fmaxf((float){an}, (float)({vn}));"
+    return f"{an} = uc_fmaxf({an}, {vn});"
+  if dt == dtypes.i32: return f"{an} = uc_imin({an}, {vn});"
+  if dt.is_int: return f"{an} = ({an} <= ({vn}) ? {an} : ({vn}));"
+  if dt == dtypes.f16: return f"{an} = (_Float16)uc_fminf((float){an}, (float)({vn}));"
+  return f"{an} = uc_fminf({an}, {vn});"
 
 
 def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str],
@@ -218,9 +255,27 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
     elif isinstance(st, ComputeStmt):
       ct = _ctype(st.out.dtype)
       body_lines.append(f"{indent}{ct} {get_name(st.out)} = {_c_expr(st.out, ref)};")
+    elif isinstance(st, IfStmt):
+      body_lines.append(f"{indent}if ({ref(st.cond)}) {{")
+      _emit_body(st.body, indent + "  ", body_lines, inits, buf_name, names, ctr, fail_stmt)
+      body_lines.append(f"{indent}}}")
     elif isinstance(st, LoopStmt):
       rn = get_name(st.range_uop)
-      body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
+      if st.scope is ExecScope.PARALLEL:
+        body_lines.append(f"{indent}int32_t {rn}_s = (int32_t)(((int64_t)tid * {st.bound}) / nthreads);")
+        body_lines.append(f"{indent}int32_t {rn}_e = (int32_t)(((int64_t)(tid + 1) * {st.bound}) / nthreads);")
+        body_lines.append(f"{indent}for (int32_t {rn} = {rn}_s; {rn} < {rn}_e; {rn}++) {{")
+      elif st.scope is ExecScope.UNROLL:
+        if st.bound <= 16:
+          body_lines.append(f"{indent}#pragma clang loop unroll(full)")
+        else:
+          body_lines.append(f"{indent}#pragma clang loop unroll_count(4)")
+        body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
+      elif st.scope is ExecScope.SIMD:
+        body_lines.append(f"{indent}#pragma clang loop vectorize(enable) interleave(enable)")
+        body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
+      else:
+        body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
       _emit_body(st.body, indent + "  ", body_lines, inits, buf_name, names, ctr, fail_stmt)
       body_lines.append(f"{indent}}}")
     elif isinstance(st, ReduceStmt):
@@ -228,23 +283,7 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
       body_lines.append(f"{indent}{ct} {get_name(st.out)} = {ref(st.init)};")
       _emit_body(st.body, indent, body_lines, inits, buf_name, names, ctr, fail_stmt)
     elif isinstance(st, AccumStmt):
-      an = get_name(st.acc)
-      vn = ref(st.val)
-      dt = st.acc.dtype
-      if st.rop == "add":
-        body_lines.append(f"{indent}{an} = {an} + ({vn});")
-      elif st.rop == "mul":
-        body_lines.append(f"{indent}{an} = {an} * ({vn});")
-      elif st.rop == "max":
-        if dt == dtypes.i32: body_lines.append(f"{indent}{an} = uc_imax({an}, {vn});")
-        elif dt.is_int: body_lines.append(f"{indent}{an} = ({an} >= ({vn}) ? {an} : ({vn}));")
-        elif dt == dtypes.f16: body_lines.append(f"{indent}{an} = (_Float16)uc_fmaxf((float){an}, (float)({vn}));")
-        else: body_lines.append(f"{indent}{an} = uc_fmaxf({an}, {vn});")
-      else:
-        if dt == dtypes.i32: body_lines.append(f"{indent}{an} = uc_imin({an}, {vn});")
-        elif dt.is_int: body_lines.append(f"{indent}{an} = ({an} <= ({vn}) ? {an} : ({vn}));")
-        elif dt == dtypes.f16: body_lines.append(f"{indent}{an} = (_Float16)uc_fminf((float){an}, (float)({vn}));")
-        else: body_lines.append(f"{indent}{an} = uc_fminf({an}, {vn});")
+      body_lines.append(f"{indent}{_emit_accum(get_name(st.acc), ref(st.val), st.rop, st.acc.dtype)}")
     elif isinstance(st, AssertStmt):
       if len(st.args) == 1:
         cond = ref(st.args[0])
@@ -259,6 +298,180 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
       body_lines.append(
         f"{indent}if (!uc_isclose({ref(st.a)}, {ref(st.b)}, {atol_s}, {rtol_s})) {{ {fail_stmt(st.line)} }}"
       )
+
+
+def _render_reg_tile_c(kernel: Kernel, rt: RegTilePlan) -> str:
+  """Render a high-performance cache-blocked 4x8 NEON/vector float4 SGEMM kernel."""
+  buf_name = {a.id: f"b{i}" for i, a in enumerate(kernel.params)}
+  a_n = buf_name[rt.a_alloc.id]
+  b_n = buf_name[rt.b_alloc.id]
+  c_n = buf_name[rt.c_alloc.id]
+  epi = "((v) > 0.0f ? (v) : 0.0f)" if rt.has_relu else "(v)"
+
+  decls = [f"  {_ctype(a.dtype)} * __restrict__ {buf_name[a.id]} = ({_ctype(a.dtype)}*)args[{i}];"
+           for i, a in enumerate(kernel.params)]
+
+  if rt.b_sn == 1:
+    inner = f"""\
+static inline void uc_load_f4(const float *p, uc_f32x4 *out) {{
+  memcpy(out, p, sizeof(uc_f32x4));
+}}
+static inline void uc_store_f4(float *p, uc_f32x4 v) {{
+  memcpy(p, &v, sizeof(uc_f32x4));
+}}
+void uc_kernel_par(int tid, int nthreads, void **args) {{
+{chr(10).join(decls)}
+  const int32_t M = {rt.M}, N = {rt.N}, K = {rt.K};
+  const int32_t BM = {rt.bm}, BN = {rt.bn}, BK = {rt.bk};
+  const int32_t total_mb = (M + BM - 1) / BM;
+  const int32_t mb_s = (int32_t)(((int64_t)tid * total_mb) / nthreads);
+  const int32_t mb_e = (int32_t)(((int64_t)(tid + 1) * total_mb) / nthreads);
+  for (int32_t mb = mb_s; mb < mb_e; mb++) {{
+    int32_t m0 = mb * BM;
+    int32_t m_end = m0 + BM < M ? m0 + BM : M;
+    for (int32_t n0 = 0; n0 < N; n0 += BN) {{
+      int32_t n_end = n0 + BN < N ? n0 + BN : N;
+      int32_t m = m0;
+      for (; m + 4 <= m_end; m += 4) {{
+        int32_t n = n0;
+        for (; n + 8 <= n_end; n += 8) {{
+          uc_f32x4 c00 = {{0}}, c01 = {{0}};
+          uc_f32x4 c10 = {{0}}, c11 = {{0}};
+          uc_f32x4 c20 = {{0}}, c21 = {{0}};
+          uc_f32x4 c30 = {{0}}, c31 = {{0}};
+          for (int32_t k0 = 0; k0 < K; k0 += BK) {{
+            int32_t k_end = k0 + BK < K ? k0 + BK : K;
+            for (int32_t k = k0; k < k_end; k++) {{
+              uc_f32x4 bv0, bv1;
+              const float *bp = {b_n} + (int64_t)k * {rt.b_sk} + n;
+              uc_load_f4(bp, &bv0);
+              uc_load_f4(bp + 4, &bv1);
+              float av0 = {a_n}[(int64_t)(m + 0) * {rt.a_sm} + (int64_t)k * {rt.a_sk}];
+              float av1 = {a_n}[(int64_t)(m + 1) * {rt.a_sm} + (int64_t)k * {rt.a_sk}];
+              float av2 = {a_n}[(int64_t)(m + 2) * {rt.a_sm} + (int64_t)k * {rt.a_sk}];
+              float av3 = {a_n}[(int64_t)(m + 3) * {rt.a_sm} + (int64_t)k * {rt.a_sk}];
+              c00 += av0 * bv0; c01 += av0 * bv1;
+              c10 += av1 * bv0; c11 += av1 * bv1;
+              c20 += av2 * bv0; c21 += av2 * bv1;
+              c30 += av3 * bv0; c31 += av3 * bv1;
+            }}
+          }}
+          float r0[8], r1[8], r2[8], r3[8];
+          uc_store_f4(r0, c00); uc_store_f4(r0 + 4, c01);
+          uc_store_f4(r1, c10); uc_store_f4(r1 + 4, c11);
+          uc_store_f4(r2, c20); uc_store_f4(r2 + 4, c21);
+          uc_store_f4(r3, c30); uc_store_f4(r3 + 4, c31);
+          for (int32_t j = 0; j < 8; j++) {{
+            float v;
+            v = r0[j]; {c_n}[(int64_t)(m + 0) * {rt.c_sm} + (int64_t)(n + j) * {rt.c_sn}] = {epi};
+            v = r1[j]; {c_n}[(int64_t)(m + 1) * {rt.c_sm} + (int64_t)(n + j) * {rt.c_sn}] = {epi};
+            v = r2[j]; {c_n}[(int64_t)(m + 2) * {rt.c_sm} + (int64_t)(n + j) * {rt.c_sn}] = {epi};
+            v = r3[j]; {c_n}[(int64_t)(m + 3) * {rt.c_sm} + (int64_t)(n + j) * {rt.c_sn}] = {epi};
+          }}
+        }}
+        for (; n < n_end; n++) {{
+          float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+          for (int32_t k = 0; k < K; k++) {{
+            float bv = {b_n}[(int64_t)k * {rt.b_sk} + n];
+            s0 += {a_n}[(int64_t)(m + 0) * {rt.a_sm} + (int64_t)k * {rt.a_sk}] * bv;
+            s1 += {a_n}[(int64_t)(m + 1) * {rt.a_sm} + (int64_t)k * {rt.a_sk}] * bv;
+            s2 += {a_n}[(int64_t)(m + 2) * {rt.a_sm} + (int64_t)k * {rt.a_sk}] * bv;
+            s3 += {a_n}[(int64_t)(m + 3) * {rt.a_sm} + (int64_t)k * {rt.a_sk}] * bv;
+          }}
+          float v;
+          v = s0; {c_n}[(int64_t)(m + 0) * {rt.c_sm} + (int64_t)n * {rt.c_sn}] = {epi};
+          v = s1; {c_n}[(int64_t)(m + 1) * {rt.c_sm} + (int64_t)n * {rt.c_sn}] = {epi};
+          v = s2; {c_n}[(int64_t)(m + 2) * {rt.c_sm} + (int64_t)n * {rt.c_sn}] = {epi};
+          v = s3; {c_n}[(int64_t)(m + 3) * {rt.c_sm} + (int64_t)n * {rt.c_sn}] = {epi};
+        }}
+      }}
+      for (; m < m_end; m++) {{
+        for (int32_t n = n0; n < n_end; n++) {{
+          float s = 0.0f;
+          for (int32_t k = 0; k < K; k++) {{
+            s += {a_n}[(int64_t)m * {rt.a_sm} + (int64_t)k * {rt.a_sk}] * {b_n}[(int64_t)k * {rt.b_sk} + n];
+          }}
+          float v = s;
+          {c_n}[(int64_t)m * {rt.c_sm} + (int64_t)n * {rt.c_sn}] = {epi};
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+  else:
+    # Transposed B fallback: cache-blocked parallel loop
+    inner = f"""\
+void uc_kernel_par(int tid, int nthreads, void **args) {{
+{chr(10).join(decls)}
+  const int32_t M = {rt.M}, N = {rt.N}, K = {rt.K};
+  const int32_t mb_s = (int32_t)(((int64_t)tid * M) / nthreads);
+  const int32_t mb_e = (int32_t)(((int64_t)(tid + 1) * M) / nthreads);
+  for (int32_t m = mb_s; m < mb_e; m++) {{
+    for (int32_t n = 0; n < N; n++) {{
+      float s = 0.0f;
+      #pragma clang loop vectorize(enable) interleave(enable)
+      for (int32_t k = 0; k < K; k++) {{
+        s += {a_n}[(int64_t)m * {rt.a_sm} + (int64_t)k * {rt.a_sk}] * {b_n}[(int64_t)k * {rt.b_sk} + (int64_t)n * {rt.b_sn}];
+      }}
+      float v = s;
+      {c_n}[(int64_t)m * {rt.c_sm} + (int64_t)n * {rt.c_sn}] = {epi};
+    }}
+  }}
+}}
+"""
+  return _PREAMBLE + "\n" + inner
+
+
+def _render_par_reduce_c(kernel: Kernel, pr: ParReducePlan) -> str:
+  """Render a two-stage parallel reduction: Phase 1 per-thread partial -> Phase 2 combine + epilogue."""
+  buf_name = {a.id: f"b{i}" for i, a in enumerate(kernel.params)}
+  part_idx = len(kernel.params)
+  dt = pr.red_acc.dtype
+  ct = _ctype(dt)
+  init_s = _c_const(dt, pr.init.arg)
+  decls = [f"  {_ctype(a.dtype)} * __restrict__ {buf_name[a.id]} = ({_ctype(a.dtype)}*)args[{i}];"
+           for i, a in enumerate(kernel.params)]
+  decls.append(f"  {ct} * __restrict__ partials = ({ct}*)args[{part_idx}];")
+
+  names: dict[UOp, str] = {}
+  ctr = itertools.count()
+  r_uop = pr.red_loop.range_uop
+  r_name = f"v{next(ctr)}"
+  names[r_uop] = r_name
+  acc_name = f"v{next(ctr)}"
+  names[pr.red_acc] = acc_name
+
+  p1_body: list[str] = []
+  # Emit reduction loop body with slice [r_s, r_e)
+  p1_body.append(f"  {ct} {acc_name} = {init_s};")
+  p1_body.append(f"  int32_t {r_name}_s = (int32_t)(((int64_t)tid * {pr.red_loop.bound}) / nthreads);")
+  p1_body.append(f"  int32_t {r_name}_e = (int32_t)(((int64_t)(tid + 1) * {pr.red_loop.bound}) / nthreads);")
+  p1_body.append(f"  #pragma clang loop vectorize(enable) interleave(enable)")
+  p1_body.append(f"  for (int32_t {r_name} = {r_name}_s; {r_name} < {r_name}_e; {r_name}++) {{")
+  _emit_body(pr.red_loop.body, "    ", p1_body, [], buf_name, names, ctr, lambda l: "")
+  p1_body.append(f"  }}")
+  p1_body.append(f"  partials[tid] = {acc_name};")
+
+  p2_names: dict[UOp, str] = {}
+  p2_ctr = itertools.count()
+  p2_acc = f"v{next(p2_ctr)}"
+  p2_names[pr.red_acc] = p2_acc
+  p2_body: list[str] = []
+  p2_body.append(f"  {ct} {p2_acc} = {init_s};")
+  p2_body.append(f"  for (int32_t t = 0; t < nthreads; t++) {{")
+  p2_body.append(f"    {_emit_accum(p2_acc, 'partials[t]', pr.rop, dt)}")
+  p2_body.append(f"  }}")
+  _emit_body(list(pr.epilogue), "  ", p2_body, [], buf_name, p2_names, p2_ctr, lambda l: f"return {l};")
+  p2_body.append("  return 0;")
+
+  return (
+    _PREAMBLE
+    + "\nvoid uc_kernel_par(int tid, int nthreads, void **args) {\n"
+    + "\n".join(decls) + "\n" + "\n".join(p1_body) + "\n}\n"
+    + "\nint uc_kernel_reduce_final(void **args, int nthreads) {\n"
+    + "\n".join(decls) + "\n" + "\n".join(p2_body) + "\n}\n"
+  )
 
 
 def render_c(prog: LinearProgram) -> str:
@@ -290,18 +503,44 @@ def render_c(prog: LinearProgram) -> str:
 
 
 def render_kernel_c(kernel: Kernel) -> str:
-  """Render a Stage 4 Kernel into alpha-normalized C99 source exporting `int uc_kernel(void **args)`."""
-  body_lines: list[str] = []
-  buf_name = {a.id: f"b{i}" for i, a in enumerate(kernel.params)}
-  for i, a in enumerate(kernel.params):
-    ct = _ctype(a.dtype)
-    body_lines.append(f"  {ct} *{buf_name[a.id]} = ({ct}*)args[{i}];")
-  _emit_body(
-    kernel.body, "  ", body_lines, [], buf_name, {}, itertools.count(),
-    lambda line: f"return {line};",
-  )
-  body_lines.append("  return 0;")
-  src = _PREAMBLE + f"\nint uc_kernel(void **args) {{\n" + "\n".join(body_lines) + "\n}\n"
+  """Render a Stage 4 Kernel into alpha-normalized C99 source."""
+  global _USE_FAST_EXP2
+  prev = _USE_FAST_EXP2
+  _USE_FAST_EXP2 = os.environ.get("UC_OPT") != "0"
+  try:
+    return _render_kernel_c_impl(kernel)
+  finally:
+    _USE_FAST_EXP2 = prev
+
+
+def _render_kernel_c_impl(kernel: Kernel) -> str:
+  if kernel.reg_tile is not None:
+    src = _render_reg_tile_c(kernel, kernel.reg_tile)
+  elif kernel.par_reduce is not None:
+    src = _render_par_reduce_c(kernel, kernel.par_reduce)
+  elif kernel.has_parallel_loop():
+    body_lines: list[str] = []
+    buf_name = {a.id: f"b{i}" for i, a in enumerate(kernel.params)}
+    for i, a in enumerate(kernel.params):
+      ct = _ctype(a.dtype)
+      body_lines.append(f"  {ct} * __restrict__ {buf_name[a.id]} = ({ct}*)args[{i}];")
+    _emit_body(
+      kernel.body, "  ", body_lines, [], buf_name, {}, itertools.count(),
+      lambda line: "return;",
+    )
+    src = _PREAMBLE + "\nvoid uc_kernel_par(int tid, int nthreads, void **args) {\n" + "\n".join(body_lines) + "\n}\n"
+  else:
+    body_lines = []
+    buf_name = {a.id: f"b{i}" for i, a in enumerate(kernel.params)}
+    for i, a in enumerate(kernel.params):
+      ct = _ctype(a.dtype)
+      body_lines.append(f"  {ct} * __restrict__ {buf_name[a.id]} = ({ct}*)args[{i}];")
+    _emit_body(
+      kernel.body, "  ", body_lines, [], buf_name, {}, itertools.count(),
+      lambda line: f"return {line};",
+    )
+    body_lines.append("  return 0;")
+    src = _PREAMBLE + "\nint uc_kernel(void **args) {\n" + "\n".join(body_lines) + "\n}\n"
 
   if int(os.environ.get("DEBUG", "0")) >= 2:
     print(f"=== DEBUG=2 Kernel {kernel.name} ===", file=sys.stderr)

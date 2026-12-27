@@ -135,7 +135,7 @@ def verify_stage3_bounds(roots: Iterable[UOp]) -> None:
 
 def _verify_stmts(stmts, alloc_map: dict, acc_map: dict) -> None:
   from uc.linearize import (
-    AccumStmt, AllocStmt, CopyStmt, LoadStmt, LoopStmt, ReduceStmt,
+    AccumStmt, AllocStmt, CopyStmt, IfStmt, LoadStmt, LoopStmt, ReduceStmt,
     ScatterAddStmt, StoreStmt, ZeroStmt,
   )
 
@@ -180,6 +180,8 @@ def _verify_stmts(stmts, alloc_map: dict, acc_map: dict) -> None:
         raise CompileError(f"LoopStmt bound must be > 0, got {st.bound}")
       if not isinstance(st.scope, ExecScope):
         raise CompileError(f"LoopStmt invalid ExecScope {st.scope!r}")
+      _verify_stmts(st.body, alloc_map, acc_map)
+    elif isinstance(st, IfStmt):
       _verify_stmts(st.body, alloc_map, acc_map)
     elif isinstance(st, ReduceStmt):
       if st.out.dtype != st.init.dtype:

@@ -288,7 +288,9 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
       ctx = _KernelCtx(buf_allocs=buf_allocs)
       out_ranges = tuple(ctx.new_range(d) for d in shape)
       src_node = m.src[0] if m.op is Ops.CONTIGUOUS else m
-      val = simplify(_lower_expr(src_node, out_ranges, ctx, other_mats))
+      val = _lower_expr(src_node, out_ranges, ctx, other_mats)
+      if val.dtype == dtypes.i32 or val.dtype == dtypes.bool or val.op is Ops.CONST:
+        val = simplify(val)
       flat_out = _flat_index(out_ranges, shape)
       k = _build_kernel(
         f"s2_k_{ki}", out_ranges, [val, flat_out], ctx,
@@ -314,8 +316,8 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
 
   verify_stage2(schedule, live_input_ids, lifespans)
 
-  # Allocate pooled arena for intermediates & fresh Buffers for targets
-  arena = np.zeros(max(1, arena_size), dtype=np.uint8) if arena_size > 0 else None
+  # Allocate pooled arena for intermediates & fresh Buffers for targets (np.empty: kernels overwrite output, SCATTER_ADD has ZeroStmt)
+  arena = np.empty(max(1, arena_size), dtype=np.uint8) if arena_size > 0 else None
   for item in schedule:
     oa = item.out_alloc
     st_dt = np_storage_dtype(oa.dtype)
@@ -324,14 +326,16 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
       view = np.frombuffer(arena, dtype=st_dt, count=oa.size, offset=oa.byte_offset)
       live_bufs[oa.id] = view
     else:
-      data = np.zeros(oa.size, dtype=st_dt)
+      data = np.empty(oa.size, dtype=st_dt)
       target_bufs[item.node] = Buffer(oa, data, dev)
       live_bufs[oa.id] = data
 
-  # Execute kernels in topological order
+  # Execute kernels in topological order (apply Stage 3 CPU optimizations on C backend)
   backend = os.environ.get("UC_BACKEND") or "c"
+  from uc.opt import optimize_kernel
   for item in schedule:
-    _launch_kernel(item.kernel, live_bufs, backend)
+    k = optimize_kernel(item.kernel) if backend == "c" else item.kernel
+    _launch_kernel(k, live_bufs, backend)
 
   for t in targets:
     if _is_live_leaf(t):

@@ -1,14 +1,15 @@
-"""Weeks 1–3: UIR text -> hash-consed UOps with strict static type checking (docs/uir-spec.md)."""
+"""Weeks 1–5: UIR text -> hash-consed UOps with strict static type & shape checking (docs/uir-spec.md)."""
 from __future__ import annotations
 from dataclasses import dataclass, field
 import itertools
 import math
 import re
+import weakref
 from uc.dtype import dtypes
 from uc.errors import CompileError
 from uc.ir import ExecScope
 from uc.symbolic import I32_MIN, I32_MAX
-from uc.uop import Ops, UOp
+from uc.uop import ALU1_OPS, ALU2_OPS, Ops, UOp
 
 _TOKEN = re.compile(
   r"\s*(?:(%[A-Za-z_][\w.]*)"
@@ -39,13 +40,23 @@ _ALLOWED_DT = {
   "sqrt": ("f32",), "exp2": ("f32",), "log2": ("f32",), "sin": ("f32",), "recip": ("f32",),
 }
 _UI_DTYPES = {"bool": dtypes.bool, "i32": dtypes.i32, "f32": dtypes.f32}
-_KWARGS = {"assertclose": {"atol", "rtol"}}
+_KWARGS = {"assertclose": {"atol", "rtol"}, "reduce": {"op", "pop"}}
 _ALL_OPS = (
   set(_ALU2_MAP) | set(_ALU1_MAP)
-  | {"where", "cast", "var", "assert", "assertclose", "prove", "buffer", "load", "store", "range", "end"}
+  | {
+    "where", "cast", "var", "assert", "assertclose", "prove",
+    "buffer", "load", "store", "range", "end",
+    "expand", "reduce", "index", "contiguous",
+    "reshape", "permute", "pad", "shrink", "flip",
+  }
 )
 
 BUFFER_OPS = frozenset({Ops.BUFFER, Ops.STORE, Ops.END, Ops.COPY, Ops.PARAM, Ops.LOCAL_ALLOC})
+TENSOR_OPS = frozenset({
+  Ops.TENSOR, Ops.EXPAND, Ops.REDUCE, Ops.INDEX, Ops.CONTIGUOUS,
+  Ops.RESHAPE, Ops.PERMUTE, Ops.PAD, Ops.SHRINK, Ops.FLIP,
+})
+MOVEMENT_OPS = frozenset({Ops.EXPAND, Ops.RESHAPE, Ops.PERMUTE, Ops.PAD, Ops.SHRINK, Ops.FLIP})
 
 
 def is_buffer_uop(u: UOp) -> bool:
@@ -74,6 +85,82 @@ def chain_root(u: UOp) -> UOp:
   while cur.op is Ops.STORE:
     cur = cur.src[0]
   return cur
+
+
+_shape_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def shape_of(u: UOp) -> tuple[int, ...]:
+  """Infer the tensor shape of a UOp iteratively (cached weakly)."""
+  cached = _shape_cache.get(u)
+  if cached is not None:
+    return cached
+  stack: list[tuple[UOp, bool]] = [(u, False)]
+  while stack:
+    node, expanded = stack.pop()
+    if node in _shape_cache:
+      continue
+    op = node.op
+    if op in (Ops.CONST, Ops.VAR, Ops.RANGE, Ops.LOAD, Ops.INDEX, Ops.ACC):
+      _shape_cache[node] = ()
+      continue
+    if op is Ops.TENSOR:
+      _shape_cache[node] = tuple(node.arg[0])
+      continue
+    if op in (Ops.EXPAND, Ops.RESHAPE):
+      _shape_cache[node] = tuple(node.arg)
+      continue
+    if op is Ops.PAD:
+      if not expanded:
+        stack.append((node, True))
+        stack.append((node.src[0], False))
+        continue
+      xs = _shape_cache[node.src[0]]
+      _shape_cache[node] = tuple(d + b + e for d, (b, e) in zip(xs, node.arg))
+      continue
+    if op is Ops.SHRINK:
+      _shape_cache[node] = tuple(e - s for s, e in node.arg)
+      continue
+    if op is Ops.PERMUTE:
+      if not expanded:
+        stack.append((node, True))
+        stack.append((node.src[0], False))
+        continue
+      xs = _shape_cache[node.src[0]]
+      _shape_cache[node] = tuple(xs[p] for p in node.arg)
+      continue
+    if op is Ops.REDUCE:
+      if not expanded:
+        stack.append((node, True))
+        stack.append((node.src[0], False))
+        continue
+      xs = _shape_cache[node.src[0]]
+      axes = set(node.arg[1])
+      _shape_cache[node] = tuple(d for i, d in enumerate(xs) if i not in axes)
+      continue
+    if op in (Ops.FLIP, Ops.CONTIGUOUS, Ops.DETACH, Ops.CAST, Ops.BITCAST) or op in ALU1_OPS:
+      if not expanded:
+        stack.append((node, True))
+        stack.append((node.src[0], False))
+        continue
+      _shape_cache[node] = _shape_cache[node.src[0]]
+      continue
+    if op in ALU2_OPS:
+      if not expanded:
+        stack.append((node, True))
+        stack.append((node.src[0], False))
+        continue
+      _shape_cache[node] = _shape_cache[node.src[0]]
+      continue
+    if op is Ops.WHERE:
+      if not expanded:
+        stack.append((node, True))
+        stack.append((node.src[1], False))
+        continue
+      _shape_cache[node] = _shape_cache[node.src[1]]
+      continue
+    _shape_cache[node] = ()
+  return _shape_cache[u]
 
 
 @dataclass
@@ -159,7 +246,35 @@ class _LineParser:
     if tok != ("p", p):
       raise CompileError(f"line {self.line}: expected {p!r}, got {tok[1]!r}")
 
+  def _list_to_tensor(self, lit: _ListLit) -> UOp:
+    L = self.line
+
+    def infer(item):
+      if isinstance(item, _ListLit):
+        if not item.items:
+          raise CompileError(f"line {L}: empty list literal")
+        s0, f0 = infer(item.items[0])
+        flat = list(f0)
+        for sub in item.items[1:]:
+          si, fi = infer(sub)
+          if si != s0:
+            raise CompileError(f"line {L}: ragged list literal")
+          flat.extend(fi)
+        return (len(item.items),) + s0, flat
+      if isinstance(item, UOp) and item.op is Ops.CONST:
+        return (), [item]
+      raise CompileError(f"line {L}: list literals may only contain literals")
+
+    shape, flat = infer(lit)
+    dts = {c.dtype for c in flat}
+    if len(dts) != 1:
+      raise CompileError(f"line {L}: mixed dtypes in list literal")
+    dt = dts.pop()
+    return UOp(Ops.TENSOR, dt, (), (shape, tuple(c.arg for c in flat)))
+
   def _need_val(self, x) -> UOp:
+    if isinstance(x, _ListLit):
+      return self._list_to_tensor(x)
     if not isinstance(x, UOp):
       raise CompileError(f"line {self.line}: expected a value, got {x!r}")
     if is_buffer_uop(x):
@@ -175,6 +290,26 @@ class _LineParser:
     if isinstance(x, UOp) and x.op is Ops.CONST and x.dtype == dtypes.i32:
       return int(x.arg)
     raise CompileError(f"line {self.line}: expected static i32 constant, got {x!r}")
+
+  def _flat_ints(self, args: list) -> tuple[int, ...]:
+    out: list[int] = []
+    for a in args:
+      if isinstance(a, _ListLit):
+        for it in a.items:
+          out.append(self._static_i32(it))
+      else:
+        out.append(self._static_i32(a))
+    return tuple(out)
+
+  def _static_pairs(self, a, op: str) -> tuple[tuple[int, int], ...]:
+    if not isinstance(a, _ListLit):
+      raise CompileError(f"line {self.line}: {op}: expected list of [a b] pairs")
+    pairs = []
+    for it in a.items:
+      if not isinstance(it, _ListLit) or len(it.items) != 2:
+        raise CompileError(f"line {self.line}: {op}: expected [a b] pair")
+      pairs.append((self._static_i32(it.items[0]), self._static_i32(it.items[1])))
+    return tuple(pairs)
 
   def atom(self):
     kind, v = self.take()
@@ -231,8 +366,15 @@ class _LineParser:
     if isinstance(a, str):
       raise CompileError(f"line {self.line}: unknown op {a!r}")
     if isinstance(a, _ListLit):
-      raise CompileError(f"line {self.line}: unexpected list literal")
+      return self._list_to_tensor(a)
     return a
+
+  def _const_vals(self, u: UOp):
+    if u.op is Ops.CONST:
+      return (u.arg,)
+    if u.op is Ops.TENSOR:
+      return u.arg[1]
+    return None
 
   def _build(self, op: str, args: list, kw: dict) -> UOp:
     L = self.line
@@ -247,13 +389,20 @@ class _LineParser:
       dts = {x.dtype for x in uargs}
       if len(dts) != 1:
         raise CompileError(f"line {L}: {op}: dtype mismatch {sorted(str(d) for d in dts)}")
+      shapes = {shape_of(x) for x in uargs}
+      if len(shapes) != 1:
+        raise CompileError(f"line {L}: {op}: shape mismatch {sorted(shapes)}")
       dt = uargs[0].dtype
       if str(dt) not in _ALLOWED_DT[op]:
         raise CompileError(f"line {L}: {op} not defined for {dt}")
-      if op in ("div", "mod") and dt == dtypes.i32 and uargs[1].op is Ops.CONST and uargs[1].arg == 0:
-        raise CompileError(f"line {L}: integer {op} by zero")
-      if op in ("shl", "shr") and uargs[1].op is Ops.CONST and not (0 <= uargs[1].arg <= 31):
-        raise CompileError(f"line {L}: shift amount {uargs[1].arg} out of range [0, 31]")
+      if op in ("div", "mod") and dt == dtypes.i32:
+        cv = self._const_vals(uargs[1])
+        if cv is not None and any(v == 0 for v in cv):
+          raise CompileError(f"line {L}: integer {op} by zero")
+      if op in ("shl", "shr"):
+        cv = self._const_vals(uargs[1])
+        if cv is not None and any(not (0 <= v <= 31) for v in cv):
+          raise CompileError(f"line {L}: shift amount out of range [0, 31]")
       uop = _ALU2_MAP[op] if op in _ALU2_MAP else _ALU1_MAP[op]
       out_dt = dtypes.bool if op.startswith("cmp") else dt
       return UOp(uop, out_dt, uargs)
@@ -265,6 +414,8 @@ class _LineParser:
         raise CompileError(f"line {L}: where condition must be bool, got {c.dtype}")
       if a.dtype != b.dtype:
         raise CompileError(f"line {L}: where: dtype mismatch {a.dtype} vs {b.dtype}")
+      if not (shape_of(c) == shape_of(a) == shape_of(b)):
+        raise CompileError(f"line {L}: where: shape mismatch {shape_of(c)}, {shape_of(a)}, {shape_of(b)}")
       return UOp(Ops.WHERE, a.dtype, (c, a, b))
 
     if op == "cast":
@@ -320,19 +471,19 @@ class _LineParser:
       need(2)
       b = self._need_buf(args[0], "load")
       idx = self._need_val(args[1])
-      if idx.dtype != dtypes.i32:
-        raise CompileError(f"line {L}: load: index must be i32, got {idx.dtype}")
+      if idx.dtype != dtypes.i32 or shape_of(idx) != ():
+        raise CompileError(f"line {L}: load: index must be scalar i32")
       return UOp(Ops.LOAD, b.dtype, (b, idx))
 
     if op == "store":
       need(3)
       b = self._need_buf(args[0], "store")
       idx = self._need_val(args[1])
-      if idx.dtype != dtypes.i32:
-        raise CompileError(f"line {L}: store: index must be i32, got {idx.dtype}")
+      if idx.dtype != dtypes.i32 or shape_of(idx) != ():
+        raise CompileError(f"line {L}: store: index must be scalar i32")
       val = self._need_val(args[2])
-      if val.dtype != b.dtype:
-        raise CompileError(f"line {L}: store: value dtype {val.dtype} != buffer dtype {b.dtype}")
+      if val.dtype != b.dtype or shape_of(val) != ():
+        raise CompileError(f"line {L}: store: value must be scalar {b.dtype}")
       return UOp(Ops.STORE, b.dtype, (b, idx, val))
 
     if op == "end":
@@ -348,11 +499,91 @@ class _LineParser:
         raise CompileError(f"line {L}: end: duplicate range")
       return UOp(Ops.END, chain.dtype, (chain, *ranges))
 
+    if op == "expand":
+      if len(args) < 2:
+        raise CompileError(f"line {L}: expand needs a tensor and a target shape")
+      x = self._need_val(args[0])
+      target = self._flat_ints(args[1:])
+      if any(s <= 0 for s in target):
+        raise CompileError(f"line {L}: expand dimensions must be positive: {target}")
+      xs = shape_of(x)
+      if xs != () and (len(xs) != len(target) or any(s != d and s != 1 for s, d in zip(xs, target))):
+        raise CompileError(f"line {L}: cannot expand {xs} to {target}")
+      return UOp(Ops.EXPAND, x.dtype, (x,), target)
+
+    if op == "reduce":
+      need(1)
+      x = self._need_val(args[0])
+      rop = kw.get("op")
+      if rop not in ("add", "mul", "max", "min"):
+        raise CompileError(f"line {L}: reduce: bad op {rop!r}")
+      pop = self._static_i32(kw["pop"]) if "pop" in kw else 1
+      xs = shape_of(x)
+      if not 0 <= pop <= len(xs):
+        raise CompileError(f"line {L}: reduce: pop={pop} on rank {len(xs)}")
+      if x.dtype == dtypes.bool:
+        raise CompileError(f"line {L}: reduce not defined for bool")
+      axes = tuple(range(len(xs) - pop, len(xs)))
+      if rop in ("max", "min") and pop > 0 and any(xs[a] == 0 for a in axes):
+        raise CompileError(f"line {L}: reduce {rop} over zero-sized axis")
+      return UOp(Ops.REDUCE, x.dtype, (x,), (rop, axes))
+
+    if op == "index":
+      if len(args) < 1:
+        raise CompileError(f"line {L}: index needs a tensor")
+      x = self._need_val(args[0])
+      idxs = tuple(self._static_i32(i) for i in args[1:])
+      xs = shape_of(x)
+      if len(idxs) != len(xs):
+        raise CompileError(f"line {L}: index: need {len(xs)} indices, got {len(idxs)}")
+      if any(not 0 <= i < d for i, d in zip(idxs, xs)):
+        raise CompileError(f"line {L}: index out of bounds {idxs} for shape {xs}")
+      return UOp(Ops.INDEX, x.dtype, (x,), idxs)
+
+    if op == "contiguous":
+      need(1)
+      x = self._need_val(args[0])
+      return UOp(Ops.CONTIGUOUS, x.dtype, (x,))
+
+    if op in ("reshape", "permute", "flip"):
+      if len(args) < 2:
+        raise CompileError(f"line {L}: {op} needs a tensor and an argument")
+      x = self._need_val(args[0])
+      xs = shape_of(x)
+      arg = self._flat_ints(args[1:])
+      if op == "reshape":
+        if any(s <= 0 for s in arg) or math.prod(arg) != math.prod(xs):
+          raise CompileError(f"line {L}: cannot reshape {xs} to {arg}")
+        return UOp(Ops.RESHAPE, x.dtype, (x,), arg)
+      if op == "permute":
+        if sorted(arg) != list(range(len(xs))):
+          raise CompileError(f"line {L}: bad permutation {arg} for rank {len(xs)}")
+        return UOp(Ops.PERMUTE, x.dtype, (x,), arg)
+      # flip
+      if any(not 0 <= d < len(xs) for d in arg) or len(set(arg)) != len(arg):
+        raise CompileError(f"line {L}: bad flip axes {arg} for rank {len(xs)}")
+      return UOp(Ops.FLIP, x.dtype, (x,), arg)
+
+    if op in ("pad", "shrink"):
+      need(2)
+      x = self._need_val(args[0])
+      xs = shape_of(x)
+      pairs = self._static_pairs(args[1], op)
+      if len(pairs) != len(xs):
+        raise CompileError(f"line {L}: {op}: need {len(xs)} pairs, got {len(pairs)}")
+      if op == "pad":
+        if any(b < 0 or e < 0 for b, e in pairs):
+          raise CompileError(f"line {L}: negative padding {pairs}")
+        return UOp(Ops.PAD, x.dtype, (x,), pairs)
+      if any(not 0 <= s <= e <= d for d, (s, e) in zip(xs, pairs)):
+        raise CompileError(f"line {L}: bad shrink {pairs} for shape {xs}")
+      return UOp(Ops.SHRINK, x.dtype, (x,), pairs)
+
     if op == "prove":
       need(1)
       x = self._need_val(args[0])
-      if x.dtype != dtypes.bool:
-        raise CompileError(f"line {L}: prove needs a scalar bool, got {x.dtype}")
+      if x.dtype != dtypes.bool or shape_of(x) != ():
+        raise CompileError(f"line {L}: prove needs a scalar bool, got {x.dtype} {shape_of(x)}")
       node = UOp(Ops.PROVE, dtypes.bool, (x,), L)
       self.checks.append(Check("prove", (x,), {}, L))
       return node
@@ -369,6 +600,8 @@ class _LineParser:
       a, b = self._need_val(args[0]), self._need_val(args[1])
       if a.dtype != b.dtype:
         raise CompileError(f"line {L}: {op}: dtype mismatch {a.dtype} vs {b.dtype}")
+      if shape_of(a) != shape_of(b):
+        raise CompileError(f"line {L}: {op}: shape mismatch {shape_of(a)} vs {shape_of(b)}")
       kw_vals: dict[str, float] = {}
       if op == "assertclose":
         if a.dtype != dtypes.f32:
@@ -391,7 +624,7 @@ class _LineParser:
 
 
 def parse_uir(src: str) -> Program:
-  """Parse a UIR source string (Weeks 1–3) into a type-checked Program."""
+  """Parse a UIR source string (Weeks 1–5) into a type- and shape-checked Program."""
   prog = Program(directives=parse_directives(src))
   var_counter = itertools.count()
   buf_counter = itertools.count()

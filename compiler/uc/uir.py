@@ -3,6 +3,7 @@
   week 1: parse -> UOps -> simplify -> verify every prove / assert / assertclose
   week 2: + bufferization, WAR linearizer, interpreter (backend="interp")
   week 3: + loops, C99 renderer, clang CPU runtime (backend="c", default)
+  week 4–5: + tensor ops, rangeify, reductions, movement ops, kernel launches
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -11,7 +12,8 @@ from uc.dtype import dtypes
 from uc.errors import CompileError
 from uc.interp import run_interp
 from uc.linearize import linearize
-from uc.parse import parse_uir
+from uc.parse import TENSOR_OPS, parse_uir, shape_of
+from uc.rangeify import run_tensor_program
 from uc.runtime.cpu import run_c
 from uc.symbolic import simplify
 from uc.uop import Ops
@@ -21,6 +23,20 @@ from uc.verify import verify_closed_and_no_vars
 @dataclass
 class Result:
   kernels: int | None = None
+
+
+def _uses_tensors(checks) -> bool:
+  seen = set()
+  stack = [a for c in checks for a in c.args]
+  while stack:
+    n = stack.pop()
+    if n in seen:
+      continue
+    seen.add(n)
+    if n.op in TENSOR_OPS or shape_of(n) != ():
+      return True
+    stack.extend(n.src)
+  return False
 
 
 def run_uir(src: str, backend: str | None = None) -> Result:
@@ -42,6 +58,10 @@ def run_uir(src: str, backend: str | None = None) -> Result:
 
   if not assert_checks:
     return Result(kernels=0)
+
+  if _uses_tensors(assert_checks):
+    k = run_tensor_program(assert_checks, be)
+    return Result(kernels=k)
 
   lin = linearize(assert_checks)
   if be == "interp":

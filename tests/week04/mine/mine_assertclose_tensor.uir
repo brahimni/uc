@@ -1,0 +1,4 @@
+# assertclose on f32 tensor with transcendentals
+# max-kernels: 1
+%x = [1.0 4.0 9.0 16.0]
+%t = assertclose (sqrt %x) [1.0 2.0 3.0 4.0] atol=1e-6

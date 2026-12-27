@@ -74,7 +74,68 @@ class AssertCloseStmt:
   line: int
 
 
-Stmt = AllocStmt | CopyStmt | LoadStmt | StoreStmt | ComputeStmt | LoopStmt | AssertStmt | AssertCloseStmt
+@dataclass(frozen=True)
+class AccumStmt:
+  acc: UOp
+  rop: str
+  val: UOp
+
+
+@dataclass(frozen=True)
+class ReduceStmt:
+  out: UOp
+  init: UOp
+  body: list
+
+
+Stmt = (
+  AllocStmt | CopyStmt | LoadStmt | StoreStmt | ComputeStmt
+  | LoopStmt | ReduceStmt | AccumStmt | AssertStmt | AssertCloseStmt
+)
+
+
+def _render_stmts(stmts: list[Stmt]) -> str:
+  lines: list[str] = []
+  names: dict[UOp, str] = {}
+  ctr = itertools.count()
+
+  def nm(u: UOp) -> str:
+    if u.op is Ops.CONST:
+      return repr(u.arg)
+    if u not in names:
+      names[u] = f"%v{next(ctr)}"
+    return names[u]
+
+  def fmt(sl: list[Stmt], indent: str = ""):
+    for st in sl:
+      if isinstance(st, AllocStmt):
+        init_s = f" init={list(st.init)}" if st.init is not None else ""
+        lines.append(f"{indent}alloc b{st.alloc.id} {st.alloc.dtype}[{st.alloc.size}]{init_s}")
+      elif isinstance(st, CopyStmt):
+        lines.append(f"{indent}copy b{st.dst.id} <- b{st.src.id}")
+      elif isinstance(st, LoadStmt):
+        lines.append(f"{indent}{nm(st.out)} = load b{st.alloc.id}[{nm(st.idx)}]")
+      elif isinstance(st, StoreStmt):
+        lines.append(f"{indent}store b{st.alloc.id}[{nm(st.idx)}] = {nm(st.val)}")
+      elif isinstance(st, ComputeStmt):
+        srcs = " ".join(nm(s) for s in st.out.src)
+        lines.append(f"{indent}{nm(st.out)} = {st.out.op.name.lower()} {st.out.dtype} {srcs}")
+      elif isinstance(st, LoopStmt):
+        lines.append(f"{indent}for {nm(st.range_uop)} in 0..{st.bound} ({st.scope.name}):")
+        fmt(st.body, indent + "  ")
+      elif isinstance(st, ReduceStmt):
+        lines.append(f"{indent}{nm(st.out)} = acc {st.out.dtype} init={nm(st.init)}")
+        fmt(st.body, indent)
+      elif isinstance(st, AccumStmt):
+        lines.append(f"{indent}{nm(st.acc)} {st.rop}= {nm(st.val)}")
+      elif isinstance(st, AssertStmt):
+        args = ", ".join(nm(a) for a in st.args)
+        lines.append(f"{indent}assert({args})  # line {st.line}")
+      elif isinstance(st, AssertCloseStmt):
+        lines.append(f"{indent}assertclose({nm(st.a)}, {nm(st.b)}, atol={st.atol}, rtol={st.rtol})  # line {st.line}")
+
+  fmt(stmts)
+  return "\n".join(lines)
 
 
 @dataclass
@@ -83,42 +144,18 @@ class LinearProgram:
   body: list[Stmt]
 
   def render(self) -> str:
-    lines: list[str] = []
-    names: dict[UOp, str] = {}
-    ctr = itertools.count()
+    return _render_stmts(self.body)
 
-    def nm(u: UOp) -> str:
-      if u.op is Ops.CONST:
-        return repr(u.arg)
-      if u not in names:
-        names[u] = f"%v{next(ctr)}"
-      return names[u]
 
-    def fmt(stmts: list[Stmt], indent: str = ""):
-      for st in stmts:
-        if isinstance(st, AllocStmt):
-          init_s = f" init={list(st.init)}" if st.init is not None else ""
-          lines.append(f"{indent}alloc b{st.alloc.id} {st.alloc.dtype}[{st.alloc.size}]{init_s}")
-        elif isinstance(st, CopyStmt):
-          lines.append(f"{indent}copy b{st.dst.id} <- b{st.src.id}")
-        elif isinstance(st, LoadStmt):
-          lines.append(f"{indent}{nm(st.out)} = load b{st.alloc.id}[{nm(st.idx)}]")
-        elif isinstance(st, StoreStmt):
-          lines.append(f"{indent}store b{st.alloc.id}[{nm(st.idx)}] = {nm(st.val)}")
-        elif isinstance(st, ComputeStmt):
-          srcs = " ".join(nm(s) for s in st.out.src)
-          lines.append(f"{indent}{nm(st.out)} = {st.out.op.name.lower()} {st.out.dtype} {srcs}")
-        elif isinstance(st, LoopStmt):
-          lines.append(f"{indent}for {nm(st.range_uop)} in 0..{st.bound} ({st.scope.name}):")
-          fmt(st.body, indent + "  ")
-        elif isinstance(st, AssertStmt):
-          args = ", ".join(nm(a) for a in st.args)
-          lines.append(f"{indent}assert({args})  # line {st.line}")
-        elif isinstance(st, AssertCloseStmt):
-          lines.append(f"{indent}assertclose({nm(st.a)}, {nm(st.b)}, atol={st.atol}, rtol={st.rtol})  # line {st.line}")
+@dataclass
+class Kernel:
+  name: str
+  params: list[BufferAlloc]
+  body: list[Stmt]
 
-    fmt(self.body)
-    return "\n".join(lines)
+  def render(self) -> str:
+    ps = ", ".join(f"b{a.id}:{a.dtype}[{a.size}]" for a in self.params)
+    return f"kernel {self.name}({ps}):\n" + _render_stmts(self.body)
 
 
 # ---------------------------------------------------------------------------

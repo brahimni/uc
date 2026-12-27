@@ -1,4 +1,4 @@
-"""Week 3: CPU runtime — compile C99 with clang to a cached .so and execute via ctypes."""
+"""Weeks 3–5: CPU runtime — compile C99 with clang to a cached .so and execute via ctypes."""
 from __future__ import annotations
 import ctypes
 import hashlib
@@ -6,10 +6,11 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import numpy as np
 from uc import stats
 from uc.errors import AssertFailure, CompileError
-from uc.linearize import LinearProgram
-from uc.renderer_c import render_c
+from uc.linearize import Kernel, LinearProgram
+from uc.renderer_c import render_c, render_kernel_c
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 _DEFAULT_FLAGS = ("-O2", "-fwrapv", "-ffp-contract=off")
@@ -26,8 +27,7 @@ def _cache_dir() -> pathlib.Path:
     return fallback
 
 
-def compile_c(src: str, flags: tuple[str, ...] = _DEFAULT_FLAGS) -> ctypes.CDLL:
-  """Compile C99 source to a shared library with disk + memory caching."""
+def _build_lib(src: str, flags: tuple[str, ...]) -> ctypes.CDLL:
   key = hashlib.sha256((" ".join(flags) + "\n" + src).encode("utf-8")).hexdigest()[:24]
   if key in _LIB_CACHE:
     return _LIB_CACHE[key]
@@ -53,9 +53,23 @@ def compile_c(src: str, flags: tuple[str, ...] = _DEFAULT_FLAGS) -> ctypes.CDLL:
         os.unlink(so_tmp)
 
   lib = ctypes.CDLL(str(so_path))
+  _LIB_CACHE[key] = lib
+  return lib
+
+
+def compile_c(src: str, flags: tuple[str, ...] = _DEFAULT_FLAGS) -> ctypes.CDLL:
+  """Compile C99 source exporting `int uc_main(void)`."""
+  lib = _build_lib(src, flags)
   lib.uc_main.argtypes = []
   lib.uc_main.restype = ctypes.c_int
-  _LIB_CACHE[key] = lib
+  return lib
+
+
+def compile_kernel_c(src: str, flags: tuple[str, ...] = _DEFAULT_FLAGS) -> ctypes.CDLL:
+  """Compile C99 source exporting `int uc_kernel(void **args)`."""
+  lib = _build_lib(src, flags)
+  lib.uc_kernel.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+  lib.uc_kernel.restype = ctypes.c_int
   return lib
 
 
@@ -66,3 +80,16 @@ def run_c(prog: LinearProgram) -> None:
   rc = lib.uc_main()
   if rc != 0:
     raise AssertFailure(f"line {rc}: assert failed in C backend")
+
+
+def run_kernel_c(kernel: Kernel, bufs: dict[int, np.ndarray]) -> None:
+  """Render, compile, and launch a single Kernel on CPU."""
+  src = render_kernel_c(kernel)
+  lib = compile_kernel_c(src)
+  ptrs = (ctypes.c_void_p * len(kernel.params))(
+    *(bufs[p.id].ctypes.data for p in kernel.params)
+  )
+  stats.kernels += 1
+  rc = lib.uc_kernel(ptrs)
+  if rc != 0:
+    raise AssertFailure(f"line {rc}: assert failed in C kernel {kernel.name}")

@@ -1,0 +1,4 @@
+# Zero-sized shrink reductions return exact identities (add -> 0, mul -> 1)
+%empty = shrink [1 2 3 4] [[2 2]]
+%t1 = assert (reduce %empty op=add pop=1) 0
+%t2 = assert (reduce %empty op=mul pop=1) 1

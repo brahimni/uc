@@ -1,0 +1,3 @@
+# expect: assert-fail
+# 2D tensor assertion mismatch
+%t = assert (permute [[1 2] [3 4]] [1 0]) [[1 2] [3 4]]

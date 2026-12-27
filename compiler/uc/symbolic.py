@@ -375,7 +375,7 @@ def _single_point_const(x: UOp) -> UOp | None:
   # Never collapse structural nodes (RANGE, BUFFER, STORE, LOAD, END, COPY, etc.).
   if x.op in (
     Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.STORE, Ops.LOAD, Ops.END,
-    Ops.COPY, Ops.PARAM, Ops.LOCAL_ALLOC, Ops.ACC, Ops.BARRIER,
+    Ops.COPY, Ops.PARAM, Ops.LOCAL_ALLOC, Ops.ACC, Ops.BARRIER, Ops.TENSOR,
   ) or x.dtype != dtypes.i32:
     return None
   lo, hi = bounds(x)

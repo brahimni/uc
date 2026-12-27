@@ -1,4 +1,4 @@
-"""Week 3: Render Stage 4 LinearProgram -> portable C99 source.
+"""Weeks 3–5: Render Stage 4 LinearProgram / Kernel -> portable C99 source.
 
 Compiles with `clang -O2 -fwrapv -ffp-contract=off -shared -fPIC -lm`.
 Guards all C UB traps:
@@ -16,8 +16,8 @@ import sys
 from uc.dtype import DType, dtypes
 from uc.errors import CompileError
 from uc.linearize import (
-  AllocStmt, AssertCloseStmt, AssertStmt, ComputeStmt, CopyStmt,
-  LinearProgram, LoadStmt, LoopStmt, StoreStmt,
+  AccumStmt, AllocStmt, AssertCloseStmt, AssertStmt, ComputeStmt, CopyStmt,
+  Kernel, LinearProgram, LoadStmt, LoopStmt, ReduceStmt, StoreStmt,
 )
 from uc.symbolic import I32_MIN
 from uc.uop import Ops, UOp
@@ -99,20 +99,13 @@ def _c_expr(u: UOp, ref) -> str:
   dt = u.src[0].dtype
   if len(u.src) == 1:
     a = ref(u.src[0])
-    if op is Ops.NEG:
-      return f"(-({a}))"
-    if op is Ops.NOT:
-      return f"(!({a}))"
-    if op is Ops.SQRT:
-      return f"sqrtf({a})"
-    if op is Ops.EXP2:
-      return f"exp2f({a})"
-    if op is Ops.LOG2:
-      return f"log2f({a})"
-    if op is Ops.SIN:
-      return f"sinf({a})"
-    if op is Ops.RECIP:
-      return f"(1.0f / ({a}))"
+    if op is Ops.NEG: return f"(-({a}))"
+    if op is Ops.NOT: return f"(!({a}))"
+    if op is Ops.SQRT: return f"sqrtf({a})"
+    if op is Ops.EXP2: return f"exp2f({a})"
+    if op is Ops.LOG2: return f"log2f({a})"
+    if op is Ops.SIN: return f"sinf({a})"
+    if op is Ops.RECIP: return f"(1.0f / ({a}))"
   else:
     a, b = ref(u.src[0]), ref(u.src[1])
     if op is Ops.ADD: return f"(({a}) + ({b}))"
@@ -139,13 +132,8 @@ def _c_expr(u: UOp, ref) -> str:
   raise CompileError(f"cannot render C op {op.name} on {dt}")
 
 
-def render_c(prog: LinearProgram) -> str:
-  """Render a Stage 4 LinearProgram into standalone C99 source exporting `int uc_main(void)`."""
-  inits: list[str] = []
-  body_lines: list[str] = []
-  names: dict[UOp, str] = {}
-  ctr = itertools.count()
-
+def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str],
+               buf_name: dict[int, str], names: dict[UOp, str], ctr, fail_stmt) -> None:
   def get_name(u: UOp) -> str:
     if u not in names:
       names[u] = f"v{next(ctr)}"
@@ -156,57 +144,82 @@ def render_c(prog: LinearProgram) -> str:
       return _c_const(u.dtype, u.arg)
     return get_name(u)
 
-  # Pre-declare all buffer pointers at function top so cleanup label can safely free them
+  for st in stmts:
+    if isinstance(st, AllocStmt):
+      a = st.alloc
+      ct = _ctype(a.dtype)
+      bn = buf_name[a.id]
+      body_lines.append(f"{indent}{bn} = ({ct}*)calloc({a.size}, sizeof({ct}));")
+      if st.init is not None:
+        vals = ", ".join(_c_const(a.dtype, v) for v in st.init)
+        inits.append(f"static const {ct} init_{a.id}[{a.size}] = {{{vals}}};")
+        body_lines.append(f"{indent}memcpy({bn}, init_{a.id}, {a.size} * sizeof({ct}));")
+    elif isinstance(st, CopyStmt):
+      a, src = st.dst, st.src
+      ct = _ctype(a.dtype)
+      body_lines.append(f"{indent}{buf_name[a.id]} = ({ct}*)malloc({a.size} * sizeof({ct}));")
+      body_lines.append(f"{indent}memcpy({buf_name[a.id]}, {buf_name[src.id]}, {a.size} * sizeof({ct}));")
+    elif isinstance(st, LoadStmt):
+      ct = _ctype(st.out.dtype)
+      body_lines.append(f"{indent}{ct} {get_name(st.out)} = {buf_name[st.alloc.id]}[{ref(st.idx)}];")
+    elif isinstance(st, StoreStmt):
+      body_lines.append(f"{indent}{buf_name[st.alloc.id]}[{ref(st.idx)}] = {ref(st.val)};")
+    elif isinstance(st, ComputeStmt):
+      ct = _ctype(st.out.dtype)
+      body_lines.append(f"{indent}{ct} {get_name(st.out)} = {_c_expr(st.out, ref)};")
+    elif isinstance(st, LoopStmt):
+      rn = get_name(st.range_uop)
+      body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
+      _emit_body(st.body, indent + "  ", body_lines, inits, buf_name, names, ctr, fail_stmt)
+      body_lines.append(f"{indent}}}")
+    elif isinstance(st, ReduceStmt):
+      ct = _ctype(st.out.dtype)
+      body_lines.append(f"{indent}{ct} {get_name(st.out)} = {ref(st.init)};")
+      _emit_body(st.body, indent, body_lines, inits, buf_name, names, ctr, fail_stmt)
+    elif isinstance(st, AccumStmt):
+      an = get_name(st.acc)
+      vn = ref(st.val)
+      dt = st.acc.dtype
+      if st.rop == "add":
+        body_lines.append(f"{indent}{an} = {an} + ({vn});")
+      elif st.rop == "mul":
+        body_lines.append(f"{indent}{an} = {an} * ({vn});")
+      elif st.rop == "max":
+        fn = "uc_imax" if dt == dtypes.i32 else "uc_fmaxf"
+        body_lines.append(f"{indent}{an} = {fn}({an}, {vn});")
+      else:
+        fn = "uc_imin" if dt == dtypes.i32 else "uc_fminf"
+        body_lines.append(f"{indent}{an} = {fn}({an}, {vn});")
+    elif isinstance(st, AssertStmt):
+      if len(st.args) == 1:
+        cond = ref(st.args[0])
+      elif st.args[0].dtype == dtypes.f32:
+        cond = f"uc_feq_assert({ref(st.args[0])}, {ref(st.args[1])})"
+      else:
+        cond = f"(({ref(st.args[0])}) == ({ref(st.args[1])}))"
+      body_lines.append(f"{indent}if (!({cond})) {{ {fail_stmt(st.line)} }}")
+    elif isinstance(st, AssertCloseStmt):
+      atol_s = _c_const(dtypes.f32, st.atol)
+      rtol_s = _c_const(dtypes.f32, st.rtol)
+      body_lines.append(
+        f"{indent}if (!uc_isclose({ref(st.a)}, {ref(st.b)}, {atol_s}, {rtol_s})) {{ {fail_stmt(st.line)} }}"
+      )
+
+
+def render_c(prog: LinearProgram) -> str:
+  """Render a Stage 4 LinearProgram into standalone C99 source exporting `int uc_main(void)`."""
+  inits: list[str] = []
+  body_lines: list[str] = []
+  buf_name = {a.id: f"b{i}" for i, a in enumerate(prog.allocs)}
   for a in prog.allocs:
-    body_lines.append(f"  {_ctype(a.dtype)} *b{a.id} = NULL;")
-
-  def emit(stmts: list, indent: str):
-    for st in stmts:
-      if isinstance(st, AllocStmt):
-        a = st.alloc
-        ct = _ctype(a.dtype)
-        body_lines.append(f"{indent}b{a.id} = ({ct}*)calloc({a.size}, sizeof({ct}));")
-        if st.init is not None:
-          vals = ", ".join(_c_const(a.dtype, v) for v in st.init)
-          inits.append(f"static const {ct} init_{a.id}[{a.size}] = {{{vals}}};")
-          body_lines.append(f"{indent}memcpy(b{a.id}, init_{a.id}, {a.size} * sizeof({ct}));")
-      elif isinstance(st, CopyStmt):
-        a, src = st.dst, st.src
-        ct = _ctype(a.dtype)
-        body_lines.append(f"{indent}b{a.id} = ({ct}*)malloc({a.size} * sizeof({ct}));")
-        body_lines.append(f"{indent}memcpy(b{a.id}, b{src.id}, {a.size} * sizeof({ct}));")
-      elif isinstance(st, LoadStmt):
-        ct = _ctype(st.out.dtype)
-        body_lines.append(f"{indent}{ct} {get_name(st.out)} = b{st.alloc.id}[{ref(st.idx)}];")
-      elif isinstance(st, StoreStmt):
-        body_lines.append(f"{indent}b{st.alloc.id}[{ref(st.idx)}] = {ref(st.val)};")
-      elif isinstance(st, ComputeStmt):
-        ct = _ctype(st.out.dtype)
-        body_lines.append(f"{indent}{ct} {get_name(st.out)} = {_c_expr(st.out, ref)};")
-      elif isinstance(st, LoopStmt):
-        rn = get_name(st.range_uop)
-        body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
-        emit(st.body, indent + "  ")
-        body_lines.append(f"{indent}}}")
-      elif isinstance(st, AssertStmt):
-        if len(st.args) == 1:
-          cond = ref(st.args[0])
-        elif st.args[0].dtype == dtypes.f32:
-          cond = f"uc_feq_assert({ref(st.args[0])}, {ref(st.args[1])})"
-        else:
-          cond = f"(({ref(st.args[0])}) == ({ref(st.args[1])}))"
-        body_lines.append(f"{indent}if (!({cond})) {{ rc = {st.line}; goto cleanup; }}")
-      elif isinstance(st, AssertCloseStmt):
-        atol_s = _c_const(dtypes.f32, st.atol)
-        rtol_s = _c_const(dtypes.f32, st.rtol)
-        body_lines.append(
-          f"{indent}if (!uc_isclose({ref(st.a)}, {ref(st.b)}, {atol_s}, {rtol_s})) {{ rc = {st.line}; goto cleanup; }}"
-        )
-
-  emit(prog.body, "  ")
+    body_lines.append(f"  {_ctype(a.dtype)} *{buf_name[a.id]} = NULL;")
+  _emit_body(
+    prog.body, "  ", body_lines, inits, buf_name, {}, itertools.count(),
+    lambda line: f"rc = {line}; goto cleanup;",
+  )
   body_lines.append("cleanup:")
   for a in prog.allocs:
-    body_lines.append(f"  free(b{a.id});")
+    body_lines.append(f"  free({buf_name[a.id]});")
   body_lines.append("  return rc;")
 
   parts = [_PREAMBLE]
@@ -217,5 +230,25 @@ def render_c(prog: LinearProgram) -> str:
 
   if int(os.environ.get("DEBUG", "0")) >= 2:
     print("=== DEBUG=2 Generated C ===", file=sys.stderr)
+    print(src, file=sys.stderr)
+  return src
+
+
+def render_kernel_c(kernel: Kernel) -> str:
+  """Render a Stage 4 Kernel into alpha-normalized C99 source exporting `int uc_kernel(void **args)`."""
+  body_lines: list[str] = []
+  buf_name = {a.id: f"b{i}" for i, a in enumerate(kernel.params)}
+  for i, a in enumerate(kernel.params):
+    ct = _ctype(a.dtype)
+    body_lines.append(f"  {ct} *{buf_name[a.id]} = ({ct}*)args[{i}];")
+  _emit_body(
+    kernel.body, "  ", body_lines, [], buf_name, {}, itertools.count(),
+    lambda line: f"return {line};",
+  )
+  body_lines.append("  return 0;")
+  src = _PREAMBLE + f"\nint uc_kernel(void **args) {{\n" + "\n".join(body_lines) + "\n}\n"
+
+  if int(os.environ.get("DEBUG", "0")) >= 2:
+    print(f"=== DEBUG=2 Kernel {kernel.name} ===", file=sys.stderr)
     print(src, file=sys.stderr)
   return src

@@ -1,0 +1,6 @@
+# Long elementwise chain fuses into a single kernel
+# max-kernels: 1
+%x = [1 2 3 4]
+%y = add (mul (sub (mul %x %x) %x) (expand 3 4)) (expand 5 4)
+%z = max (min %y (expand 30 4)) (expand 6 4)
+%t = assert %z [6 11 23 30]

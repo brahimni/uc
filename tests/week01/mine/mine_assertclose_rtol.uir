@@ -1,0 +1,4 @@
+# assertclose with custom rtol and atol
+%t1 = assertclose 100.0 101.0 rtol=0.02
+%t2 = assertclose 0.0 0.005 atol=0.01
+%t3 = assertclose (sqrt 9.0) 3.0 atol=1e-6 rtol=1e-6

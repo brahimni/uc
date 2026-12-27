@@ -1,0 +1,9 @@
+# Signed zero (+0.0 vs -0.0) behavior
+%pz = 0.0
+%nz = -0.0
+%t1 = assert (neg %pz) %nz
+%t2 = assert (recip %nz) (div -1.0 0.0)
+%t3 = assert (recip %pz) (div 1.0 0.0)
+%t4 = assert (cmpeq %pz %nz) true
+%t5 = assert (cast %nz bool) false
+%t6 = assert (cast %pz i32) 0

@@ -1,0 +1,3 @@
+# expect: assert-fail
+%nan = div 0.0 0.0
+%t = assert (max %nan 1.0) 1.0

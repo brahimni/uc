@@ -1,0 +1,8 @@
+# f32 max/min propagate NaN regardless of operand order
+%nan = div 0.0 0.0
+%t1 = assert (max %nan 1.0) %nan
+%t2 = assert (max 1.0 %nan) %nan
+%t3 = assert (min %nan -5.0) %nan
+%t4 = assert (min -5.0 %nan) %nan
+%t5 = assert (max -2.0 3.0) 3.0
+%t6 = assert (min -2.0 3.0) -2.0

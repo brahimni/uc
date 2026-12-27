@@ -1,0 +1,9 @@
+# Boolean logic and comparisons
+%t1 = assert (and true false) false
+%t2 = assert (or true false) true
+%t3 = assert (xor true true) false
+%t4 = assert (xor true false) true
+%t5 = assert (not (not true)) true
+%t6 = assert (cmplt false true) true
+%t7 = assert (cmpeq false false) true
+%t8 = assert (cmpne false true) true

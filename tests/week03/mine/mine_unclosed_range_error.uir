@@ -1,0 +1,6 @@
+# expect: compile-error
+# Reading an unclosed store whose range was never ended
+%b = buffer i32 4
+%i = range 4
+%s = store %b %i 7
+%t = assert (load %s 0) 7

@@ -1,8 +1,221 @@
-"""Week 3: linearized UOps -> C source.  Compile with `clang -O2 -fwrapv -shared -fPIC -lm`.
+"""Week 3: Render Stage 4 LinearProgram -> portable C99 source.
 
-Notes:
-  * Include `<stdbool.h>`, `<stdint.h>`, `<math.h>`.
-  * Render `INT32_MIN` as `(-2147483647 - 1)` (not `-2147483648`).
-  * Render f32 literals with `f` suffix (or hex float) so expressions stay in float32.
-  * Propagate NaN on f32 `max`/`min` (raw `fmaxf`/`fminf` drops NaN!).
+Compiles with `clang -O2 -fwrapv -ffp-contract=off -shared -fPIC -lm`.
+Guards all C UB traps:
+  * INT32_MIN rendered as (-2147483647 - 1)
+  * f32 constants rendered with exact C99 hex floats + f suffix
+  * f32 max/min propagate NaN (raw fmaxf/fminf drop NaN)
+  * i32 div/mod guard INT32_MIN / -1 and INT32_MIN % -1
+  * i32 shl uses uint32_t cast to avoid UB on negative left operand
 """
+from __future__ import annotations
+import itertools
+import math
+import os
+import sys
+from uc.dtype import DType, dtypes
+from uc.errors import CompileError
+from uc.linearize import (
+  AllocStmt, AssertCloseStmt, AssertStmt, ComputeStmt, CopyStmt,
+  LinearProgram, LoadStmt, LoopStmt, StoreStmt,
+)
+from uc.symbolic import I32_MIN
+from uc.uop import Ops, UOp
+
+_PREAMBLE = """\
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+static inline float uc_fmaxf(float a, float b) {
+  return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
+}
+static inline float uc_fminf(float a, float b) {
+  return (isnan(a) || isnan(b)) ? NAN : fminf(a, b);
+}
+static inline int32_t uc_idiv(int32_t a, int32_t b) {
+  if (a == (-2147483647 - 1) && b == -1) return (-2147483647 - 1);
+  return a / b;
+}
+static inline int32_t uc_imod(int32_t a, int32_t b) {
+  if (a == (-2147483647 - 1) && b == -1) return 0;
+  return a % b;
+}
+static inline int32_t uc_shl(int32_t a, int32_t b) {
+  return (int32_t)((uint32_t)a << (uint32_t)b);
+}
+static inline int32_t uc_imax(int32_t a, int32_t b) { return a >= b ? a : b; }
+static inline int32_t uc_imin(int32_t a, int32_t b) { return a <= b ? a : b; }
+static inline bool uc_feq_assert(float a, float b) {
+  return (isnan(a) && isnan(b)) || (a == b);
+}
+static inline bool uc_isclose(float a, float b, float atol, float rtol) {
+  if (isnan(a) && isnan(b)) return true;
+  if (isinf(a) && isinf(b)) return (signbit(a) == signbit(b));
+  return fabsf(a - b) <= atol + rtol * fabsf(b);
+}
+"""
+
+
+def _ctype(dt: DType) -> str:
+  if dt == dtypes.i32: return "int32_t"
+  if dt == dtypes.f32: return "float"
+  if dt == dtypes.bool: return "bool"
+  return dt.cname
+
+
+def _c_const(dt: DType, val) -> str:
+  if dt == dtypes.bool:
+    return "true" if val else "false"
+  if dt == dtypes.i32:
+    iv = int(val)
+    if iv == I32_MIN:
+      return "(-2147483647 - 1)"
+    return f"{iv}"
+  if dt == dtypes.f32:
+    fv = float(val)
+    if math.isnan(fv):
+      return "NAN"
+    if math.isinf(fv):
+      return "(-INFINITY)" if fv < 0 else "INFINITY"
+    return f"{fv.hex()}f"
+  raise CompileError(f"cannot render C literal for {dt}: {val!r}")
+
+
+def _c_expr(u: UOp, ref) -> str:
+  op = u.op
+  if op is Ops.CAST:
+    sdt, ddt = u.src[0].dtype, u.dtype
+    x = ref(u.src[0])
+    if ddt == dtypes.bool:
+      return f"(({x}) != 0)"
+    if sdt == dtypes.f32 and ddt == dtypes.i32:
+      return f"((int32_t)({x}))"
+    return f"(({_ctype(ddt)})({x}))"
+  if op is Ops.WHERE:
+    return f"(({ref(u.src[0])}) ? ({ref(u.src[1])}) : ({ref(u.src[2])}))"
+  dt = u.src[0].dtype
+  if len(u.src) == 1:
+    a = ref(u.src[0])
+    if op is Ops.NEG:
+      return f"(-({a}))"
+    if op is Ops.NOT:
+      return f"(!({a}))"
+    if op is Ops.SQRT:
+      return f"sqrtf({a})"
+    if op is Ops.EXP2:
+      return f"exp2f({a})"
+    if op is Ops.LOG2:
+      return f"log2f({a})"
+    if op is Ops.SIN:
+      return f"sinf({a})"
+    if op is Ops.RECIP:
+      return f"(1.0f / ({a}))"
+  else:
+    a, b = ref(u.src[0]), ref(u.src[1])
+    if op is Ops.ADD: return f"(({a}) + ({b}))"
+    if op is Ops.SUB: return f"(({a}) - ({b}))"
+    if op is Ops.MUL: return f"(({a}) * ({b}))"
+    if op is Ops.DIV:
+      return f"uc_idiv({a}, {b})" if dt == dtypes.i32 else f"(({a}) / ({b}))"
+    if op is Ops.MOD: return f"uc_imod({a}, {b})"
+    if op is Ops.MAX:
+      return f"uc_imax({a}, {b})" if dt == dtypes.i32 else f"uc_fmaxf({a}, {b})"
+    if op is Ops.MIN:
+      return f"uc_imin({a}, {b})" if dt == dtypes.i32 else f"uc_fminf({a}, {b})"
+    if op is Ops.CMPLT: return f"(({a}) < ({b}))"
+    if op is Ops.CMPEQ: return f"(({a}) == ({b}))"
+    if op is Ops.CMPNE: return f"(({a}) != ({b}))"
+    if op is Ops.AND:
+      return f"(({a}) & ({b}))" if dt == dtypes.i32 else f"(({a}) && ({b}))"
+    if op is Ops.OR:
+      return f"(({a}) | ({b}))" if dt == dtypes.i32 else f"(({a}) || ({b}))"
+    if op is Ops.XOR:
+      return f"(({a}) ^ ({b}))" if dt == dtypes.i32 else f"(({a}) != ({b}))"
+    if op is Ops.SHL: return f"uc_shl({a}, {b})"
+    if op is Ops.SHR: return f"(({a}) >> ({b}))"
+  raise CompileError(f"cannot render C op {op.name} on {dt}")
+
+
+def render_c(prog: LinearProgram) -> str:
+  """Render a Stage 4 LinearProgram into standalone C99 source exporting `int uc_main(void)`."""
+  inits: list[str] = []
+  body_lines: list[str] = []
+  names: dict[UOp, str] = {}
+  ctr = itertools.count()
+
+  def get_name(u: UOp) -> str:
+    if u not in names:
+      names[u] = f"v{next(ctr)}"
+    return names[u]
+
+  def ref(u: UOp) -> str:
+    if u.op is Ops.CONST:
+      return _c_const(u.dtype, u.arg)
+    return get_name(u)
+
+  # Pre-declare all buffer pointers at function top so cleanup label can safely free them
+  for a in prog.allocs:
+    body_lines.append(f"  {_ctype(a.dtype)} *b{a.id} = NULL;")
+
+  def emit(stmts: list, indent: str):
+    for st in stmts:
+      if isinstance(st, AllocStmt):
+        a = st.alloc
+        ct = _ctype(a.dtype)
+        body_lines.append(f"{indent}b{a.id} = ({ct}*)calloc({a.size}, sizeof({ct}));")
+        if st.init is not None:
+          vals = ", ".join(_c_const(a.dtype, v) for v in st.init)
+          inits.append(f"static const {ct} init_{a.id}[{a.size}] = {{{vals}}};")
+          body_lines.append(f"{indent}memcpy(b{a.id}, init_{a.id}, {a.size} * sizeof({ct}));")
+      elif isinstance(st, CopyStmt):
+        a, src = st.dst, st.src
+        ct = _ctype(a.dtype)
+        body_lines.append(f"{indent}b{a.id} = ({ct}*)malloc({a.size} * sizeof({ct}));")
+        body_lines.append(f"{indent}memcpy(b{a.id}, b{src.id}, {a.size} * sizeof({ct}));")
+      elif isinstance(st, LoadStmt):
+        ct = _ctype(st.out.dtype)
+        body_lines.append(f"{indent}{ct} {get_name(st.out)} = b{st.alloc.id}[{ref(st.idx)}];")
+      elif isinstance(st, StoreStmt):
+        body_lines.append(f"{indent}b{st.alloc.id}[{ref(st.idx)}] = {ref(st.val)};")
+      elif isinstance(st, ComputeStmt):
+        ct = _ctype(st.out.dtype)
+        body_lines.append(f"{indent}{ct} {get_name(st.out)} = {_c_expr(st.out, ref)};")
+      elif isinstance(st, LoopStmt):
+        rn = get_name(st.range_uop)
+        body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
+        emit(st.body, indent + "  ")
+        body_lines.append(f"{indent}}}")
+      elif isinstance(st, AssertStmt):
+        if len(st.args) == 1:
+          cond = ref(st.args[0])
+        elif st.args[0].dtype == dtypes.f32:
+          cond = f"uc_feq_assert({ref(st.args[0])}, {ref(st.args[1])})"
+        else:
+          cond = f"(({ref(st.args[0])}) == ({ref(st.args[1])}))"
+        body_lines.append(f"{indent}if (!({cond})) {{ rc = {st.line}; goto cleanup; }}")
+      elif isinstance(st, AssertCloseStmt):
+        atol_s = _c_const(dtypes.f32, st.atol)
+        rtol_s = _c_const(dtypes.f32, st.rtol)
+        body_lines.append(
+          f"{indent}if (!uc_isclose({ref(st.a)}, {ref(st.b)}, {atol_s}, {rtol_s})) {{ rc = {st.line}; goto cleanup; }}"
+        )
+
+  emit(prog.body, "  ")
+  body_lines.append("cleanup:")
+  for a in prog.allocs:
+    body_lines.append(f"  free(b{a.id});")
+  body_lines.append("  return rc;")
+
+  parts = [_PREAMBLE]
+  if inits:
+    parts.append("\n".join(inits) + "\n")
+  parts.append("int uc_main(void) {\n  int rc = 0;\n" + "\n".join(body_lines) + "\n}\n")
+  src = "\n".join(parts)
+
+  if int(os.environ.get("DEBUG", "0")) >= 2:
+    print("=== DEBUG=2 Generated C ===", file=sys.stderr)
+    print(src, file=sys.stderr)
+  return src

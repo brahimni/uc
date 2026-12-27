@@ -1,0 +1,6 @@
+# INT32_MIN / -1 and signed wraparound inside a loop
+%o = buffer i32 [-2147483648]
+%i = range 3
+%s = store %o 0 (div (load %o 0) -1)
+%out = end %s %i
+%t = assert (load %out 0) -2147483648

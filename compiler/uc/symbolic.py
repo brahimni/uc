@@ -371,8 +371,12 @@ def _fold_cast(x: UOp) -> UOp | None:
 
 
 def _single_point_const(x: UOp) -> UOp | None:
-  # An i32 expression whose exact interval is [c, c] can only ever evaluate to c.
-  if x.op is Ops.CONST or x.dtype != dtypes.i32:
+  # An i32 scalar value whose exact interval is [c, c] can only ever evaluate to c.
+  # Never collapse structural nodes (RANGE, BUFFER, STORE, LOAD, END, COPY, etc.).
+  if x.op in (
+    Ops.CONST, Ops.RANGE, Ops.BUFFER, Ops.STORE, Ops.LOAD, Ops.END,
+    Ops.COPY, Ops.PARAM, Ops.LOCAL_ALLOC, Ops.ACC, Ops.BARRIER,
+  ) or x.dtype != dtypes.i32:
     return None
   lo, hi = bounds(x)
   if lo == hi:

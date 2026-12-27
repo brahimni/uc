@@ -1,0 +1,6 @@
+# Compile-time prove over multiple range variables
+%i = range 5
+%j = range 4
+%p1 = prove (cmpeq (div (add (mul %i 4) %j) 4) %i)
+%p2 = prove (cmpeq (mod (add (mul %i 4) %j) 4) %j)
+%p3 = prove (cmplt (add (mul %i 4) %j) 20)

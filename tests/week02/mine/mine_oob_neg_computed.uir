@@ -1,0 +1,4 @@
+# expect: compile-error
+# Negative computed index
+%b = buffer i32 4
+%t = assert (load %b (sub 1 2)) 0

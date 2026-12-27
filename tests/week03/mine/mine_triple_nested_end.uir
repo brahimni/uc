@@ -1,0 +1,17 @@
+# 3-level directly nested end loops (matrix multiply 2x2)
+%A = buffer i32 [2 0 1 3]
+%B = buffer i32 [4 1 2 5]
+%C = buffer i32 4
+%i = range 2
+%j = range 2
+%k = range 2
+%ij = add (mul %i 2) %j
+%prod = mul (load %A (add (mul %i 2) %k)) (load %B (add (mul %k 2) %j))
+%s = store %C %ij (add (load %C %ij) %prod)
+%e1 = end %s %k
+%e2 = end %e1 %j
+%e3 = end %e2 %i
+%t1 = assert (load %e3 0) 8
+%t2 = assert (load %e3 1) 2
+%t3 = assert (load %e3 2) 10
+%t4 = assert (load %e3 3) 16

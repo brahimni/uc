@@ -1,0 +1,9 @@
+# WAR cycle: index of load of old version depends on new version
+%b0 = buffer i32 [3 2 1 0]
+%b1 = store %b0 0 1
+%b2 = store %b1 1 2
+%i = max 0 (min (load %b2 0) 3)
+%j = max 0 (min (load %b2 1) 3)
+%t1 = assert (load %b0 %i) 2
+%t2 = assert (load %b1 %j) 1
+%t3 = assert (load %b2 0) 1

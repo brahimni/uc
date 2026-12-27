@@ -1,0 +1,9 @@
+# Store-to-load forwarding must NOT blindly assume distinct indices when they may alias
+%idx = buffer i32 [1]
+%b0 = buffer i32 [5 6 7]
+%k = max 0 (min (load %idx 0) 2)
+%b1 = store %b0 1 99
+%b2 = store %b1 %k 42
+%t1 = assert (load %b2 1) 42
+%t2 = assert (load %b1 1) 99
+%t3 = assert (load %b0 1) 6

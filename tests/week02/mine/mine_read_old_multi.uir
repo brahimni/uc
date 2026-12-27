@@ -1,0 +1,9 @@
+# Reading an older version after multiple subsequent overwrites
+%b0 = buffer i32 [1 2]
+%b1 = store %b0 0 10
+%b2 = store %b1 0 20
+%b3 = store %b2 0 30
+%t1 = assert (load %b0 0) 1
+%t2 = assert (load %b1 0) 10
+%t3 = assert (load %b2 0) 20
+%t4 = assert (load %b3 0) 30

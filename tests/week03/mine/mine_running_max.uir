@@ -1,0 +1,7 @@
+# Loop-carried dependence other than sum: running max
+%a = buffer i32 [-5 3 12 4 9 -2]
+%mx = buffer i32 [-2147483648]
+%i = range 6
+%s = store %mx 0 (max (load %mx 0) (load %a %i))
+%out = end %s %i
+%t = assert (load %out 0) 12

@@ -1,0 +1,7 @@
+# expect: compile-error
+# Loop index exceeds buffer bounds by 1
+%b = buffer i32 4
+%i = range 4
+%s = store %b %i (load %b (add %i 1))
+%out = end %s %i
+%t = assert (load %out 0) 0

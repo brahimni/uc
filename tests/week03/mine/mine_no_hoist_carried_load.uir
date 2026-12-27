@@ -1,0 +1,6 @@
+# Fails if loop-carried load of %acc is hoisted outside the loop
+%acc = buffer i32 [1]
+%i = range 6
+%s = store %acc 0 (mul (load %acc 0) 2)
+%out = end %s %i
+%t = assert (load %out 0) 64

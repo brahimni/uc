@@ -1,5 +1,6 @@
 """Weeks 3–7: CPU runtime — persistent pthread worker pool + cached clang .so compilation."""
 from __future__ import annotations
+from dataclasses import dataclass
 import ctypes
 import hashlib
 import os
@@ -206,44 +207,81 @@ def run_c(prog: LinearProgram) -> None:
     raise AssertFailure(f"line {rc}: assert failed in C backend")
 
 
-def run_kernel_c(kernel: Kernel, bufs: dict[int, np.ndarray]) -> None:
-  """Render, compile, and launch a single Kernel on CPU (serial or pthread-parallel)."""
+@dataclass(frozen=True)
+class CompiledKernel:
+  """Pre-compiled CPU kernel handle used by both eager execution and `@jit` replay."""
+  name: str
+  lib: ctypes.CDLL
+  is_par: bool
+  is_par_reduce: bool
+  param_ids: tuple[int, ...]
+  flops: int
+  nbytes: int
+  par_reduce_np_dtype: object | None = None
+  par_reduce_out_size: int = 0
+
+
+def prepare_kernel_c(kernel: Kernel) -> CompiledKernel:
+  """Render, compile, and wrap a Kernel into a replayable CompiledKernel."""
   src = render_kernel_c(kernel)
   is_pr = kernel.par_reduce is not None
   is_par = kernel.has_parallel_loop()
   lib = compile_kernel_c(src, is_par=is_par, is_par_reduce=is_pr)
-
-  stats.kernels += 1
-  stats.flops += kernel.est_flops()
-  stats.bytes += kernel.est_bytes()
-
+  pr_dt = None
+  pr_out = 0
   if is_pr:
-    nt = get_num_threads()
     dt = kernel.par_reduce.red_acc.dtype
-    np_dt = np.uint16 if dt == "bf16" else dt.np
-    partials = np.zeros(max(1, nt * kernel.par_reduce.out_size), dtype=np_dt)
-    ptrs = (ctypes.c_void_p * (len(kernel.params) + 1))(
-      *(bufs[p.id].ctypes.data for p in kernel.params),
+    pr_dt = np.uint16 if dt == "bf16" else dt.np
+    pr_out = kernel.par_reduce.out_size
+  return CompiledKernel(
+    name=kernel.name,
+    lib=lib,
+    is_par=is_par,
+    is_par_reduce=is_pr,
+    param_ids=tuple(p.id for p in kernel.params),
+    flops=kernel.est_flops(),
+    nbytes=kernel.est_bytes(),
+    par_reduce_np_dtype=pr_dt,
+    par_reduce_out_size=pr_out,
+  )
+
+
+def exec_compiled_kernel_c(ck: CompiledKernel, bufs: dict[int, np.ndarray]) -> None:
+  """Execute a pre-compiled CPU kernel directly (zero rendering, scheduling, or compilation)."""
+  stats.kernels += 1
+  stats.flops += ck.flops
+  stats.bytes += ck.nbytes
+
+  if ck.is_par_reduce:
+    nt = get_num_threads()
+    partials = np.empty(max(1, nt * ck.par_reduce_out_size), dtype=ck.par_reduce_np_dtype)
+    ptrs = (ctypes.c_void_p * (len(ck.param_ids) + 1))(
+      *(bufs[pid].ctypes.data for pid in ck.param_ids),
       partials.ctypes.data,
     )
     pool = _get_pool_lib()
-    fn_addr = ctypes.cast(lib.uc_kernel_par, ctypes.c_void_p)
+    fn_addr = ctypes.cast(ck.lib.uc_kernel_par, ctypes.c_void_p)
     pool.uc_pool_run(fn_addr, nt, ptrs)
-    rc = lib.uc_kernel_reduce_final(ptrs, nt)
+    rc = ck.lib.uc_kernel_reduce_final(ptrs, nt)
     if rc != 0:
-      raise AssertFailure(f"line {rc}: assert failed in C kernel {kernel.name}")
-  elif is_par:
+      raise AssertFailure(f"line {rc}: assert failed in C kernel {ck.name}")
+  elif ck.is_par:
     nt = get_num_threads()
-    ptrs = (ctypes.c_void_p * len(kernel.params))(
-      *(bufs[p.id].ctypes.data for p in kernel.params)
+    ptrs = (ctypes.c_void_p * len(ck.param_ids))(
+      *(bufs[pid].ctypes.data for pid in ck.param_ids)
     )
     pool = _get_pool_lib()
-    fn_addr = ctypes.cast(lib.uc_kernel_par, ctypes.c_void_p)
+    fn_addr = ctypes.cast(ck.lib.uc_kernel_par, ctypes.c_void_p)
     pool.uc_pool_run(fn_addr, nt, ptrs)
   else:
-    ptrs = (ctypes.c_void_p * len(kernel.params))(
-      *(bufs[p.id].ctypes.data for p in kernel.params)
+    ptrs = (ctypes.c_void_p * len(ck.param_ids))(
+      *(bufs[pid].ctypes.data for pid in ck.param_ids)
     )
-    rc = lib.uc_kernel(ptrs)
+    rc = ck.lib.uc_kernel(ptrs)
     if rc != 0:
-      raise AssertFailure(f"line {rc}: assert failed in C kernel {kernel.name}")
+      raise AssertFailure(f"line {rc}: assert failed in C kernel {ck.name}")
+
+
+def run_kernel_c(kernel: Kernel, bufs: dict[int, np.ndarray]) -> None:
+  """Render, compile, and launch a single Kernel on CPU (serial or pthread-parallel)."""
+  exec_compiled_kernel_c(prepare_kernel_c(kernel), bufs)

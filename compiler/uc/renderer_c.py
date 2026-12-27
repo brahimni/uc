@@ -216,7 +216,11 @@ def _emit_accum(an: str, vn: str, rop: str, dt: DType) -> str:
 
 
 def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str],
-               buf_name: dict[int, str], names: dict[UOp, str], ctr, fail_stmt) -> None:
+               buf_name: dict[int, str], names: dict[UOp, str], ctr, fail_stmt,
+               declared: set[str] | None = None) -> None:
+  if declared is None:
+    declared = set()
+
   def get_name(u: UOp) -> str:
     if u not in names:
       names[u] = f"v{next(ctr)}"
@@ -243,8 +247,11 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
       body_lines.append(f"{indent}{buf_name[a.id]} = ({ct}*)malloc({a.size} * sizeof({ct}));")
       body_lines.append(f"{indent}memcpy({buf_name[a.id]}, {buf_name[src.id]}, {a.size} * sizeof({ct}));")
     elif isinstance(st, LoadStmt):
-      ct = _ctype(st.out.dtype)
-      body_lines.append(f"{indent}{ct} {get_name(st.out)} = {buf_name[st.alloc.id]}[{ref(st.idx)}];")
+      nm = get_name(st.out)
+      if nm not in declared:
+        declared.add(nm)
+        ct = _ctype(st.out.dtype)
+        body_lines.append(f"{indent}{ct} {nm} = {buf_name[st.alloc.id]}[{ref(st.idx)}];")
     elif isinstance(st, StoreStmt):
       body_lines.append(f"{indent}{buf_name[st.alloc.id]}[{ref(st.idx)}] = {ref(st.val)};")
     elif isinstance(st, ZeroStmt):
@@ -253,11 +260,14 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
     elif isinstance(st, ScatterAddStmt):
       body_lines.append(f"{indent}{buf_name[st.alloc.id]}[{ref(st.idx)}] += {ref(st.val)};")
     elif isinstance(st, ComputeStmt):
-      ct = _ctype(st.out.dtype)
-      body_lines.append(f"{indent}{ct} {get_name(st.out)} = {_c_expr(st.out, ref)};")
+      nm = get_name(st.out)
+      if nm not in declared:
+        declared.add(nm)
+        ct = _ctype(st.out.dtype)
+        body_lines.append(f"{indent}{ct} {nm} = {_c_expr(st.out, ref)};")
     elif isinstance(st, IfStmt):
       body_lines.append(f"{indent}if ({ref(st.cond)}) {{")
-      _emit_body(st.body, indent + "  ", body_lines, inits, buf_name, names, ctr, fail_stmt)
+      _emit_body(st.body, indent + "  ", body_lines, inits, buf_name, names, ctr, fail_stmt, set(declared))
       body_lines.append(f"{indent}}}")
     elif isinstance(st, LoopStmt):
       rn = get_name(st.range_uop)
@@ -276,12 +286,14 @@ def _emit_body(stmts: list, indent: str, body_lines: list[str], inits: list[str]
         body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
       else:
         body_lines.append(f"{indent}for (int32_t {rn} = 0; {rn} < {st.bound}; {rn}++) {{")
-      _emit_body(st.body, indent + "  ", body_lines, inits, buf_name, names, ctr, fail_stmt)
+      _emit_body(st.body, indent + "  ", body_lines, inits, buf_name, names, ctr, fail_stmt, set(declared) | {rn})
       body_lines.append(f"{indent}}}")
     elif isinstance(st, ReduceStmt):
+      nm = get_name(st.out)
+      declared.add(nm)
       ct = _ctype(st.out.dtype)
-      body_lines.append(f"{indent}{ct} {get_name(st.out)} = {ref(st.init)};")
-      _emit_body(st.body, indent, body_lines, inits, buf_name, names, ctr, fail_stmt)
+      body_lines.append(f"{indent}{ct} {nm} = {ref(st.init)};")
+      _emit_body(st.body, indent, body_lines, inits, buf_name, names, ctr, fail_stmt, declared)
     elif isinstance(st, AccumStmt):
       body_lines.append(f"{indent}{_emit_accum(get_name(st.acc), ref(st.val), st.rop, st.acc.dtype)}")
     elif isinstance(st, AssertStmt):

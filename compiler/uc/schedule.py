@@ -84,6 +84,20 @@ class ScheduleItem:
   input_allocs: list[BufferAlloc]
 
 
+@dataclass
+class CapturedSchedule:
+  """Recorded Stage 2/3 execution plan for `@jit` capture & replay."""
+  compiled_kernels: list
+  arena_size: int
+  intermediate_specs: list[tuple[int, int, object, int]]  # (alloc_id, size, st_dt, byte_offset)
+  output_specs: list[tuple[int, int, object]]             # (alloc_id, size, st_dt)
+  input_bufs: dict[int, Buffer]
+  device: str
+
+
+_JIT_CAPTURE: list[CapturedSchedule] | None = None
+
+
 def _align64(n: int) -> int:
   return (n + 63) & ~63
 
@@ -333,9 +347,39 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
   # Execute kernels in topological order (apply Stage 3 CPU optimizations on C backend)
   backend = os.environ.get("UC_BACKEND") or "c"
   from uc.opt import optimize_kernel
-  for item in schedule:
-    k = optimize_kernel(item.kernel) if backend == "c" else item.kernel
-    _launch_kernel(k, live_bufs, backend)
+  if backend == "c":
+    from uc.runtime.cpu import exec_compiled_kernel_c, prepare_kernel_c
+    compiled_kernels = []
+    for item in schedule:
+      k = optimize_kernel(item.kernel)
+      ck = prepare_kernel_c(k)
+      compiled_kernels.append(ck)
+      exec_compiled_kernel_c(ck, live_bufs)
+    if _JIT_CAPTURE is not None:
+      inter_specs = [
+        (item.out_alloc.id, item.out_alloc.size, np_storage_dtype(item.out_alloc.dtype), item.out_alloc.byte_offset)
+        for item in schedule if item.out_alloc.id in intermediate_ids
+      ]
+      out_specs = [
+        (item.out_alloc.id, item.out_alloc.size, np_storage_dtype(item.out_alloc.dtype))
+        for item in schedule if item.out_alloc.id not in intermediate_ids
+      ]
+      inp_bufs: dict[int, Buffer] = {}
+      for item in schedule:
+        for ia in item.input_allocs:
+          if ia.id in live_input_ids and ia.id in _LIVE_BUFS:
+            inp_bufs[ia.id] = _LIVE_BUFS[ia.id]
+      _JIT_CAPTURE.append(CapturedSchedule(
+        compiled_kernels=compiled_kernels,
+        arena_size=arena_size,
+        intermediate_specs=inter_specs,
+        output_specs=out_specs,
+        input_bufs=inp_bufs,
+        device=dev,
+      ))
+  else:
+    for item in schedule:
+      _launch_kernel(item.kernel, live_bufs, backend)
 
   for t in targets:
     if _is_live_leaf(t):

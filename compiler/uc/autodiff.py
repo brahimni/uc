@@ -10,6 +10,7 @@ from uc.dtype import dtypes
 from uc.errors import CompileError
 from uc.parse import shape_of
 from uc.schedule import realize_uops
+from uc.symbolic import f32_to_bf16
 from uc.uop import Ops, UOp
 
 _LN2 = math.log(2.0)
@@ -17,7 +18,7 @@ _HALF_PI = math.pi / 2.0
 
 
 def _c(dt, val) -> UOp:
-  return UOp.const(dt, val)
+  return UOp.const(dt, f32_to_bf16(float(val)) if dt == dtypes.bf16 else val)    # a bf16 CONST holds raw bits
 
 
 def _expand_scalar(val: float, dt, shape: tuple[int, ...]) -> UOp:

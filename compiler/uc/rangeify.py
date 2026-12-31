@@ -286,6 +286,42 @@ def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp
   return res
 
 
+def free_ranges(root: UOp, memo: dict[UOp, frozenset[UOp]] | None = None) -> frozenset[UOp]:
+  """RANGEs `root` varies with.  An ACC closes over its own reduction ranges."""
+  memo = {} if memo is None else memo
+  stack: list[tuple[UOp, bool]] = [(root, False)]
+  while stack:
+    n, expanded = stack.pop()
+    if n in memo:
+      continue
+    if n.op is Ops.RANGE:
+      memo[n] = frozenset((n,))
+    elif not expanded:
+      stack.append((n, True))
+      stack.extend((s, False) for s in n.src if s not in memo)
+    elif n.op is Ops.ACC:
+      memo[n] = memo[n.src[0]] - frozenset(n.src[1:])
+    else:
+      memo[n] = frozenset().union(*(memo[s] for s in n.src))
+  return memo[root]
+
+
+def _invariant_accs(acc: UOp) -> list[UOp]:
+  """Reductions read by `acc`'s body that don't vary with `acc`'s own loops."""
+  own, memo = set(acc.src[1:]), {}
+  out, seen, stack = [], set(), [acc.src[0]]
+  while stack:
+    n = stack.pop()
+    if n in seen:
+      continue
+    seen.add(n)
+    if n.op is Ops.ACC and not (free_ranges(n, memo) & own):
+      out.append(n)
+      continue
+    stack.extend(n.src)
+  return sorted(out, key=lambda u: u._id)
+
+
 def _build_kernel(name: str, out_ranges: tuple[UOp, ...], roots: list[UOp],
                   ctx: _KernelCtx, emit_tail, extra_params: list[BufferAlloc] = ()) -> Kernel:
   """Build a structured LoopStmt kernel with LICM and register-space ReduceStmts."""
@@ -305,7 +341,9 @@ def _build_kernel(name: str, out_ranges: tuple[UOp, ...], roots: list[UOp],
         continue
       needed.add(x)
       if x.op is Ops.ACC:
-        # Don't descend into the reduction's own body here; it emits as its own ReduceStmt!
+        # Don't descend into the reduction's own body here: it emits as its own ReduceStmt.  But a reduction it
+        # reads that doesn't vary with its loops is invariant: compute it first, once, in this block.
+        stack.extend(_invariant_accs(x))
         continue
       if x.op is Ops.LOAD:
         stack.append(x.src[1])
@@ -363,9 +401,9 @@ def _build_kernel(name: str, out_ranges: tuple[UOp, ...], roots: list[UOp],
       users: dict[UOp, list[UOp]] = {x: [] for x in items}
       for x in items:
         if x.op is Ops.ACC:
-          # Dependencies on outer nodes already in same depth (if any nested reduce inside scalar)
-          continue
-        srcs = (x.src[1],) if x.op is Ops.LOAD else x.src
+          srcs = _invariant_accs(x)
+        else:
+          srcs = (x.src[1],) if x.op is Ops.LOAD else x.src
         for s in srcs:
           if s in iset:
             users[s].append(x)
@@ -479,9 +517,35 @@ def _launch_kernel(k: Kernel, bufs: dict[int, np.ndarray], backend: str) -> None
   if backend == "interp":
     from uc.interp import run_kernel_interp
     run_kernel_interp(k, bufs)
+  elif backend == "cuda":
+    from uc.runtime import cuda
+    ck = cuda.compile_kernel(k, "CUDA")
+    arrays = {p.id: cuda.upload(bufs[p.id], "CUDA") for p in k.params}
+    cuda.exec_kernel(ck, arrays)
+    for i, a in arrays.items():
+      bufs[i] = cuda.download(a)
   else:
     from uc.runtime.cpu import run_kernel_c
     run_kernel_c(k, bufs)
+
+
+def _verdict(chk: Check, args: tuple[UOp, ...]) -> UOp:
+  """The check as a bool expression, for kernels that can't stop the program (same rules as uc_isclose in C)."""
+  op = lambda o, *src: UOp(o, dtypes.bool if o in (Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.AND, Ops.OR) else dtypes.f32, src)
+  if len(args) == 1:
+    return args[0]
+  a, b = args
+  same = op(Ops.CMPEQ, a, b)
+  if a.dtype == dtypes.f32:
+    same = op(Ops.OR, same, op(Ops.AND, op(Ops.CMPNE, a, a), op(Ops.CMPNE, b, b)))
+  if chk.op == "assert":
+    return same
+  f32 = lambda v: UOp.const(dtypes.f32, v)
+  mag = lambda x: op(Ops.MAX, x, op(Ops.NEG, x))
+  diff, tol = mag(op(Ops.SUB, a, b)), op(Ops.ADD, f32(chk.kw.get("atol", 1e-5)), op(Ops.MUL, f32(chk.kw.get("rtol", 1e-5)), mag(b)))
+  close = op(Ops.OR, op(Ops.CMPLT, diff, tol), op(Ops.CMPEQ, diff, tol))
+  both_inf = op(Ops.AND, op(Ops.CMPEQ, mag(a), f32(math.inf)), op(Ops.CMPEQ, mag(b), f32(math.inf)))
+  return op(Ops.OR, same, op(Ops.AND, close, op(Ops.CMPEQ, both_inf, UOp.const(dtypes.bool, False))))
 
 
 def _check_host_arrays(chk: Check, vals: list[np.ndarray]) -> None:
@@ -693,8 +757,16 @@ def run_tensor_program(checks: list[Check], backend: str) -> int:
         return [AssertStmt(la, c.line)]
       return [AssertCloseStmt(la[0], la[1], c.kw.get("atol", 1e-5), c.kw.get("rtol", 1e-5), c.line)]
 
-    k = _build_kernel(f"k_assert_{kernels_launched}", out_ranges, list(largs), ctx, make_tail)
+    if backend == "cuda":       # a GPU kernel can't raise: it stores a verdict per element, and the host reads them
+      ok = BufferAlloc(next(alloc_ctr), math.prod(shape), dtypes.bool)
+      bufs[ok.id] = np.zeros(ok.size, dtype=np.bool_)
+      store = StoreStmt(ok, _flat_index(out_ranges, shape), simplify(_verdict(chk, largs)))
+      k = _build_kernel(f"k_assert_{kernels_launched}", out_ranges, [store.val, store.idx], ctx, lambda s=store: [s], extra_params=[ok])
+    else:
+      k = _build_kernel(f"k_assert_{kernels_launched}", out_ranges, list(largs), ctx, make_tail)
     _launch_kernel(k, bufs, backend)
     kernels_launched += 1
+    if backend == "cuda" and not bufs[ok.id].all():
+      raise AssertFailure(f"line {chk.line}: {chk.op} failed")
 
   return kernels_launched

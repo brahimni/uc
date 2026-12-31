@@ -55,3 +55,22 @@ def RefTensor():
     spec = importlib.util.spec_from_file_location("uc_torch_ref", p)
     m = importlib.util.module_from_spec(spec); sys.modules["uc_torch_ref"] = m; spec.loader.exec_module(m)
   return sys.modules["uc_torch_ref"].Tensor
+
+def run_cuda(src, grid, block, *arrays):
+  """Launch hand-written CUDA C: a `kernel` with one pointer per array.  Returns the arrays as the GPU leaves them."""
+  from uc.runtime import cuda
+  dev = cuda.device("CUDA")
+  bufs = [cuda.upload(a, "CUDA") for a in arrays]
+  step = cuda._Step(dev.function(src), grid, block, tuple(range(len(bufs))))
+  cuda.exec_kernel(cuda.CompiledKernel("test", dev, (step,), (), 0, 0), dict(enumerate(bufs)))
+  return [cuda.download(b).reshape(a.shape) for a, b in zip(arrays, bufs)]
+
+def gpu_launches(monkeypatch, make, arch=80):
+  """How the GPU backend maps the kernels of `make()`, a function returning a CPU tensor.  Needs no GPU."""
+  from uc.opt_gpu import optimize_kernel_gpu
+  from uc.runtime import cpu
+  kernels, compile_kernel = [], cpu.compile_kernel
+  with monkeypatch.context() as m:
+    m.setattr(cpu, "compile_kernel", lambda k, d: (kernels.append(k), compile_kernel(k, d))[1])
+    make().realize()
+  return [l for k in kernels for l in optimize_kernel_gpu(k, arch).launches]

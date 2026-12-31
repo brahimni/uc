@@ -285,3 +285,34 @@ def exec_compiled_kernel_c(ck: CompiledKernel, bufs: dict[int, np.ndarray]) -> N
 def run_kernel_c(kernel: Kernel, bufs: dict[int, np.ndarray]) -> None:
   """Render, compile, and launch a single Kernel on CPU (serial or pthread-parallel)."""
   exec_compiled_kernel_c(prepare_kernel_c(kernel), bufs)
+
+
+# ---------------------------------------------------------------------------
+# Backend interface (see runtime/__init__.py): storage is just numpy
+# ---------------------------------------------------------------------------
+def alloc(size: int, np_dtype, device: str) -> np.ndarray:
+  return np.empty(size, dtype=np_dtype)
+
+
+def upload(arr: np.ndarray, device: str) -> np.ndarray:
+  return arr
+
+
+def download(data: np.ndarray) -> np.ndarray:
+  return data
+
+
+def view(arena: np.ndarray, np_dtype, size: int, byte_offset: int) -> np.ndarray:
+  return np.frombuffer(arena, dtype=np_dtype, count=size, offset=byte_offset)
+
+
+def compile_kernel(kernel: Kernel, device: str) -> CompiledKernel:
+  from uc.opt import optimize_kernel
+  return prepare_kernel_c(optimize_kernel(kernel))
+
+
+exec_kernel = exec_compiled_kernel_c
+
+
+def sync(device: str | None = None) -> None:
+  return None

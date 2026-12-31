@@ -15,12 +15,15 @@ import numpy as np
 from uc.dtype import dtypes
 from uc.errors import CompileError
 from uc.ir import BufferAlloc, MemSpace
+from uc.legalize import legalize_halves
 from uc.linearize import Kernel, StoreStmt
 from uc.parse import shape_of
 from uc.rangeify import (
   _KernelCtx, _build_kernel, _flat_index, _launch_kernel, _lower_expr,
-  build_scatter_add_kernel,
+  build_scatter_add_kernel, free_ranges,
 )
+from uc.runtime import backend_for
+from uc.opt_gpu import build_attention_kernel
 from uc.symbolic import simplify
 from uc.uop import ALU1_OPS, ALU2_OPS, Ops, UOp
 from uc.verify import verify_stage1, verify_stage2
@@ -45,10 +48,10 @@ def np_storage_dtype(dt):
 
 
 class Buffer:
-  """Live physical host/device buffer wrapping a BufferAlloc and its backing storage."""
+  """Live physical buffer: a BufferAlloc and its storage (numpy on CPU, a CudaArray on CUDA)."""
   __slots__ = ("alloc", "data", "device", "__weakref__")
 
-  def __init__(self, alloc: BufferAlloc, data: np.ndarray, device: str):
+  def __init__(self, alloc: BufferAlloc, data, device: str):
     self.alloc = alloc
     self.data = data
     self.device = device
@@ -59,8 +62,14 @@ class Buffer:
     dev = normalize_device(device)
     st_dt = np_storage_dtype(dtype)
     flat = np.ascontiguousarray(arr.reshape(-1), dtype=st_dt)
+    if flat.size == 0 and not dev.startswith("CPU"):
+      flat = np.zeros(1, dtype=st_dt)    # drivers refuse 0-byte allocations
     alloc = BufferAlloc(next(_alloc_id_ctr), max(1, flat.size), dtype, device=dev, space=MemSpace.GLOBAL)
-    return cls(alloc, flat, dev)
+    return cls(alloc, backend_for(dev).upload(flat, dev), dev)
+
+  def host(self) -> np.ndarray:
+    """The contents as a flat host array in storage dtype (waits for queued GPU work)."""
+    return backend_for(self.device).download(self.data)
 
   @classmethod
   def zeros(cls, numel: int, dtype, device: str) -> Buffer:
@@ -68,7 +77,7 @@ class Buffer:
     st_dt = np_storage_dtype(dtype)
     flat = np.zeros(max(1, numel), dtype=st_dt)
     alloc = BufferAlloc(next(_alloc_id_ctr), max(1, numel), dtype, device=dev, space=MemSpace.GLOBAL)
-    return cls(alloc, flat, dev)
+    return cls(alloc, backend_for(dev).upload(flat, dev), dev)
 
 
 def make_leaf_uop(buf: Buffer, shape: tuple[int, ...]) -> UOp:
@@ -165,19 +174,73 @@ def _plan_arena(schedule: list[ScheduleItem], intermediate_ids: set[int]) -> tup
   return offsets, lifespans, arena_size
 
 
+ROW_FUSE_MAX = 4096   # a reduction with no parallel rows may be recomputed by at most this many threads
+
+
+def _inline_row_reduces(mat_nodes: set[UOp], target_set: set[UOp], users_of: dict, buf_allocs: dict, tensors: set[UOp]) -> None:
+  """GPU scheduling rule (week 8): keep a REDUCE inside its consumer's kernel when both work on the same rows.
+
+  softmax(x) = exp(x - max) / sum(exp(x - max)): one block computes max, then sum, then writes its row, so each
+  element comes from HBM once and only one kernel launches.  Legal when every reduction of the fused kernel varies
+  with the same output ranges (the row): then a block computes each of them exactly once."""
+  def materialized_users(r: UOp) -> set[UOp]:
+    out, seen, stack = set(), set(), list(users_of.get(r, ()))
+    while stack:
+      u = stack.pop()
+      if u in seen:
+        continue
+      seen.add(u)
+      if u in mat_nodes:
+        out.add(u)
+      else:
+        stack.extend(users_of.get(u, ()))
+    return out
+
+  def fits(root: UOp, r: UOp) -> bool:
+    shape = shape_of(root)
+    if root.op in (Ops.SCATTER_ADD, Ops.ATTENTION) or math.prod(shape) == 0:
+      return False
+    ctx = _KernelCtx(buf_allocs=buf_allocs)
+    outs = tuple(ctx.new_range(d) for d in shape)
+    _lower_expr(root.src[0] if root.op is Ops.CONTIGUOUS else root, outs, ctx, (mat_nodes - {r, root}) | tensors)
+    memo: dict = {}
+    rows = {frozenset(x for x in free_ranges(ri.acc_uop, memo) if x.arg[0] > 1) for ri in ctx.reduces}
+    if len(rows) != 1 or not next(iter(rows)) <= set(outs):
+      return False
+    row = next(iter(rows))
+    work = max([math.prod(x.arg[0] for x in outs if x not in row)] + [math.prod(x.arg[0] for x in ri.red_ranges) for ri in ctx.reduces])
+    return bool(row) or work <= ROW_FUSE_MAX
+
+  changed = True
+  while changed:
+    changed = False
+    for r in sorted((n for n in mat_nodes if n.op is Ops.REDUCE and n not in target_set), key=lambda u: -u._id):
+      roots = materialized_users(r)
+      if len(roots) == 1 and fits(next(iter(roots)), r):
+        mat_nodes.discard(r)
+        changed = True
+
+
 def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]:
   """Compile and run a batch of Stage 1 tensor roots, returning realized Buffers."""
   if not targets:
     return {}
-  dev = normalize_device(device)
   verify_stage1(targets)
+  legal = legalize_halves(targets)
+  res = _realize(legal, device)
+  return {t: res[l] for t, l in zip(targets, legal)}
+
+
+def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
+  dev = normalize_device(device)
+  gpu = dev.startswith("CUDA")
   target_set = set(targets)
 
   # Collect reachable nodes up to already-realized leaf Buffers
   nodes: set[UOp] = set()
   users_of: dict[UOp, list[UOp]] = {}
   buf_allocs: dict[UOp, BufferAlloc] = {}
-  live_bufs: dict[int, np.ndarray] = {}
+  live_bufs: dict[int, object] = {}
   live_input_ids: set[int] = set()
 
   def _is_live_leaf(u: UOp) -> bool:
@@ -194,6 +257,8 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
       b = _LIVE_BUFS.get(bid)
       if b is None:
         raise CompileError(f"referenced Buffer {bid} has been freed")
+      if b.device != dev:
+        raise CompileError(f"tensor on {b.device} used in a computation on {dev}: move it with .to() first")
       buf_allocs[n] = b.alloc
       live_bufs[b.alloc.id] = b.data
       live_input_ids.add(b.alloc.id)
@@ -244,10 +309,16 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
   for n in nodes:
     if _is_live_leaf(n) or n.op is Ops.TENSOR:
       continue
-    if n in target_set or n.op in (Ops.CONTIGUOUS, Ops.SCATTER_ADD):
+    if n in target_set or n.op in (Ops.CONTIGUOUS, Ops.SCATTER_ADD, Ops.ATTENTION):
       mat_nodes.add(n)
     elif n.op is Ops.REDUCE and len(n.arg[1]) > 0 and _needs_mat_reduce(n):
       mat_nodes.add(n)
+
+  if gpu and os.environ.get("UC_OPT") != "0":
+    for n in nodes:                         # placeholders: the rule only looks at loop structure
+      if n in mat_nodes and n not in buf_allocs:
+        buf_allocs[n] = BufferAlloc(-n._id - 1, max(1, math.prod(shape_of(n))), n.dtype, device=dev)
+    _inline_row_reduces(mat_nodes, target_set, users_of, buf_allocs, {n for n in nodes if n.op is Ops.TENSOR})
 
   # Topologically order materialized nodes (O(V+E))
   mat_order: list[UOp] = []
@@ -298,6 +369,8 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
     other_mats = (mat_nodes - {m}) | {n for n in nodes if n.op is Ops.TENSOR}
     if m.op is Ops.SCATTER_ADD:
       k = build_scatter_add_kernel(f"s2_sa_{ki}", m, out_alloc, buf_allocs, other_mats)
+    elif m.op is Ops.ATTENTION:
+      k = build_attention_kernel(f"s2_attn_{ki}", m, out_alloc, buf_allocs, other_mats)
     else:
       ctx = _KernelCtx(buf_allocs=buf_allocs)
       out_ranges = tuple(ctx.new_range(d) for d in shape)
@@ -326,60 +399,43 @@ def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]
         item.out_alloc = oa2
     for item in schedule:
       item.input_allocs = [patched.get(p.id, p) for p in item.input_allocs]
-      item.kernel = Kernel(item.kernel.name, [patched.get(p.id, p) for p in item.kernel.params], item.kernel.body)
+      item.kernel = replace(item.kernel, params=[patched.get(p.id, p) for p in item.kernel.params])
 
   verify_stage2(schedule, live_input_ids, lifespans)
 
-  # Allocate pooled arena for intermediates & fresh Buffers for targets (np.empty: kernels overwrite output, SCATTER_ADD has ZeroStmt)
-  arena = np.empty(max(1, arena_size), dtype=np.uint8) if arena_size > 0 else None
+  # Allocate the pooled arena for intermediates & fresh Buffers for targets (uninitialized: kernels overwrite them)
+  be = backend_for(dev)
+  arena = be.alloc(arena_size, np.uint8, dev) if arena_size > 0 else None
   for item in schedule:
     oa = item.out_alloc
     st_dt = np_storage_dtype(oa.dtype)
     if oa.id in intermediate_ids:
-      assert arena is not None
-      view = np.frombuffer(arena, dtype=st_dt, count=oa.size, offset=oa.byte_offset)
-      live_bufs[oa.id] = view
+      live_bufs[oa.id] = be.view(arena, st_dt, oa.size, oa.byte_offset)
     else:
-      data = np.empty(oa.size, dtype=st_dt)
-      target_bufs[item.node] = Buffer(oa, data, dev)
-      live_bufs[oa.id] = data
+      live_bufs[oa.id] = be.alloc(oa.size, st_dt, dev)
+      target_bufs[item.node] = Buffer(oa, live_bufs[oa.id], dev)
 
-  # Execute kernels in topological order (apply Stage 3 CPU optimizations on C backend)
-  backend = os.environ.get("UC_BACKEND") or "c"
-  from uc.opt import optimize_kernel
-  if backend == "c":
-    from uc.runtime.cpu import exec_compiled_kernel_c, prepare_kernel_c
+  # Compile and launch in topological order
+  if os.environ.get("UC_BACKEND") == "interp" and not gpu:
+    for item in schedule:
+      _launch_kernel(item.kernel, live_bufs, "interp")
+  else:
     compiled_kernels = []
     for item in schedule:
-      k = optimize_kernel(item.kernel)
-      ck = prepare_kernel_c(k)
+      ck = be.compile_kernel(item.kernel, dev)
       compiled_kernels.append(ck)
-      exec_compiled_kernel_c(ck, live_bufs)
+      be.exec_kernel(ck, live_bufs)
     if _JIT_CAPTURE is not None:
-      inter_specs = [
-        (item.out_alloc.id, item.out_alloc.size, np_storage_dtype(item.out_alloc.dtype), item.out_alloc.byte_offset)
-        for item in schedule if item.out_alloc.id in intermediate_ids
-      ]
-      out_specs = [
-        (item.out_alloc.id, item.out_alloc.size, np_storage_dtype(item.out_alloc.dtype))
-        for item in schedule if item.out_alloc.id not in intermediate_ids
-      ]
-      inp_bufs: dict[int, Buffer] = {}
-      for item in schedule:
-        for ia in item.input_allocs:
-          if ia.id in live_input_ids and ia.id in _LIVE_BUFS:
-            inp_bufs[ia.id] = _LIVE_BUFS[ia.id]
+      outs = [item.out_alloc for item in schedule]
       _JIT_CAPTURE.append(CapturedSchedule(
         compiled_kernels=compiled_kernels,
         arena_size=arena_size,
-        intermediate_specs=inter_specs,
-        output_specs=out_specs,
-        input_bufs=inp_bufs,
+        intermediate_specs=[(o.id, o.size, np_storage_dtype(o.dtype), o.byte_offset) for o in outs if o.id in intermediate_ids],
+        output_specs=[(o.id, o.size, np_storage_dtype(o.dtype)) for o in outs if o.id not in intermediate_ids],
+        input_bufs={ia.id: _LIVE_BUFS[ia.id] for item in schedule for ia in item.input_allocs
+                    if ia.id in live_input_ids and ia.id in _LIVE_BUFS},
         device=dev,
       ))
-  else:
-    for item in schedule:
-      _launch_kernel(item.kernel, live_bufs, backend)
 
   for t in targets:
     if _is_live_leaf(t):

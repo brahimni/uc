@@ -54,7 +54,7 @@ def safe_save(tensors: dict[str, Tensor], path: str) -> None:
   for name, t in tensors.items():
     t.realize()
     assert t._buf is not None
-    raw_arr = t._buf.data[:t.numel()] if t.numel() > 0 else t._buf.data[:0]
+    raw_arr = t._buf.host()[:t.numel()]
     b = np.ascontiguousarray(raw_arr).tobytes()
     header[name] = {
       "dtype": _UC_TO_ST[t.dtype],

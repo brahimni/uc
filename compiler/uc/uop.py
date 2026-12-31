@@ -78,6 +78,7 @@ class Ops(Enum):
   ASSIGN = auto()
   GATHER = auto()
   SCATTER_ADD = auto()
+  ATTENTION = auto()     # fused scaled-dot-product attention (week 9): src (q, k, v), arg (causal,)
   REDISTRIBUTE = auto()
 
   # Untyped lambda calculus (Week 1.3)

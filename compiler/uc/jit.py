@@ -3,7 +3,7 @@
 First call for a given (input shapes, dtypes, devices, static args) signature traces,
 schedules, optimizes, and compiles the kernels into a `ReplayPlan`.
 Subsequent calls bind the new input Buffer pointers directly into the captured plan
-and replay the compiled `.so` functions with zero scheduling, zero rangeify, and
+and replay the compiled kernels with zero scheduling, zero rangeify, and
 `stats.compiles == 0`.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ import itertools
 import os
 import numpy as np
 from uc.ir import BufferAlloc, MemSpace
-from uc.runtime.cpu import CompiledKernel, exec_compiled_kernel_c
+from uc.runtime import backend_for
 from uc import schedule as schedule_mod
 from uc.schedule import Buffer, normalize_device
 from uc.tensor import Tensor
@@ -23,9 +23,10 @@ _replay_alloc_ctr = itertools.count(1_000_000_000)
 
 @dataclass
 class _ReplayStep:
-  compiled_kernels: list[CompiledKernel]
-  arena: np.ndarray | None
-  intermediate_views: list[tuple[int, np.ndarray]]
+  device: str
+  compiled_kernels: list
+  arena: object | None
+  intermediate_views: list[tuple[int, object]]
   output_specs: list[tuple[int, int, object]]  # (alloc_id, size, st_dt)
 
 
@@ -33,7 +34,7 @@ class _ReplayStep:
 class _ReplayPlan:
   steps: list[_ReplayStep]
   input_bindings: list[tuple[int, int]]        # (alloc_id, input_slot_idx)
-  const_bufs: dict[int, np.ndarray]            # captured constant/weight arrays by alloc_id
+  const_bufs: dict[int, object]            # captured constant/weight arrays by alloc_id
   out_template: object                         # structure describing reconstructed return value
 
 
@@ -79,7 +80,7 @@ def _build_out_template(obj, input_id_to_slot: dict[int, int], produced_ids: set
   return ("raw", obj)
 
 
-def _materialize_output(tpl, buf_map: dict[int, np.ndarray], inputs: list[Tensor]):
+def _materialize_output(tpl, buf_map: dict[int, object], inputs: list[Tensor]):
   tag = tpl[0]
   if tag == "prod":
     _, aid, shape, dtype, device = tpl
@@ -133,13 +134,14 @@ def jit(fn):
       for aid, slot in plan.input_bindings:
         buf_map[aid] = inputs[slot]._buf.data
       for step in plan.steps:
+        be = backend_for(step.device)
         for aid, view in step.intermediate_views:
           buf_map[aid] = view
         for aid, sz, st_dt in step.output_specs:
           # Fresh array per replay so callers holding multiple outputs never alias
-          buf_map[aid] = np.empty(sz, dtype=st_dt)
+          buf_map[aid] = be.alloc(sz, st_dt, step.device)
         for ck in step.compiled_kernels:
-          exec_compiled_kernel_c(ck, buf_map)
+          be.exec_kernel(ck, buf_map)
       return _materialize_output(plan.out_template, buf_map, inputs)
 
     # Cache miss: realize inputs, trace & capture all scheduled kernels
@@ -172,17 +174,18 @@ def jit(fn):
     produced_ids: set[int] = set()
     steps: list[_ReplayStep] = []
     for cs in cap:
-      arena = np.empty(max(1, cs.arena_size), dtype=np.uint8) if cs.arena_size > 0 else None
-      inter_views: list[tuple[int, np.ndarray]] = []
+      be = backend_for(cs.device)
+      arena = be.alloc(cs.arena_size, np.uint8, cs.device) if cs.arena_size > 0 else None
+      inter_views: list[tuple[int, object]] = []
       for aid, sz, st_dt, off in cs.intermediate_specs:
         assert arena is not None
-        inter_views.append((aid, np.frombuffer(arena, dtype=st_dt, count=sz, offset=off)))
+        inter_views.append((aid, be.view(arena, st_dt, sz, off)))
       for aid, _, _ in cs.output_specs:
         produced_ids.add(aid)
-      steps.append(_ReplayStep(cs.compiled_kernels, arena, inter_views, cs.output_specs))
+      steps.append(_ReplayStep(cs.device, cs.compiled_kernels, arena, inter_views, cs.output_specs))
 
     input_bindings: list[tuple[int, int]] = []
-    const_bufs: dict[int, np.ndarray] = {}
+    const_bufs: dict[int, object] = {}
     seen_inp_ids: set[int] = set()
     for cs in cap:
       for aid, buf in cs.input_bufs.items():

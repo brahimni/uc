@@ -11,7 +11,9 @@ from uc.autodiff import backward as _backward
 from uc.dtype import DType, dtypes
 from uc.errors import CompileError
 from uc.parse import shape_of
+from uc.runtime import backend_for
 from uc.schedule import Buffer, make_leaf_uop, np_storage_dtype, normalize_device, realize_uops
+from uc.symbolic import f32_to_bf16
 from uc.uop import Ops, UOp
 
 _rng = np.random.default_rng(0)
@@ -49,6 +51,29 @@ def _normalize_axes(axis, ndim: int) -> tuple[int, ...]:
       raise ValueError(f"axis {ax} out of range for ndim={ndim}")
     out.append(a)
   return tuple(sorted(set(out)))
+
+
+def _to_storage(data, dtype: DType) -> np.ndarray:
+  """Host array in `dtype`'s storage format.  For bf16, uint16 data is raw bits and anything else is values."""
+  if dtype == dtypes.bf16:
+    arr = np.asarray(data)
+    if arr.dtype == np.uint16:
+      return arr
+    bits = np.asarray(arr, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    out = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)       # round to nearest even
+    return np.where(np.isnan(np.asarray(arr, dtype=np.float32)), np.uint16(0x7FC0), out)
+  return np.asarray(data, dtype=np_storage_dtype(dtype))
+
+
+def _value_dtype(dtype: DType):
+  """numpy dtype to build constant fills in, before _to_storage."""
+  return np.float32 if dtype == dtypes.bf16 else dtype.np
+
+
+def _const_uop(dtype: DType, v) -> UOp:
+  if dtype == dtypes.bf16:                     # a bf16 CONST holds raw bits
+    return UOp.const(dtype, f32_to_bf16(float(v)))
+  return UOp.const(dtype, v)
 
 
 def _infer_dtype_from_data(data) -> DType:
@@ -123,8 +148,7 @@ class Tensor:
     dev = device or os.environ.get("UC_DEVICE") or "CPU"
     if dtype is None:
       dtype = _infer_dtype_from_data(data)
-    st_dt = np_storage_dtype(dtype)
-    arr = np.asarray(data, dtype=st_dt)
+    arr = _to_storage(data, dtype)
     buf = Buffer.from_numpy(arr, dtype, dev)
     self._uop = make_leaf_uop(buf, tuple(arr.shape))
     self._buf: Buffer | None = buf
@@ -195,25 +219,25 @@ class Tensor:
   def zeros(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
     if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
       shape = tuple(shape[0])
-    return cls(np.zeros(shape, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+    return cls(np.zeros(shape, dtype=_value_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
 
   @classmethod
   def ones(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
     if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
       shape = tuple(shape[0])
-    return cls(np.ones(shape, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+    return cls(np.ones(shape, dtype=_value_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
 
   @classmethod
   def full(cls, shape, value, dtype: DType | None = None, device: str | None = None, requires_grad: bool = False) -> Tensor:
     if dtype is None:
       dtype = _infer_dtype_from_data(value)
-    return cls(np.full(shape, value, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+    return cls(np.full(shape, value, dtype=_value_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
 
   @classmethod
   def empty(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
     if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
       shape = tuple(shape[0])
-    return cls(np.zeros(shape, dtype=np_storage_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
+    return cls(np.zeros(shape, dtype=_value_dtype(dtype)), dtype=dtype, device=device, requires_grad=requires_grad)
 
   @classmethod
   def arange(cls, start, stop=None, step=1, dtype: DType | None = None, device: str | None = None) -> Tensor:
@@ -221,11 +245,11 @@ class Tensor:
       start, stop = 0, start
     if dtype is None:
       dtype = dtypes.i32 if all(isinstance(x, int) for x in (start, stop, step)) else dtypes.f32
-    return cls(np.arange(start, stop, step, dtype=dtype.np), dtype=dtype, device=device)
+    return cls(np.arange(start, stop, step, dtype=_value_dtype(dtype)), dtype=dtype, device=device)
 
   @classmethod
   def eye(cls, n: int, dtype: DType = dtypes.f32, device: str | None = None) -> Tensor:
-    return cls(np.eye(n, dtype=dtype.np), dtype=dtype, device=device)
+    return cls(np.eye(n, dtype=_value_dtype(dtype)), dtype=dtype, device=device)
 
   @classmethod
   def rand(cls, *shape, dtype: DType = dtypes.f32, device: str | None = None, requires_grad: bool = False) -> Tensor:
@@ -295,8 +319,7 @@ class Tensor:
       return numpy_multi(self)
     self.realize()
     assert self._buf is not None
-    arr = self._buf.data[:max(0, self.numel())] if self.numel() == 0 else self._buf.data
-    out = arr.reshape(self.shape).copy()
+    out = self._buf.host()[:self.numel()].reshape(self.shape).copy()
     if self.dtype == dtypes.bf16:
       return (out.astype(np.uint32) << 16).view(np.float32)
     return out
@@ -315,8 +338,9 @@ class Tensor:
       return _gather_to_single(self, device)
     if normalize_device(device) == normalize_device(self._device):
       return self
-    arr = self.numpy()
-    return Tensor(arr, dtype=self.dtype, device=device, requires_grad=self.requires_grad)
+    self.realize()
+    raw = self._buf.host()[:self.numel()].reshape(self.shape).copy()       # storage bits: exact for every dtype
+    return Tensor(raw, dtype=self.dtype, device=device, requires_grad=self.requires_grad)
 
   def cast(self, dtype: DType) -> Tensor:
     if self._placement is not None:
@@ -381,9 +405,7 @@ class Tensor:
       return Tensor._from_uop(UOp.const(dtypes.bool, other), (), dev)
     if isinstance(other, (int, float, np.integer, np.floating)):
       dt = self.dtype if self.dtype.is_float or isinstance(other, (float, np.floating)) else dtypes.i32
-      if dt == dtypes.bf16:
-        dt = dtypes.f32
-      return Tensor._from_uop(UOp.const(dt, other), (), dev)
+      return Tensor._from_uop(_const_uop(dt, other), (), dev)
     return Tensor(other, device=dev)
 
   def _broadcast_to(self, target: tuple[int, ...]) -> Tensor:
@@ -834,42 +856,17 @@ class Tensor:
 
   def _pool2d(self, kh: int, kw: int, sh: int, sw: int) -> Tensor:
     """Pure movement-op 2D sliding window view: (N, C, H, W) -> (N, C, Hout, Wout, kh, kw)."""
+    # Per axis: repeat the input k times, then cut the repeats into rows of length size+1.  Each row starts one element
+    # later than the last, so row r, position p holds x[(r*(size+1) + p) % size] = x[r + p]: one load, no mod left.
     N, C, H, W = self.shape
-    Hout = (H - kh) // sh + 1
-    Wout = (W - kw) // sw + 1
-    # Fast reshape/shrink/permute windowing (zero copy, differentiable)
-    h_use = (Hout - 1) * sh + kh
-    w_use = (Wout - 1) * sw + kw
-    x = self
-    if h_use != H or w_use != W:
-      x = x.shrink(((0, N), (0, C), (0, h_use), (0, w_use)))
-    if sh == 1 and sw == 1:
-      # Shift-cat-free windowing via pad+shrink stack? Actually tile via repeat along H/W
-      # For small kh,kw, gathering rows/cols via shrink+stack is super clean and simplifies nicely!
-      rows = []
-      for i in range(kh):
-        cols = []
-        for j in range(kw):
-          cols.append(x.shrink(((0, N), (0, C), (i, i + Hout), (j, j + Wout))))
-        rows.append(Tensor.stack(cols, dim=-1))
-      return Tensor.stack(rows, dim=-2)
-    # General stride (sh, sw): pad right edge to exact multiples so trailing shrink always stays in bounds
-    pad_h = max(0, (kh - 1) + Hout * sh - x.shape[2])
-    pad_w = max(0, (kw - 1) + Wout * sw - x.shape[3])
-    if pad_h or pad_w:
-      x = x.pad(((0, 0), (0, 0), (0, pad_h), (0, pad_w)))
-    rows = []
-    for i in range(kh):
-      cols = []
-      for j in range(kw):
-        sub = x.shrink(((0, N), (0, C), (i, i + Hout * sh), (j, j + Wout * sw)))
-        if sh > 1:
-          sub = sub.reshape(N, C, Hout, sh, Wout * sw).shrink(((0, N), (0, C), (0, Hout), (0, 1), (0, Wout * sw))).squeeze(3)
-        if sw > 1:
-          sub = sub.reshape(N, C, Hout, Wout, sw).shrink(((0, N), (0, C), (0, Hout), (0, Wout), (0, 1))).squeeze(4)
-        cols.append(sub)
-      rows.append(Tensor.stack(cols, dim=-1))
-    return Tensor.stack(rows, dim=-2)
+    Hout, Wout = (H - kh) // sh + 1, (W - kw) // sw + 1
+    x = self.reshape(N, C, 1, H, 1, W).expand(N, C, kh + 1, H, kw + 1, W).reshape(N, C, (kh + 1) * H, (kw + 1) * W)
+    x = x.shrink(((0, N), (0, C), (0, kh * (H + 1)), (0, kw * (W + 1)))).reshape(N, C, kh, H + 1, kw, W + 1)
+    x = x.shrink(((0, N), (0, C), (0, kh), (0, (Hout - 1) * sh + 1), (0, kw), (0, (Wout - 1) * sw + 1)))
+    if sh > 1 or sw > 1:                         # keep every sh-th / sw-th start
+      x = x.pad(((0, 0), (0, 0), (0, 0), (0, sh - 1), (0, 0), (0, sw - 1))).reshape(N, C, kh, Hout, sh, kw, Wout, sw)
+      x = x.shrink(((0, N), (0, C), (0, kh), (0, Hout), (0, 1), (0, kw), (0, Wout), (0, 1))).reshape(N, C, kh, Hout, kw, Wout)
+    return x.permute(0, 1, 3, 5, 2, 4)
 
   def conv2d(self, w: Tensor, b: Tensor | None = None, stride: int | tuple[int, int] = 1,
              padding: int | tuple[int, int] = 0) -> Tensor:
@@ -932,9 +929,23 @@ class Tensor:
     picked = lsm.reshape(n * C).gather(flat_idx, axis=0)
     return -picked.mean()
 
+  def _fused_attention_ok(self, k: Tensor, v: Tensor) -> bool:
+    """Week 9: one tensor-core kernel with online softmax.  Forward only: training uses the unfused graph."""
+    from uc.opt_gpu import ATTENTION_MAX_DIM
+    ts = (self, k, v)
+    if any(t._placement is not None or t.dtype != self.dtype for t in ts) or self.dtype not in (dtypes.bf16, dtypes.f16):
+      return False
+    if Tensor._grad_enabled and any(t.requires_grad for t in ts):
+      return False
+    dev = normalize_device(self._device)
+    return (dev.startswith("CUDA") and os.environ.get("UC_OPT") != "0" and all(t.numel() for t in ts)
+            and max(self.shape[3], v.shape[3]) <= ATTENTION_MAX_DIM and backend_for(dev).has_tensor_cores(dev))
+
   def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False) -> Tensor:
     B, H, T, D = self.shape
     Hk = k.shape[1]
+    if self._fused_attention_ok(k, v):
+      return Tensor._from_uop(UOp(Ops.ATTENTION, self.dtype, (self._uop, k._uop, v._uop), (bool(is_causal),)), (self, k, v), self._device)
     if Hk != H:
       rep = H // Hk
       Tk = k.shape[2]

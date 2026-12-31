@@ -217,6 +217,7 @@ class Kernel:
   body: list[Stmt]
   par_reduce: ParReducePlan | None = None
   reg_tile: RegTilePlan | None = None
+  plan: object | None = None              # GPU GemmPlan / AttentionPlan (uc.opt_gpu): replaces `body`
 
   def has_parallel_loop(self) -> bool:
     if self.reg_tile is not None or self.par_reduce is not None:
@@ -237,6 +238,8 @@ class Kernel:
     return f"kernel {self.name}({ps}):\n" + _render_stmts(self.body)
 
   def est_flops(self) -> int:
+    if self.plan is not None:
+      return self.plan.flops
     def walk(sl: list, mult: int) -> int:
       total = 0
       for st in sl:

@@ -160,6 +160,8 @@ def bf16_to_f32(v: int) -> float:
 
 def f32_to_bf16(v: float) -> int:
   bits = int(np.float32(v).view(np.uint32))
+  if v != v:
+    return 0x7FC0
   # Round to nearest even
   rb = bits + 0x7FFF + ((bits >> 16) & 1)
   return (rb >> 16) & 0xFFFF
@@ -336,6 +338,42 @@ def _build_sum(nodes: list[UOp]) -> UOp:
   return acc
 
 
+def _recombine_divmod(terms: dict[UOp, int]) -> None:
+  """In place, for x and c > 0 (exact for negative x too, because C division truncates):
+    (x/c)*(c*k) + (x%c)*k       ->  x*k
+    ((x/c)%d)*(c*k) + (x%c)*k   ->  (x%(c*d))*k
+  This is what collapses a flattened-then-unravelled index (weeks 4-9) back to the flat one."""
+  changed = True
+  while changed:
+    changed = False
+    for m, k in list(terms.items()):
+      if k == 0 or m.op is not Ops.MOD or m.src[1].op is not Ops.CONST or m.src[1].arg <= 0:
+        continue
+      x, c = m.src[0], m.src[1].arg
+      for hi in list(terms):
+        if terms[hi] != wrap_i32(k * c) or terms[hi] == 0:
+          continue
+        if hi.op is Ops.DIV and hi.src[0] is x and hi.src[1].op is Ops.CONST and hi.src[1].arg == c:
+          new = x
+        elif (hi.op is Ops.MOD and hi.src[1].op is Ops.CONST and hi.src[1].arg > 0 and hi.src[1].arg * c <= I32_MAX
+              and hi.src[0].op is Ops.DIV and hi.src[0].src[0] is x
+              and hi.src[0].src[1].op is Ops.CONST and hi.src[0].src[1].arg == c):
+          new = UOp(Ops.MOD, dtypes.i32, (x, _const_i32(c * hi.src[1].arg)))
+        else:
+          continue
+        del terms[m], terms[hi]
+        # `x` may itself be a sum: fold its summands in so like terms keep combining
+        for s in _flatten_add(new):
+          base, coeff = (s.src[0], s.src[1].arg) if s.op is Ops.MUL and s.src[1].op is Ops.CONST else (s, 1)
+          if base.op is Ops.CONST:
+            base, coeff = _const_i32(1), base.arg
+          terms[base] = wrap_i32(terms.get(base, 0) + coeff * k)
+        changed = True
+        break
+      if changed:
+        break
+
+
 def _canon_add(x: UOp) -> UOp | None:
   # Mod 2^32 addition is associative, commutative, and distributes over constant mul.
   if x.dtype != dtypes.i32:
@@ -352,6 +390,7 @@ def _canon_add(x: UOp) -> UOp | None:
     else:
       terms[s] = wrap_i32(terms.get(s, 0) + 1)
 
+  _recombine_divmod(terms)
   ordered = sorted(((b, c) for b, c in terms.items() if c != 0), key=lambda bc: bc[0]._id)
   parts: list[UOp] = [
     b if c == 1 else UOp(Ops.MUL, dtypes.i32, (b, _const_i32(c)))
@@ -361,6 +400,27 @@ def _canon_add(x: UOp) -> UOp | None:
     parts.append(_const_i32(const_sum))
   res = _build_sum(parts)
   return None if res is x else res
+
+
+def _reduce_coeffs_mod(e: UOp, c: int) -> UOp | None:
+  """e % c == e' % c, where every coefficient m >= c of a non-negative term becomes m % c.
+  Sound when e is a non-overflowing sum of non-negative terms: then e' <= e and e - e' is a multiple of c."""
+  parts, total, changed = [], 0, False
+  for s in _flatten_add(e):
+    lo, hi = bounds(s)
+    if lo < 0:
+      return None
+    total += hi
+    if s.op is Ops.CONST and s.arg >= c:
+      s, changed = _const_i32(s.arg % c), True
+    elif s.op is Ops.MUL and s.src[1].op is Ops.CONST and s.src[1].arg >= c:
+      base, m = s.src[0], s.src[1].arg
+      blo, bhi = bounds(base)
+      if blo < 0 or bhi * m > I32_MAX:
+        return None
+      s, changed = UOp(Ops.MUL, dtypes.i32, (base, _const_i32(m % c))), True
+    parts.append(s)
+  return _build_sum(parts) if changed and total <= I32_MAX else None
 
 
 def _split_linear_divmod(e: UOp, c: int) -> tuple[UOp, list[UOp]] | None:
@@ -531,7 +591,9 @@ def _mod_const(a: UOp, c: UOp) -> UOp | None:
     return a
   split = _split_linear_divmod(a, cv)
   if split is None:
-    return None
+    # Only when it removes the mod entirely: a half-reduced mod would hide x from _recombine_divmod.
+    red = _reduce_coeffs_mod(a, cv)
+    return red if red is not None and bounds(red)[1] < cv else None
   _, b_nodes = split
   if not b_nodes:
     return _const_i32(0)

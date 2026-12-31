@@ -1,0 +1,4 @@
+# expect: compile-error
+# 31 is not the divisor: these don't join back up
+%x = var 0 9999
+%p1 = prove (cmpeq (add (mul (div %x 32) 31) (mod %x 32)) %x)

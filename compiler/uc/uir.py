@@ -4,6 +4,7 @@
   week 2: + bufferization, WAR linearizer, interpreter (backend="interp")
   week 3: + loops, C99 renderer, clang CPU runtime (backend="c", default)
   week 4–5: + tensor ops, rangeify, reductions, movement ops, kernel launches
+  week 8: + kernels on the GPU (backend="cuda")
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -53,7 +54,7 @@ def run_uir(src: str, backend: str | None = None) -> Result:
   verify_closed_and_no_vars(assert_checks)
 
   be = backend or os.environ.get("UC_BACKEND") or "c"
-  if be not in ("c", "interp"):
+  if be not in ("c", "interp", "cuda"):
     raise CompileError(f"unknown backend {be!r}")
 
   if not assert_checks:
@@ -63,7 +64,7 @@ def run_uir(src: str, backend: str | None = None) -> Result:
     k = run_tensor_program(assert_checks, be)
     return Result(kernels=k)
 
-  lin = linearize(assert_checks)
+  lin = linearize(assert_checks)      # scalar programs launch no kernels: with backend="cuda" they run on the host
   if be == "interp":
     run_interp(lin)
   else:

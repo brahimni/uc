@@ -114,6 +114,13 @@ def shape_of(u: UOp) -> tuple[int, ...]:
     if op is Ops.SCATTER_ADD:
       _shape_cache[node] = tuple(node.arg[0])
       continue
+    if op is Ops.ATTENTION:
+      if not expanded:
+        stack.append((node, True))
+        stack.extend((s, False) for s in node.src)
+        continue
+      _shape_cache[node] = (*_shape_cache[node.src[0]][:3], _shape_cache[node.src[2]][3])
+      continue
     if op is Ops.GATHER:
       if not expanded:
         stack.append((node, True))

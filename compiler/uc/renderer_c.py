@@ -72,7 +72,7 @@ static inline uint16_t uc_f32_to_bf16(float f) {
   uint32_t u;
   memcpy(&u, &f, sizeof(u));
   uint32_t rb = u + 0x7FFFu + ((u >> 16) & 1u);
-  return (uint16_t)(rb >> 16);
+  return f != f ? 0x7FC0u : (uint16_t)(rb >> 16);   // rounding could carry a NaN's mantissa away
 }
 static inline float uc_exp2f_fast(float x) {
   // Branchless NEON-vectorizable range-reduced degree-6 2^x (< 2e-7 rel err)

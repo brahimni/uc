@@ -267,6 +267,9 @@ def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_
   cost: dict[UOp, int] = {}
   biggest_in: dict[UOp, int] = {}       # largest buffer the fused value reads: a buffer bigger than that is a broadcast
   ins: dict[UOp, frozenset] = {}        # the buffers the fused value reads (GPU: re-reading them is the real cost)
+  # GPU: the distinct ALU ops of the fused value.  One kernel computes a shared subexpression once, so its cost
+  # there is the size of the DAG, not of the tree (the GELU backward reuses its pieces: tree 518, DAG ~60).
+  dag: dict[UOp, frozenset] = {}
   numel = lambda u: math.prod(shape_of(u))
   for u in order:
     if gpu and u.op is Ops.REDUCE and u.arg[0] == "add":      # its operands come earlier in `order`: costs are known
@@ -274,6 +277,7 @@ def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_
     if u in mat_nodes or u.op is Ops.TENSOR or not u.src:
       cost[u], biggest_in[u] = 0, numel(u) if u.dtype is not None else 0
       ins[u] = frozenset((u,)) if (u in mat_nodes or u.op is Ops.TENSOR) else frozenset()
+      dag[u] = frozenset()
       continue
     own = 1 if (u.op in ALU1_OPS or u.op in ALU2_OPS or u.op is Ops.WHERE) else 0
     c = own + sum(cost.get(s, 0) for s in u.src)
@@ -281,15 +285,23 @@ def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_
     reads = frozenset().union(*(ins.get(s, frozenset()) for s in u.src))
     if len(reads) > 64:
       reads = frozenset(list(reads)[:65])
+    if gpu:
+      ops = frozenset().union(*(dag.get(s, frozenset()) for s in u.src)) | (frozenset((u,)) if own else frozenset())
+      if len(ops) > 2 * RECOMPUTE_MAP_MAX:      # bound the sets: past this it is "expensive" either way
+        ops = frozenset(list(ops)[:2 * RECOMPUTE_MAP_MAX + 1])
+      dag[u] = ops
     red = own and RECOMPUTE_MAX > 0 and c > RECOMPUTE_MAX and reaches_reduce(u)
     limit = max(RECOMPUTE_MAP_MAX, RECOMPUTE_MAX) if gpu else RECOMPUTE_MAX   # elementwise users only: cheap on a GPU
+    cm = len(dag[u]) if gpu else c
     # GPU: a value read by several kernels that itself reads many buffers (the residual stream x + a1 + m1 + ...)
     # costs every reader all those reads again: store it
     wide = gpu and len(reads) > RECOMPUTE_INPUTS_MAX
     if (own and RECOMPUTE_MAX > 0 and numel(u) <= big
-        and (red or ((c > limit or wide) and len(set(users_of.get(u, ()))) > 1))):
+        and (red or ((cm > limit or wide) and len(set(users_of.get(u, ()))) > 1))):
       mat_nodes.add(u)
       c, big, reads = 0, numel(u), frozenset((u,))
+      if gpu:
+        dag[u] = frozenset()
     cost[u], biggest_in[u], ins[u] = c, big, reads
 
 

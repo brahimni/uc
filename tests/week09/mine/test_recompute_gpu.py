@@ -53,3 +53,15 @@ def test_wide_residual_stream_is_stored():
   target = [(ln * ln).sum(axis=-1)._uop, (r * 2.0)._uop]
   stored = _stored(target, gpu=True)
   assert any(u.op is Ops.ADD for u in stored)
+
+
+def test_shared_subexpressions_count_once_on_a_gpu():
+  """A value whose pieces are reused many times (the tanh-GELU backward) is cheap in one kernel, where each piece is
+  computed once: the GPU rule counts distinct ops (the DAG), not the tree, so two elementwise readers recompute it."""
+  x = f32(64, 128)
+  y = x
+  for _ in range(10):                  # each step doubles the tree: 2^10 leaves, 30 distinct ops
+    y = y * y + y
+  readers = [(y * 2.0)._uop, (y + 1.0).sum(axis=0)._uop]
+  assert not _stored(readers, gpu=True)
+  assert _stored(readers, gpu=False)

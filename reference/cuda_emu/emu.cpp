@@ -301,6 +301,7 @@ API int cuModuleGetFunction(void **f, void *m, const char *name) {
   *f = new Module{(void (*)(uc_thread *, void **))dlsym(m, "uc_emu_run")};
   return OK;
 }
+API int cuFuncSetAttribute(void *, int, int) { return OK; }      // shared-memory opt-in: no limit to lift
 API int cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned, void *, void **params, void **) {
   if (!gx || !gy || !gz || !bx || !by || !bz || gy > 65535 || gz > 65535 || (uint64_t)bx * by * bz > 1024 || gx > 2147483647u) return INVALID_VALUE;
   if (gy * gz * by * bz != 1) { fprintf(stderr, "cuda_emu: only 1-D grids and blocks\n"); return INVALID_VALUE; }

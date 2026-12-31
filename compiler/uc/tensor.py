@@ -110,6 +110,7 @@ def _uop_expand_to(u: UOp, target: tuple[int, ...]) -> UOp:
 class Tensor:
   training: bool = False
   _grad_enabled: bool = True
+  _autocast: DType | None = None       # Tensor.autocast(dtypes.bf16): matmuls and attention in bf16, see autocast()
   __hash__ = object.__hash__
 
   def __init__(self, data, dtype: DType | None = None, device: str | None = None, requires_grad: bool = False):
@@ -208,6 +209,22 @@ class Tensor:
       yield
     finally:
       cls._grad_enabled = prev
+
+  @classmethod
+  @contextmanager
+  def autocast(cls, dtype: DType = dtypes.bf16):
+    """Mixed precision, with PyTorch's autocast rules: inside the block matmuls and attention cast float operands to
+    `dtype` (tensor cores, f32 accumulation) and return `dtype`; an op mixing `dtype` with f32 promotes to f32.  So
+    weights stay f32 masters, layernorm, GELU, the residual stream and the loss stay f32, and the backward pass
+    runs the same matmuls in `dtype` (the CAST rule turns gradients back to f32 at the weights)."""
+    if dtype not in (dtypes.bf16, dtypes.f16):
+      raise ValueError(f"autocast to {dtype}: only bf16 and f16")
+    prev = cls._autocast
+    cls._autocast = dtype
+    try:
+      yield
+    finally:
+      cls._autocast = prev
 
   @staticmethod
   def manual_seed(seed: int) -> None:
@@ -430,6 +447,8 @@ class Tensor:
     if a._placement is not None or b._placement is not None:
       from uc.multi import multi_binop
       return multi_binop(a, b, op, out_dt=out_dt)
+    if a.dtype != b.dtype and Tensor._autocast is not None and {a.dtype, b.dtype} == {Tensor._autocast, dtypes.f32}:
+      a, b = a.cast(dtypes.f32), b.cast(dtypes.f32)          # autocast promotion: bf16 op f32 -> f32 (exact)
     if a.dtype != b.dtype:
       raise CompileError(f"{op.name}: dtype mismatch {a.dtype} vs {b.dtype}")
     out_s = _broadcast_shape(a.shape, b.shape)
@@ -828,6 +847,8 @@ class Tensor:
       from uc.multi import multi_matmul
       return multi_matmul(self, other)
     a, b = self, other
+    if (ac := Tensor._autocast) is not None and a.dtype.is_float and b.dtype.is_float:
+      a, b = a.cast(ac), b.cast(ac)
     a_1d = a.ndim == 1
     b_1d = b.ndim == 1
     if a_1d:
@@ -950,6 +971,8 @@ class Tensor:
             and all(t.numel() for t in ts) and width <= ATTENTION_MAX_DIM and backend_for(dev).has_tensor_cores(dev))
 
   def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False) -> Tensor:
+    if (ac := Tensor._autocast) is not None and all(t.dtype.is_float for t in (self, k, v)):
+      self, k, v = self.cast(ac), k.cast(ac), v.cast(ac)
     B, H, T, D = self.shape
     Hk = k.shape[1]
     if self._fused_attention_ok(k, v):

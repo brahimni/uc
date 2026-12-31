@@ -18,6 +18,22 @@ def _f32(u: UOp) -> UOp:
   return UOp(Ops.CAST, dtypes.f32, (u,)) if u.dtype in HALVES else u
 
 
+_MOVE = (Ops.RESHAPE, Ops.PERMUTE, Ops.EXPAND, Ops.SHRINK, Ops.PAD, Ops.FLIP)
+
+
+def _wide(n: UOp, wide: dict[UOp, UOp]) -> UOp | None:
+  """The unrounded f32 value of half node `n`, looking through movement ops (autodiff sums a matmul's gradient
+  over a PERMUTE of the product): reduce(permute(a * b)) must still see the exact products, or every product is
+  rounded to bf16 before the sum, and the GEMM matcher no longer sees sum(a * b)."""
+  if n in wide:
+    return wide[n]
+  if n.op in _MOVE:
+    inner = _wide(n.src[0], wide)
+    if inner is not None:
+      return UOp(n.op, dtypes.f32, (inner,), n.arg)
+  return None
+
+
 def legalize_halves(targets: list[UOp]) -> list[UOp]:
   """Rewrite `targets` so that no ALU op, REDUCE or SCATTER_ADD has a half-precision operand."""
   new: dict[UOp, UOp] = {}
@@ -38,7 +54,8 @@ def legalize_halves(targets: list[UOp]) -> list[UOp]:
         wide[n] = out
         out = UOp(Ops.CAST, n.dtype, (out,))
     elif n.op is Ops.REDUCE and n.dtype in HALVES:
-      x = wide.get(n.src[0], _f32(src[0]))
+      x = _wide(n.src[0], wide)
+      x = _f32(src[0]) if x is None else x
       out = UOp(Ops.CAST, n.dtype, (UOp(Ops.REDUCE, dtypes.f32, (x,), n.arg),))
     elif n.op is Ops.SCATTER_ADD and n.dtype in HALVES:
       out = UOp(Ops.CAST, n.dtype, (UOp(Ops.SCATTER_ADD, dtypes.f32, (src[0], _f32(src[1])), n.arg),))

@@ -43,7 +43,8 @@ def run_torch() -> None:
   sched = schedule(wait=max(skip - 1, 0), warmup=1, active=active, repeat=1) if skip else None
   with profile(activities=[ProfilerActivity.CUDA], schedule=sched) as prof:
     if skip:
-      torch.optim.optimizer.register_optimizer_step_post_hook(lambda *a: prof.step())
+      from torch.optim.optimizer import register_optimizer_step_post_hook
+      register_optimizer_step_post_hook(lambda *a: prof.step())
     runpy.run_path(sys.argv[0], run_name="__main__")
     torch.cuda.synchronize()
   OUT.mkdir(exist_ok=True)

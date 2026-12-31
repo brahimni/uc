@@ -279,9 +279,10 @@ GEMM_OPERAND_REUSE = 256
 
 def _materialize_gemm_operands(r: UOp, cost: dict[UOp, int], mat_nodes: set[UOp]) -> None:
   """A GEMM tile loads each element of A once per output tile along N (and B once per tile along M): an operand
-  computed inline is recomputed N / 128 times.  GPT-2's lm_head recomputed the final layernorm 393 times.  Store an
-  operand that costs GEMM_OPERAND_OPS or more ALU ops and is reused GEMM_OPERAND_REUSE or more times; store it in
-  its own (half) type, so the GEMM reads bf16 straight into the tensor cores."""
+  computed inline is recomputed N / 128 times.  GPT-2's lm_head recomputed the final layernorm 393 times.  Store a
+  half operand that costs GEMM_OPERAND_OPS or more ALU ops, or is a cast to half (autocast's bf16 copy of an f32
+  weight, computed once per step like torch.autocast's), and is reused GEMM_OPERAND_REUSE or more times, so the
+  GEMM reads it straight into the tensor cores.  Only halves: f32 copies pushed GPT-2's f32 run past 80 GB."""
   x = r.src[0]
   while x.op in (Ops.RESHAPE, Ops.PERMUTE):
     x = x.src[0]
@@ -298,9 +299,10 @@ def _materialize_gemm_operands(r: UOp, cost: dict[UOp, int], mat_nodes: set[UOp]
   big = math.prod(shape_of(x))
   for side in x.src:
     o = root(side)
-    if o in mat_nodes or o.op is Ops.TENSOR or not o.src:
-      continue
-    if cost.get(o, 0) >= GEMM_OPERAND_OPS and big // max(1, math.prod(shape_of(o))) >= GEMM_OPERAND_REUSE:
+    if o in mat_nodes or o.op is Ops.TENSOR or not o.src or o.dtype not in (dtypes.bf16, dtypes.f16):
+      continue                     # f32 operands: a stored copy costs 4 bytes per element, and f32 GEMMs skip the tensor cores
+    narrowed = o.op is Ops.CAST and o.src[0].dtype not in (dtypes.bf16, dtypes.f16)   # autocast's bf16(w): an f32 read
+    if (cost.get(o, 0) >= GEMM_OPERAND_OPS or narrowed) and big // max(1, math.prod(shape_of(o))) >= GEMM_OPERAND_REUSE:
       mat_nodes.add(o)
 
 

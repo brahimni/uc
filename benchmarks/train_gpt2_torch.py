@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The PyTorch reference run for week 11.  Same model math as tests/ref/gpt2_torch.py, same data, same schedule.
   python benchmarks/train_gpt2_torch.py            # writes benchmarks/out/torch.csv
-Eager mode by default; COMPILE=1 uses torch.compile (report both, compare to eager)."""
+Eager mode by default; COMPILE=1 uses torch.compile (report both, compare to eager).
+bf16 autocast by default; AMP=0 trains in plain f32 with TF32 off, the same arithmetic as uc's f32 run."""
 import csv, os, sys, time, pathlib
 import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tests"))
@@ -23,10 +24,12 @@ B, T, A = HP["batch"], HP["seq_len"], HP["grad_accum"]
 steps = HP["total_tokens"] // (B * T * A)
 train, val = Loader("train", B, T), Loader("val", B, T)
 out = pathlib.Path(__file__).parent / "out"; out.mkdir(exist_ok=True)
-csv_name = "torch_compile.csv" if os.environ.get("COMPILE") == "1" else "torch.csv"
+AMP = os.environ.get("AMP", "1") == "1"
+torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+csv_name = ("torch_compile" if os.environ.get("COMPILE") == "1" else "torch") + ("" if AMP else "_f32") + ".csv"
 
 def loss_fn(x, y):
-  with torch.autocast("cuda", dtype=torch.bfloat16):
+  with torch.autocast("cuda", dtype=torch.bfloat16, enabled=AMP):
     logits = fwd(sd, x, cfg)
   return torch.nn.functional.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1))
 

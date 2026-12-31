@@ -1,0 +1,3 @@
+# expect: compile-error
+# Negative index into tensor is out of bounds
+%t = assert (index [1 2 3] -1) 0

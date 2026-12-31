@@ -1,0 +1,5 @@
+# expect: compile-error
+# Loaded index is both unprovable at compile time and out of bounds at runtime
+%idx = buffer i32 [4]
+%b = buffer i32 4
+%t = assert (load %b (load %idx 0)) 0

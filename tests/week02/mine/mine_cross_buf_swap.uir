@@ -1,0 +1,9 @@
+# Cross-buffer swap without clobbering original snapshots
+%a0 = buffer i32 [1 2]
+%b0 = buffer i32 [3 4]
+%a1 = store %a0 0 (load %b0 1)
+%b1 = store %b0 1 (load %a0 0)
+%t1 = assert (load %a1 0) 4
+%t2 = assert (load %b1 1) 1
+%t3 = assert (load %a0 0) 1
+%t4 = assert (load %b0 1) 4

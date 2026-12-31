@@ -1,0 +1,8 @@
+# Bounds propagation across negative intervals
+%x = var -10 -1
+%y = var 0 5
+%p1 = prove (cmplt %x %y)
+%p2 = prove (cmpne %x %y)
+%p3 = prove (cmpeq (max %x %y) %y)
+%p4 = prove (cmpeq (min %x %y) %x)
+%p5 = prove (cmplt (add %x %y) 5)

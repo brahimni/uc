@@ -1,0 +1,3 @@
+# expect: compile-error
+# Zero-sized buffer is rejected
+%b = buffer i32 0

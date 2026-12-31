@@ -1,0 +1,3 @@
+# expect: compile-error
+# Unknown kwarg on reduce is forbidden
+%t = reduce [1 2 3] op=add pop=1 axis=0

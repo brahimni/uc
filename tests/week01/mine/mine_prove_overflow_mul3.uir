@@ -1,0 +1,4 @@
+# expect: compile-error
+# (x * 3) / 3 == x fails when x * 3 wraps mod 2^32 (e.g. x = 800000000)
+%x = var 0 800000000
+%p = prove (cmpeq (div (mul %x 3) 3) %x)

@@ -1,1 +1,627 @@
-"""Week 8: linearized UOps -> CUDA C.  Week 9: + mma.sync / ldmatrix / cp.async (and, if you dare, wgmma + TMA)."""
+"""Week 8: launches -> CUDA C.  Week 9: tensor cores (mma.sync + ldmatrix) and fused attention.
+
+One launch renders to one `extern "C" __global__ void kernel(...)`.  ALU ops reuse the C renderer's expressions;
+the preamble defines the same uc_* helpers for the device.  No headers: NVRTC needs no include path.
+bf16 and f16 are raw `unsigned short` (uc.legalize keeps arithmetic in f32), converted by helpers.
+"""
+from __future__ import annotations
+import itertools
+import os
+import sys
+import numpy as np
+from uc.dtype import DType, dtypes
+from uc.errors import CompileError
+from uc.ir import ExecScope
+from uc.legalize import HALVES
+from uc.linearize import (
+  AccumStmt, ComputeStmt, IfStmt, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt,
+)
+from uc.opt_gpu import AttentionPlan, GemmPlan, Launch, expr_stmts
+from uc.renderer_c import _c_const, _c_expr, _emit_accum
+from uc.symbolic import FULL_I32, bounds
+from uc.uop import Ops, UOp
+
+PREAMBLE = r"""
+#define UC_FN static __device__ __forceinline__
+#undef NAN
+#undef INFINITY
+#define NAN __int_as_float(0x7fc00000)
+#define INFINITY __int_as_float(0x7f800000)
+
+UC_FN float uc_fmaxf(float a, float b) { return (a != a || b != b) ? NAN : fmaxf(a, b); }
+UC_FN float uc_fminf(float a, float b) { return (a != a || b != b) ? NAN : fminf(a, b); }
+UC_FN int uc_idiv(int a, int b) { return (b == -1) ? (int)(0u - (unsigned)a) : a / b; }
+UC_FN int uc_imod(int a, int b) { return (b == -1) ? 0 : a % b; }
+UC_FN int uc_shl(int a, int b) { return (int)((unsigned)a << b); }
+UC_FN int uc_imax(int a, int b) { return a >= b ? a : b; }
+UC_FN int uc_imin(int a, int b) { return a <= b ? a : b; }
+UC_FN int uc_iadd(int a, int b) { return (int)((unsigned)a + (unsigned)b); }
+UC_FN int uc_isub(int a, int b) { return (int)((unsigned)a - (unsigned)b); }
+UC_FN int uc_imul(int a, int b) { return (int)((unsigned)a * (unsigned)b); }
+
+UC_FN float uc_bf16_to_f32(unsigned short h) { return __int_as_float((int)((unsigned)h << 16)); }
+UC_FN unsigned short uc_f32_to_bf16(float f) {
+  unsigned u = (unsigned)__float_as_int(f);
+  return f != f ? 0x7fc0 : (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+#ifndef UC_CUDA_EMU
+UC_FN float uc_f16_to_f32(unsigned short h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
+UC_FN unsigned short uc_f32_to_f16(float f) { unsigned short h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
+#endif
+
+UC_FN void uc_atomic_add(float *p, float v) { atomicAdd(p, v); }
+UC_FN void uc_atomic_add(int *p, int v) { atomicAdd(p, v); }
+UC_FN void uc_atomic_add(unsigned *p, unsigned v) { atomicAdd(p, v); }
+UC_FN void uc_atomic_add(long long *p, long long v) { atomicAdd((unsigned long long *)p, (unsigned long long)v); }
+
+template <class T> UC_FN T uc_shfl(T v, int o) { return (T)__shfl_xor_sync(0xffffffffu, (int)v, o); }
+UC_FN float uc_shfl(float v, int o) { return __shfl_xor_sync(0xffffffffu, v, o); }
+UC_FN long long uc_shfl(long long v, int o) { return __shfl_xor_sync(0xffffffffu, v, o); }
+
+struct uc_add { template <class T> UC_FN T f(T a, T b) { return (T)(a + b); } UC_FN int f(int a, int b) { return uc_iadd(a, b); } };
+struct uc_mul { template <class T> UC_FN T f(T a, T b) { return (T)(a * b); } UC_FN int f(int a, int b) { return uc_imul(a, b); } };
+struct uc_max { template <class T> UC_FN T f(T a, T b) { return a >= b ? a : b; } UC_FN float f(float a, float b) { return uc_fmaxf(a, b); } };
+struct uc_min { template <class T> UC_FN T f(T a, T b) { return a <= b ? a : b; } UC_FN float f(float a, float b) { return uc_fminf(a, b); } };
+
+// Reduce v over the whole block; every thread gets the result.  5 shuffles, warp results through shared memory, 5 more.
+template <class Op, class T> static __device__ T uc_block_reduce(T v, T identity) {
+  __shared__ T s[32];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+  for (int o = 16; o; o >>= 1) v = Op::f(v, uc_shfl(v, o));
+  if (warps == 1) return v;
+  if (lane == 0) s[warp] = v;
+  __syncthreads();
+  v = lane < warps ? s[lane] : identity;
+  for (int o = 16; o; o >>= 1) v = Op::f(v, uc_shfl(v, o));
+  __syncthreads();   // the next reduction may reuse s
+  return v;
+}
+"""
+
+# Fragment layouts are from the PTX ISA, "Matrix Fragments for mma.m16n8k16 with floating point type".  With
+# g = lane / 4 and t = lane % 4:   A reg r holds row g + 8*(r&1), cols 2t + 8*(r>>1) and the next one
+#                                  B reg r holds col g,           rows 2t + 8*r and the next one
+#                                  C reg r holds row g + 8*(r>>1), col 2t + (r&1)
+# ldmatrix returns exactly those registers when lane i points at row i%8 of 8x8 tile i/8.
+TENSOR_CORE_PREAMBLE = r"""
+#ifndef UC_CUDA_EMU
+UC_FN unsigned uc_smem(const void *p) {   // generic pointer -> shared-window address
+  unsigned a;
+  asm("{ .reg .u64 q; cvta.to.shared.u64 q, %1; cvt.u32.u64 %0, q; }" : "=r"(a) : "l"(p));
+  return a;
+}
+UC_FN void uc_ldmatrix4(unsigned *r, const unsigned short *p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(uc_smem(p)) : "memory");
+}
+UC_FN void uc_ldmatrix2(unsigned *r, const unsigned short *p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+               : "=r"(r[0]), "=r"(r[1]) : "r"(uc_smem(p)) : "memory");
+}
+#define UC_MMA(NAME, T) UC_FN void NAME(float *c, const unsigned *a, const unsigned *b) { \
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32." T "." T ".f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};" \
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) \
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])); }
+UC_MMA(uc_mma_bf16, "bf16")
+UC_MMA(uc_mma_f16, "f16")
+#endif
+UC_FN unsigned uc_pack(unsigned short lo, unsigned short hi) { return (unsigned)lo | ((unsigned)hi << 16); }
+// A tiles are [row][k], B tiles [col][k]: both load along k
+UC_FN void uc_load_a(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix4(r, s + ((lane & 7) + (lane & 8)) * pitch + (lane >> 4) * 8); }
+UC_FN void uc_load_b(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix2(r, s + (lane & 7) * pitch + (lane & 8)); }
+"""
+
+_WRAP = {Ops.ADD: "uc_iadd", Ops.SUB: "uc_isub", Ops.MUL: "uc_imul"}
+_TO_F32 = {dtypes.bf16: "uc_bf16_to_f32", dtypes.f16: "uc_f16_to_f32"}
+_FROM_F32 = {dtypes.bf16: "uc_f32_to_bf16", dtypes.f16: "uc_f32_to_f16"}
+
+
+def _ctype(dt: DType) -> str:
+  return "unsigned short" if dt in HALVES else dt.cname
+
+
+def _const(dt: DType, v) -> str:
+  if dt == dtypes.f16:
+    return f"{int(np.float16(v).view(np.uint16))}u"
+  if dt == dtypes.i8:
+    return f"((signed char){int(v)})"
+  return _c_const(dt, v)
+
+
+class _Emitter:
+  """Statements -> CUDA C.  `block`: threads per block.  Names are per kernel, so equal kernels render equally."""
+
+  def __init__(self, launch: Launch):
+    self.block = launch.block
+    self.buf = {a.id: f"b{i}" for i, a in enumerate(launch.kernel.params)}
+    self.names: dict[UOp, str] = {}
+    self.ctr = itertools.count()
+
+  def name(self, u: UOp) -> str:
+    if u not in self.names:
+      self.names[u] = f"v{next(self.ctr)}"
+    return self.names[u]
+
+  def ref(self, u: UOp) -> str:
+    return _const(u.dtype, u.arg) if u.op is Ops.CONST else self.name(u)
+
+  def expr(self, u: UOp) -> str:
+    if u.op is Ops.CAST:
+      sdt, x = u.src[0].dtype, self.ref(u.src[0])
+      if sdt in HALVES:
+        x, sdt = f"{_TO_F32[sdt]}({x})", dtypes.f32
+      if u.dtype in HALVES:
+        return f"{_FROM_F32[u.dtype]}((float)({x}))"
+      return f"(({x}) != 0)" if u.dtype == dtypes.bool else f"(({_ctype(u.dtype)})({x}))"
+    if u.op is Ops.WHERE:
+      return f"(({self.ref(u.src[0])}) ? ({self.ref(u.src[1])}) : ({self.ref(u.src[2])}))"
+    if any(s.dtype in HALVES for s in u.src):
+      raise CompileError(f"{u.op.name} on {u.src[0].dtype} reached the CUDA renderer: uc.legalize should run it in f32")
+    if u.dtype == dtypes.i32 and bounds(u) == FULL_I32:      # may wrap: signed overflow is undefined in C++
+      if u.op in _WRAP:
+        return f"{_WRAP[u.op]}({self.ref(u.src[0])}, {self.ref(u.src[1])})"
+      if u.op is Ops.NEG:
+        return f"uc_isub(0, {self.ref(u.src[0])})"
+    return _c_expr(u, self.ref)
+
+  def emit(self, stmts: list, ind: str, declared: set[UOp], in_thread: bool) -> list[str]:
+    out: list[str] = []
+    for st in stmts:
+      if isinstance(st, (LoadStmt, ComputeStmt)):
+        if st.out in declared:
+          continue
+        declared.add(st.out)
+        rhs = f"{self.buf[st.alloc.id]}[{self.ref(st.idx)}]" if isinstance(st, LoadStmt) else self.expr(st.out)
+        out.append(f"{ind}const {_ctype(st.out.dtype)} {self.name(st.out)} = {rhs};")
+      elif isinstance(st, StoreStmt):
+        once = "" if in_thread or self.block == 1 else "if (threadIdx.x == 0) "    # one thread writes for the block
+        out.append(f"{ind}{once}{self.buf[st.alloc.id]}[{self.ref(st.idx)}] = {self.ref(st.val)};")
+      elif isinstance(st, ScatterAddStmt):
+        out.append(f"{ind}uc_atomic_add(&{self.buf[st.alloc.id]}[{self.ref(st.idx)}], {self.ref(st.val)});")
+      elif isinstance(st, IfStmt):
+        out.append(f"{ind}if ({self.ref(st.cond)}) {{")
+        out += self.emit(st.body, ind + "  ", set(declared), in_thread) + [f"{ind}}}"]
+      elif isinstance(st, ReduceStmt):
+        declared.add(st.out)
+        nm = self.name(st.out)
+        out.append(f"{ind}{_ctype(st.out.dtype)} {nm} = {self.ref(st.init)};")
+        out += self.emit(st.body, ind, declared, in_thread)
+        if any(isinstance(s, LoopStmt) and s.scope is ExecScope.THREAD_X for s in st.body):
+          out.append(f"{ind}{nm} = uc_block_reduce<uc_{st.out.arg[0]}>({nm}, ({_ctype(st.out.dtype)}){self.ref(st.init)});")
+      elif isinstance(st, AccumStmt):
+        nm, v = self.name(st.acc), self.ref(st.val)
+        wrap = {"add": "uc_iadd", "mul": "uc_imul"}.get(st.rop) if st.acc.dtype == dtypes.i32 else None
+        out.append(f"{ind}{nm} = {wrap}({nm}, {v});" if wrap else f"{ind}{_emit_accum(nm, v, st.rop, st.acc.dtype)}")
+      elif isinstance(st, LoopStmt):
+        r = self.name(st.range_uop)
+        if st.scope is ExecScope.BLOCK_X:
+          out.append(f"{ind}const int {r} = blockIdx.x;")
+          out += self.emit(st.body, ind, declared, in_thread)
+          continue
+        if st.scope is ExecScope.THREAD_X and st.bound == self.block:
+          out.append(f"{ind}{{ const int {r} = threadIdx.x;")
+        elif st.scope is ExecScope.THREAD_X:
+          out.append(f"{ind}for (int {r} = threadIdx.x; {r} < {st.bound}; {r} += {self.block}) {{")
+        else:
+          out.append(f"{ind}for (int {r} = 0; {r} < {st.bound}; {r}++) {{")
+        out += self.emit(st.body, ind + "  ", set(declared), in_thread or st.scope is ExecScope.THREAD_X) + [f"{ind}}}"]
+      else:
+        raise CompileError(f"cannot render {type(st).__name__} for CUDA")
+    return out
+
+  # -- pieces shared by the tiled kernels ------------------------------------------------------------------------
+  def bind(self, **names: UOp) -> None:
+    self.names.update({u: nm for nm, u in names.items()})
+
+  def value(self, e: UOp, params, ind: str, dst: str) -> str:
+    """Evaluate expression `e` and assign it to `dst`."""
+    return "\n".join(self.emit(expr_stmts([e], params), ind, set(), True) + [f"{ind}{dst} = {self.ref(e)};"])
+
+  def stage(self, params, e: UOp, ct: str, dst: str, slow: str, fast: str, lim: str, ns: int, nf: int) -> str:
+    """Cooperative tile load, global -> shared: the threads walk the tile along `fast`, so a warp reads
+    consecutive addresses.  Outside the tensor the tile is 0.  `slow`/`fast` define C variables from i and j."""
+    return f"""\
+    for (int e = threadIdx.x; e < {ns * nf}; e += {self.block}) {{
+      const int i = e / {nf}, j = e % {nf};
+      {slow} {fast}
+      {ct} x = 0;
+      if ({lim}) {{
+{self.value(e, params, "        ", "x")}
+      }}
+      {dst} = x;
+    }}"""
+
+
+def _store(em: _Emitter, p, params, ind: str) -> str:
+  """The epilogue: p.alloc[p.idx] = p.val, with the finished accumulator bound to `acc`."""
+  return "\n".join(em.emit(expr_stmts([p.idx, p.val], params) + [StoreStmt(p.alloc, p.idx, p.val)], ind, set(), True))
+
+
+def _gemm(em: _Emitter, p: GemmPlan, params) -> str:
+  em.bind(vb=p.vb, vm=p.vm, vn=p.vn, vk=p.vk, acc=p.acc)
+  ct = "unsigned short" if p.half else "float"
+  pad = 8 if p.half else 0                       # tiles are [x][k]; 64 halves is exactly one row of the 32 banks: skew it
+  tc = p.half is not None
+  a_dst, b_dst = (f"SA[ml * {p.KT + pad} + kl]", f"SB[nl * {p.KT + pad} + kl]") if tc else (f"SA[kl * {p.MT} + ml]", f"SB[kl * {p.NT} + nl]")
+
+  def load(e, fast_k, x, X, XT, dst):
+    k, o = "const int kl = {0}, vk = k0 + {0};", f"const int {x}l = {{0}}, v{x} = {x}0 + {{0}};"
+    slow, fast = (o.format("i"), k.format("j")) if fast_k else (k.format("i"), o.format("j"))
+    return em.stage(params, e, ct, dst, slow, fast, f"v{x} < {X} && vk < {p.K}", *((XT, p.KT) if fast_k else (p.KT, XT)))
+
+  head = f"""\
+  __shared__ __align__(16) {ct} SA[{p.MT * (p.KT + pad)}], SB[{p.NT * (p.KT + pad)}];
+  const int gm = {-(-p.M // p.MT)}, gn = {-(-p.N // p.NT)}, blk = blockIdx.x;
+  const int vb = blk / (gm * gn), m0 = blk / gn % gm * {p.MT}, n0 = blk % gn * {p.NT};
+"""
+  tile = f"""\
+  for (int k0 = 0; k0 < {p.K}; k0 += {p.KT}) {{
+{load(p.a, p.a_fast_k, "m", p.M, p.MT, a_dst)}
+{load(p.b, p.b_fast_k, "n", p.N, p.NT, b_dst)}
+    __syncthreads();
+"""
+  if not tc:                                     # every thread owns an 8x8 register tile
+    cols = p.NT // 8
+    return head + f"""\
+  const int mi = threadIdx.x / {cols} * 8, ni = threadIdx.x % {cols} * 8;
+  float c[8][8];
+  #pragma unroll
+  for (int i = 0; i < 8; i++)
+    #pragma unroll
+    for (int j = 0; j < 8; j++) c[i][j] = 0.0f;
+{tile}    for (int kl = 0; kl < {p.KT}; kl++) {{
+      const float4 a0 = *(const float4 *)&SA[kl * {p.MT} + mi], a1 = *(const float4 *)&SA[kl * {p.MT} + mi + 4];
+      const float4 b0 = *(const float4 *)&SB[kl * {p.NT} + ni], b1 = *(const float4 *)&SB[kl * {p.NT} + ni + 4];
+      const float a[8] = {{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}};
+      const float b[8] = {{b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w}};
+      #pragma unroll
+      for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) c[i][j] += a[i] * b[j];
+    }}
+    __syncthreads();
+  }}
+  #pragma unroll
+  for (int i = 0; i < 8; i++)
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {{
+      const int vm = m0 + mi + i, vn = n0 + ni + j;
+      if (vm < {p.M} && vn < {p.N}) {{
+        const float acc = c[i][j];
+{_store(em, p, params, "        ")}
+      }}
+    }}
+"""
+  # tensor cores: a warp owns 64 x 32 outputs = 4 x 4 tiles of 16 x 8, and an mma consumes 16 of K
+  wn, pitch, mma = p.NT // 32, p.KT + pad, f"uc_mma_{p.half}"
+  return head + f"""\
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int wm = warp / {wn} * 64, wnn = warp % {wn} * 32;
+  float c[4][4][4];
+  #pragma unroll
+  for (int i = 0; i < 64; i++) c[i >> 4][(i >> 2) & 3][i & 3] = 0.0f;
+{tile}    #pragma unroll
+    for (int kk = 0; kk < {p.KT}; kk += 16) {{
+      unsigned a[4][4], b[4][2];
+      #pragma unroll
+      for (int i = 0; i < 4; i++) uc_load_a(a[i], SA + (wm + i * 16) * {pitch} + kk, {pitch}, lane);
+      #pragma unroll
+      for (int j = 0; j < 4; j++) uc_load_b(b[j], SB + (wnn + j * 8) * {pitch} + kk, {pitch}, lane);
+      #pragma unroll
+      for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {mma}(c[i][j], a[i], b[j]);
+    }}
+    __syncthreads();
+  }}
+  #pragma unroll
+  for (int i = 0; i < 4; i++)
+    #pragma unroll
+    for (int j = 0; j < 4; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) {{
+        const int vm = m0 + wm + i * 16 + g + 8 * (r >> 1), vn = n0 + wnn + j * 8 + 2 * t + (r & 1);
+        if (vm < {p.M} && vn < {p.N}) {{
+          const float acc = c[i][j][r];
+{_store(em, p, params, "          ")}
+        }}
+      }}
+"""
+
+
+def _store_at(em: _Emitter, p, params, idx: UOp, ind: str) -> str:
+  return "\n".join(em.emit(expr_stmts([idx, p.val], params) + [StoreStmt(p.alloc, idx, p.val)], ind, set(), True))
+
+
+def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
+  """Online softmax.  Per warp: 16 queries.  m, l, O hold the running max, sum and output of both rows a thread owns.
+  mode lse stops after the softmax statistics and writes m + log(l) per row: no V, no P V."""
+  if p.mode in ("dq", "dkv"):
+    return (_attention_dq if p.mode == "dq" else _attention_dkv)(em, p, params)
+  lse = p.mode == "lse"
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  D, E = -(-p.D // 16) * 16, -(-p.E // 8) * 8
+  pd, ps, ct, to_half = D + 8, p.KT + 8, "unsigned short", _FROM_F32[p.half]
+  kv = lambda ns, nf, e, dst, slow, fast, lim: em.stage(params, e, ct, dst, slow, fast, lim, ns, nf)
+  return f"""\
+  __shared__ __align__(16) {ct} SQ[{p.TQ * pd}], SK[{p.KT * pd}]{"" if lse else f", SV[{E * ps}]"};
+  const int gt = {-(-p.T // p.TQ)}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {p.TQ};
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
+  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}}, O[{E // 8}][4];
+  #pragma unroll
+  for (int i = 0; i < {E // 8 * 4}; i++) O[i >> 2][i & 3] = 0.0f;
+{kv(p.TQ, D, p.q, f"SQ[i * {pd} + j]", "const int vt = t0 + i;", "const int vd = j;", f"vt < {p.T} && vd < {p.D}")}
+  for (int s0 = 0; s0 < {f"uc_imin({p.S}, t0 + {p.TQ})" if p.causal else p.S}; s0 += {p.KT}) {{
+{kv(p.KT, D, p.k, f"SK[i * {pd} + j]", "const int vs = s0 + i;", "const int vd = j;", f"vs < {p.S} && vd < {p.D}")}
+{"" if lse else kv(p.KT, E, p.v, f"SV[j * {ps} + i]", "const int vs = s0 + i;", "const int ve = j;", f"vs < {p.S} && ve < {p.E}")}
+    __syncthreads();
+    float s[{p.KT // 8}][4];                     // S = Q K^T / sqrt(d), then P
+    #pragma unroll
+    for (int i = 0; i < {p.KT // 2}; i++) s[i >> 2][i & 3] = 0.0f;
+    #pragma unroll
+    for (int d = 0; d < {D}; d += 16) {{
+      unsigned a[4], b[2];
+      uc_load_a(a, SQ + warp * 16 * {pd} + d, {pd}, lane);
+      #pragma unroll
+      for (int j = 0; j < {p.KT // 8}; j++) {{
+        uc_load_b(b, SK + j * 8 * {pd} + d, {pd}, lane);
+        uc_mma_{p.half}(s[j], a, b);
+      }}
+    }}
+    float mx[2] = {{m[0], m[1]}}, sum[2] = {{0.0f, 0.0f}};
+    #pragma unroll
+    for (int i = 0; i < {p.KT // 2}; i++) {{
+      const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+      const bool keep = key < {p.S}{" && key <= row0 + 8 * r" if p.causal else ""};
+      const float v = keep ? s[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)} : -INFINITY;
+      s[i >> 2][i & 3] = v;
+      mx[r] = uc_fmaxf(mx[r], v);
+    }}
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {{                // a row of S is spread over the 4 lanes that share g
+      mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 1));
+      mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 2));
+    }}
+    #pragma unroll
+    for (int i = 0; i < {p.KT // 2}; i++) {{
+      const int r = (i >> 1) & 1;
+      const float v = s[i >> 2][i & 3] == -INFINITY ? 0.0f : expf(s[i >> 2][i & 3] - mx[r]);
+      s[i >> 2][i & 3] = v;
+      sum[r] += v;
+    }}
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {{
+      sum[r] += uc_shfl(sum[r], 1);
+      sum[r] += uc_shfl(sum[r], 2);
+      const float scale = mx[r] == m[r] ? 1.0f : expf(m[r] - mx[r]);
+      l[r] = l[r] * scale + sum[r];
+      m[r] = mx[r];
+      #pragma unroll
+      for (int i = 0; i < {E // 8}; i++) {{ O[i][2 * r] *= scale; O[i][2 * r + 1] *= scale; }}
+    }}
+{"" if lse else _pv(p, E, ps, to_half)}    __syncthreads();
+  }}
+{_lse_epilogue(em, p, params) if lse else _o_epilogue(em, p, params, E)}"""
+
+
+def _pv(p: AttentionPlan, E: int, ps: int, to_half: str) -> str:
+  return f"""\
+    #pragma unroll
+    for (int j = 0; j < {p.KT // 16}; j++) {{      // O += P V: two 16x8 C fragments of S are one 16x16 A fragment of P
+      unsigned a[4], b[2];
+      #pragma unroll
+      for (int r = 0; r < 4; r++) a[r] = uc_pack({to_half}(s[2 * j + (r >> 1)][2 * (r & 1)]), {to_half}(s[2 * j + (r >> 1)][2 * (r & 1) + 1]));
+      #pragma unroll
+      for (int i = 0; i < {E // 8}; i++) {{
+        uc_load_b(b, SV + i * 8 * {ps} + j * 16, {ps}, lane);
+        uc_mma_{p.half}(O[i], a, b);
+      }}
+    }}
+"""
+
+
+def _o_epilogue(em: _Emitter, p: AttentionPlan, params, E: int) -> str:
+  return f"""\
+  #pragma unroll
+  for (int i = 0; i < {E // 8 * 4}; i++) {{
+    const int r = (i >> 1) & 1, vt = row0 + 8 * r, ve = (i >> 2) * 8 + 2 * t + (i & 1);
+    if (vt < {p.T} && ve < {p.E}) {{
+      const float acc = O[i >> 2][i & 3] / l[r];
+{_store(em, p, params, "      ")}
+    }}
+  }}
+"""
+
+
+def _lse_epilogue(em: _Emitter, p: AttentionPlan, params) -> str:
+  return f"""\
+  #pragma unroll
+  for (int r = 0; r < 2; r++) {{                  // the 4 lanes of a row agree on m and l: one writes
+    const int vt = row0 + 8 * r;
+    if (t == 0 && vt < {p.T}) {{
+      const float acc = m[r] + logf(l[r]);
+{_store(em, p, params, "      ")}
+    }}
+  }}
+"""
+
+
+def _row_stats(em: _Emitter, p: AttentionPlan, params, ind: str, dst_l: str, dst_d: str, cond: str) -> str:
+  """dst_l = lse(vg, vt), dst_d = delta(vg, vt) where `cond`, else 0.  Each in its own scope: they share index math."""
+  return f"""\
+{ind}float x = 0.0f, y = 0.0f;
+{ind}if ({cond}) {{
+{ind}  {{
+{em.value(p.lse, params, ind + "    ", "x")}
+{ind}  }}
+{ind}  {{
+{em.value(p.delta, params, ind + "    ", "y")}
+{ind}  }}
+{ind}}}
+{ind}{dst_l} = x; {dst_d} = y;"""
+
+
+def _mma_rows(acc: str, n: int, a_tile: str, a_pitch: int, b_tile: str, b_pitch: int, width: int, ind: str) -> str:
+  """acc[j] += A B^T for j < n: A = 16 rows of a_tile ([row][k]), B = 8-column blocks of b_tile ([col][k]), k < width."""
+  return f"""\
+{ind}#pragma unroll
+{ind}for (int i = 0; i < {n * 4}; i++) {acc}[i >> 2][i & 3] = 0.0f;
+{ind}#pragma unroll
+{ind}for (int d = 0; d < {width}; d += 16) {{
+{ind}  unsigned a[4], b[2];
+{ind}  uc_load_a(a, {a_tile} + d, {a_pitch}, lane);
+{ind}  #pragma unroll
+{ind}  for (int j = 0; j < {n}; j++) {{
+{ind}    uc_load_b(b, {b_tile} + j * 8 * {b_pitch} + d, {b_pitch}, lane);
+{ind}    uc_mma_{{half}}({acc}[j], a, b);
+{ind}  }}
+{ind}}}"""
+
+
+def _mma_frag(acc: str, n: int, src: str, k: int, b_tile: str, b_pitch: int, to_half: str, ind: str) -> str:
+  """acc[i] += F B for i < n, F = the 16 x k matrix held as C fragments in src (two 16x8 C fragments = one 16x16 A
+  fragment), B = b_tile laid out [col][k]."""
+  return f"""\
+{ind}#pragma unroll
+{ind}for (int j = 0; j < {k // 16}; j++) {{
+{ind}  unsigned a[4], b[2];
+{ind}  #pragma unroll
+{ind}  for (int r = 0; r < 4; r++) a[r] = uc_pack({to_half}({src}[2 * j + (r >> 1)][2 * (r & 1)]), {to_half}({src}[2 * j + (r >> 1)][2 * (r & 1) + 1]));
+{ind}  #pragma unroll
+{ind}  for (int i = 0; i < {n}; i++) {{
+{ind}    uc_load_b(b, {b_tile} + i * 8 * {b_pitch} + j * 16, {b_pitch}, lane);
+{ind}    uc_mma_{{half}}({acc}[i], a, b);
+{ind}  }}
+{ind}}}"""
+
+
+def _attention_dq(em: _Emitter, p: AttentionPlan, params) -> str:
+  """dQ = dS K / sqrt(D), one block per 64 queries, keys streamed: S = Q K^T, P = exp(S - L), dP = dO V^T,
+  dS = P (dP - delta).  Shared: Q and dO for the block's queries; K (both layouts) and V for the current keys."""
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  D, E = -(-p.D // 16) * 16, -(-p.E // 16) * 16
+  pd, pe, ps, ct, h = D + 8, E + 8, p.KT + 8, "unsigned short", _FROM_F32[p.half]
+  sc = _const(dtypes.f32, p.D ** -0.5)
+  kv = lambda ns, nf, e, dst, slow, fast, lim: em.stage(params, e, ct, dst, slow, fast, lim, ns, nf)
+  src = f"""\
+  __shared__ __align__(16) {ct} SQ[{p.TQ * pd}], SO[{p.TQ * pe}], SK[{p.KT * pd}], SKt[{D * ps}], SV[{p.KT * pe}];
+  const int gt = {-(-p.T // p.TQ)}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {p.TQ};
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
+  float L[2], Dl[2], dq[{D // 8}][4], s[{p.KT // 8}][4], dp[{p.KT // 8}][4];
+  #pragma unroll
+  for (int i = 0; i < {D // 8 * 4}; i++) dq[i >> 2][i & 3] = 0.0f;
+  for (int r = 0; r < 2; r++) {{
+    const int vt = row0 + 8 * r;
+{_row_stats(em, p, params, "    ", "L[r]", "Dl[r]", f"vt < {p.T}")}
+  }}
+{kv(p.TQ, D, p.q, f"SQ[i * {pd} + j]", f"const int vt = t0 + i;", "const int vd = j;", f"vt < {p.T} && vd < {p.D}")}
+{kv(p.TQ, E, p.do, f"SO[i * {pe} + j]", f"const int vt = t0 + i;", "const int ve = j;", f"vt < {p.T} && ve < {p.E}")}
+  for (int s0 = 0; s0 < {f"uc_imin({p.S}, t0 + {p.TQ})" if p.causal else p.S}; s0 += {p.KT}) {{
+{kv(p.KT, D, p.k, f"SK[i * {pd} + j]", "const int vs = s0 + i;", "const int vd = j;", f"vs < {p.S} && vd < {p.D}")}
+{kv(p.KT, D, p.k, f"SKt[j * {ps} + i]", "const int vs = s0 + i;", "const int vd = j;", f"vs < {p.S} && vd < {p.D}")}
+{kv(p.KT, E, p.v, f"SV[i * {pe} + j]", "const int vs = s0 + i;", "const int ve = j;", f"vs < {p.S} && ve < {p.E}")}
+    __syncthreads();
+{_mma_rows("s", p.KT // 8, f"SQ + warp * 16 * {pd}", pd, "SK", pd, D, "    ")}
+{_mma_rows("dp", p.KT // 8, f"SO + warp * 16 * {pe}", pe, "SV", pe, E, "    ")}
+    #pragma unroll
+    for (int i = 0; i < {p.KT // 2}; i++) {{       // s <- dS = P (dP - delta)
+      const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+      const bool keep = key < {p.S}{" && key <= row0 + 8 * r" if p.causal else ""};
+      const float pv = keep ? expf(s[i >> 2][i & 3] * {sc} - L[r]) : 0.0f;
+      s[i >> 2][i & 3] = pv * (dp[i >> 2][i & 3] - Dl[r]);
+    }}
+{_mma_frag("dq", D // 8, "s", p.KT, "SKt", ps, h, "    ")}
+    __syncthreads();
+  }}
+  #pragma unroll
+  for (int i = 0; i < {D // 8 * 4}; i++) {{
+    const int r = (i >> 1) & 1, vt = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
+    if (vt < {p.T} && vd < {p.D}) {{
+      const float acc = dq[i >> 2][i & 3] * {sc};
+{_store(em, p, params, "      ")}
+    }}
+  }}
+"""
+  return src.replace("{half}", str(p.half))
+
+
+def _attention_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
+  """[dK | dV], one block per 64 keys, queries streamed: S^T = K Q^T, P^T = exp(S^T - L), dV += P^T dO,
+  dP^T = V dO^T, dS^T = P^T (dP^T - delta), dK += dS^T Q / sqrt(D).  Causal: only queries at or after the keys."""
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  D, E = -(-p.D // 16) * 16, -(-p.E // 16) * 16
+  pd, pe, pq, ct, h = D + 8, E + 8, p.KT + 8, "unsigned short", _FROM_F32[p.half]
+  sc = _const(dtypes.f32, p.D ** -0.5)
+  kv = lambda ns, nf, e, dst, slow, fast, lim, c=ct: em.stage(params, e, c, dst, slow, fast, lim, ns, nf)
+  qrow, qlim = "const int vt = q0 + i;", f"vt < {p.T}"
+  src = f"""\
+  __shared__ __align__(16) {ct} SK[{p.TQ * pd}], SV[{p.TQ * pe}], SQ[{p.KT * pd}], SQt[{D * pq}], SO[{p.KT * pe}], SOt[{E * pq}];
+  __shared__ float SL[{p.KT}], SD[{p.KT}];
+  const int gs = {-(-p.S // p.TQ)}, vg = blockIdx.x / gs, k0 = blockIdx.x % gs * {p.TQ};
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int key0 = k0 + warp * 16 + g;           // this thread's keys: key0 and key0 + 8
+  float dk[{D // 8}][4], dv[{E // 8}][4], s[{p.KT // 8}][4], dp[{p.KT // 8}][4];
+  #pragma unroll
+  for (int i = 0; i < {D // 8 * 4}; i++) dk[i >> 2][i & 3] = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < {E // 8 * 4}; i++) dv[i >> 2][i & 3] = 0.0f;
+{kv(p.TQ, D, p.k, f"SK[i * {pd} + j]", "const int vs = k0 + i;", "const int vd = j;", f"vs < {p.S} && vd < {p.D}")}
+{kv(p.TQ, E, p.v, f"SV[i * {pe} + j]", "const int vs = k0 + i;", "const int ve = j;", f"vs < {p.S} && ve < {p.E}")}
+  for (int q0 = {"k0" if p.causal else "0"}; q0 < {p.T}; q0 += {p.KT}) {{
+{kv(p.KT, D, p.q, f"SQ[i * {pd} + j]", qrow, "const int vd = j;", f"{qlim} && vd < {p.D}")}
+{kv(p.KT, D, p.q, f"SQt[j * {pq} + i]", qrow, "const int vd = j;", f"{qlim} && vd < {p.D}")}
+{kv(p.KT, E, p.do, f"SO[i * {pe} + j]", qrow, "const int ve = j;", f"{qlim} && ve < {p.E}")}
+{kv(p.KT, E, p.do, f"SOt[j * {pq} + i]", qrow, "const int ve = j;", f"{qlim} && ve < {p.E}")}
+{kv(p.KT, 1, p.lse, "SL[i]", qrow, "", qlim, "float")}
+{kv(p.KT, 1, p.delta, "SD[i]", qrow, "", qlim, "float")}
+    __syncthreads();
+{_mma_rows("s", p.KT // 8, f"SK + warp * 16 * {pd}", pd, "SQ", pd, D, "    ")}
+{_mma_rows("dp", p.KT // 8, f"SV + warp * 16 * {pe}", pe, "SO", pe, E, "    ")}
+    #pragma unroll
+    for (int i = 0; i < {p.KT // 2}; i++) {{       // s <- P^T, dp <- dS^T
+      const int r = (i >> 1) & 1, ql = (i >> 2) * 8 + 2 * t + (i & 1), qq = q0 + ql, key = key0 + 8 * r;
+      const bool keep = qq < {p.T} && key < {p.S}{" && key <= qq" if p.causal else ""};
+      const float pv = keep ? expf(s[i >> 2][i & 3] * {sc} - SL[ql]) : 0.0f;
+      s[i >> 2][i & 3] = pv;
+      dp[i >> 2][i & 3] = pv * (dp[i >> 2][i & 3] - SD[ql]);
+    }}
+{_mma_frag("dv", E // 8, "s", p.KT, "SOt", pq, h, "    ")}
+{_mma_frag("dk", D // 8, "dp", p.KT, "SQt", pq, h, "    ")}
+    __syncthreads();
+  }}
+  #pragma unroll
+  for (int i = 0; i < {D // 8 * 4}; i++) {{
+    const int r = (i >> 1) & 1, vs = key0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
+    if (vs < {p.S} && vd < {p.D}) {{
+      const float acc = dk[i >> 2][i & 3] * {sc};
+{_store_at(em, p, params, p.idx, "      ")}
+    }}
+  }}
+  #pragma unroll
+  for (int i = 0; i < {E // 8 * 4}; i++) {{
+    const int r = (i >> 1) & 1, vs = key0 + 8 * r, ve = (i >> 2) * 8 + 2 * t + (i & 1);
+    if (vs < {p.S} && ve < {p.E}) {{
+      const float acc = dv[i >> 2][i & 3];
+{_store_at(em, p, params, p.idx2, "      ")}
+    }}
+  }}
+"""
+  return src.replace("{half}", str(p.half))
+
+
+def render_launch(launch: Launch) -> str:
+  k = launch.kernel
+  em = _Emitter(launch)
+  if isinstance(k.plan, GemmPlan):
+    body, tc = _gemm(em, k.plan, k.params), k.plan.half is not None
+  elif isinstance(k.plan, AttentionPlan):
+    body, tc = _attention(em, k.plan, k.params), True
+  else:
+    body, tc = "\n".join(em.emit(k.body, "  ", set(), False)) + "\n", False
+  args = ", ".join(f"{_ctype(a.dtype)} *__restrict__ {em.buf[a.id]}" for a in k.params)
+  src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}\nextern "C" __global__ void kernel({args}) {{\n{body}}}\n'
+  if int(os.environ.get("DEBUG", "0")) >= 2:
+    print(f"=== DEBUG=2 CUDA {k.name}: grid {launch.grid}, block {launch.block} ===\n{src}", file=sys.stderr)
+  return src

@@ -1,0 +1,8 @@
+# expect: pass
+# splitting an index with div/mod and joining it again gives the index back (flat GPU thread ids, reshapes)
+%x = var 0 9999
+%y = var 0 3
+%p1 = prove (cmpeq (add (mul (div %x 32) 32) (mod %x 32)) %x)
+%p2 = prove (cmpeq (add (mul (div %x 32) 96) (mul (mod %x 32) 3)) (mul %x 3))
+%p3 = prove (cmpeq (add (mul (mod (div %x 8) 4) 8) (mod %x 8)) (mod %x 32))
+%p4 = prove (cmpeq (mod (add (mul %x 36) %y) 4) %y)

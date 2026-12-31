@@ -1,0 +1,6 @@
+# Where elimination with provably true/false condition and identical branches
+%x = var 0 10
+%y = var 20 30
+%p1 = prove (cmpeq (where (cmplt %x %y) %x %y) %x)
+%p2 = prove (cmpeq (where (cmpeq %x %y) 1 2) 2)
+%p3 = prove (cmpeq (where (cmplt %x 5) %y %y) %y)

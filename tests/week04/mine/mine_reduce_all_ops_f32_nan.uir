@@ -1,0 +1,10 @@
+# All 4 reduce ops on f32 including NaN propagation for max/min
+%nan = div 0.0 0.0
+%x = [1.5 2.0 -4.0 0.5]
+%t1 = assert (reduce %x op=add pop=1) 0.0
+%t2 = assert (reduce %x op=mul pop=1) -6.0
+%t3 = assert (reduce %x op=max pop=1) 2.0
+%t4 = assert (reduce %x op=min pop=1) -4.0
+%xn = [1.0 2.0 nan 4.0]
+%t5 = assert (reduce %xn op=max pop=1) %nan
+%t6 = assert (reduce %xn op=min pop=1) %nan

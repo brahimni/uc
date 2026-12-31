@@ -1,0 +1,8 @@
+# Linear-sum div/mod over 3 non-negative bounded variables
+%i = var 0 10
+%j = var 0 2
+%k = var 0 3
+%e = add (add (mul %i 12) (mul %j 4)) %k
+%p1 = prove (cmpeq (div %e 4) (add (mul %i 3) %j))
+%p2 = prove (cmpeq (mod %e 4) %k)
+%p3 = prove (cmplt (div %e 4) 33)

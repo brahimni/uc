@@ -1,0 +1,6 @@
+# All 4 reduce ops on i32
+%x = [2 -3 5 4]
+%t1 = assert (reduce %x op=add pop=1) 8
+%t2 = assert (reduce %x op=mul pop=1) -120
+%t3 = assert (reduce %x op=max pop=1) 5
+%t4 = assert (reduce %x op=min pop=1) -3

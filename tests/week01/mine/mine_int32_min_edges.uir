@@ -1,0 +1,8 @@
+# INT32_MIN wraparound edge cases
+%m = -2147483648
+%t1 = assert (neg %m) %m
+%t2 = assert (sub 0 %m) %m
+%t3 = assert (sub %m 1) 2147483647
+%t4 = assert (div %m -1) %m
+%t5 = assert (mod %m -1) 0
+%t6 = assert (mul %m -1) %m

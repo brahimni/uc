@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Week 11: the same run as train_gpt2_torch.py, on YOUR compiler.  Writes benchmarks/out/uc.csv.
-Supports f32 baseline (v1) or bf16 compute with f32 master weights (stretch).  Plot benchmarks/out/{uc,torch}.csv together."""
-import csv, os, sys, time, pathlib
+f32 by default; BF16=1 runs bf16 autocast with f32 master weights (Tensor.autocast, the same rules as torch.autocast).  Plot benchmarks/out/{uc,torch}.csv together."""
+import contextlib, csv, os, sys, time, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "compiler"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tests"))
-from uc import Tensor, optim, sync
+from uc import Tensor, dtypes, optim, sync
 from uc.jit import jit
 from uc.nn.state import get_parameters, get_state_dict
 from uc.models.gpt2 import GPT2
@@ -23,24 +23,30 @@ opts = [optim.AdamW([p for p in params if p.ndim >= 2], lr=HP["lr"], betas=HP["b
         optim.AdamW([p for p in params if p.ndim < 2], lr=HP["lr"], betas=HP["betas"], weight_decay=0.0)]
 
 B, T, A = HP["batch"], HP["seq_len"], HP["grad_accum"]
+# BF16=1: the reference run's torch.autocast(bf16), f32 master weights; uc's Tensor.autocast has the same rules
+BF16 = os.environ.get("BF16") == "1"
+amp = (lambda: Tensor.autocast(dtypes.bf16)) if BF16 else contextlib.nullcontext
+def logits(x): return model(x).cast(dtypes.f32).reshape(-1, cfg["vocab_size"])
 steps = HP["total_tokens"] // (B * T * A)
 
-def zero_grad_buffers():
-  # Pre-allocate zeroed grad buffers so micro-steps 0..A-1 all trace the exact same @jit graph
-  for p in params:
-    p.grad = Tensor.zeros(*p.shape, dtype=p.dtype, device=DEV).realize()
-
+# @jit replays kernels; state it writes must come back as return values.  The gradient accumulators go in as
+# arguments and come out as results, so every micro-step traces the same graph and replays it.  The first micro-step
+# of a step passes none (its own jit signature): no zero-filled accumulators to build.
 @jit
-def micro_step(x, y):
-  loss = model(x).reshape(-1, cfg["vocab_size"]).cross_entropy(y.reshape(-1)) / A
+def micro_step(x, y, *accs):
+  for i, p in enumerate(params): p.grad = accs[i] if accs else None     # backward accumulates into these
+  with amp(): loss = logits(x).cross_entropy(y.reshape(-1)) / A
   loss.backward()
-  for p in params:
-    if p.grad is not None: p.grad.realize()
-  return loss.realize()
+  return loss.realize(), [p.grad.realize() for p in params]
 
 @jit
 def eval_step(x, y):
-  with Tensor.no_grad(): return model(x).reshape(-1, cfg["vocab_size"]).cross_entropy(y.reshape(-1)).realize()
+  with Tensor.no_grad(), amp(): return logits(x).cross_entropy(y.reshape(-1)).realize()
+
+# clip_grad_norm_ + both AdamW groups as one replayed graph (uc.optim.FusedStep); UC_EAGER_OPT=1: the host loop
+update = optim.FusedStep(opts, max_norm=HP["grad_clip"])
+slot = {id(p): j for j, p in enumerate(params)}
+order = [slot[id(p)] for p in update.params]                 # FusedStep's parameter order -> index in params
 
 def clip_grad_norm(max_norm: float):
   sq = sum((p.grad * p.grad).sum() for p in params if p.grad is not None)
@@ -54,7 +60,7 @@ train, val = Loader("train", B, T), Loader("val", B, T)
 out = pathlib.Path(__file__).parent / "out"; out.mkdir(exist_ok=True)
 def dev(a): return Tensor(a, device=DEV)
 
-with open(out / "uc.csv", "w", newline="") as f:
+with open(out / ("uc_bf16.csv" if BF16 else "uc.csv"), "w", newline="") as f:
   log = csv.writer(f); log.writerow(["step", "tokens", "train_loss", "val_loss", "tok_per_s", "mfu"])
   for step in range(steps + 1):
     vl = ""
@@ -66,10 +72,17 @@ with open(out / "uc.csv", "w", newline="") as f:
     if step == steps: break
     sync(DEV); t0 = time.perf_counter()
     for opt in opts: opt.lr = lr_at(step, steps)
-    zero_grad_buffers()
-    tl = sum(micro_step(*map(dev, train.next())).item() for _ in range(A))
-    clip_grad_norm(HP["grad_clip"])
-    for opt in opts: opt.step()
+    accs, losses = [], []
+    for _ in range(A):
+      loss, accs = micro_step(*map(dev, train.next()), *accs)
+      losses.append(loss)
+    if os.environ.get("UC_EAGER_OPT") == "1":
+      for p, g in zip(params, accs): p.grad = g
+      clip_grad_norm(HP["grad_clip"])
+      for opt in opts: opt.step()
+    else:
+      update([accs[j] for j in order])
+    tl = sum(l.item() for l in losses)
     sync(DEV)
     dt = time.perf_counter() - t0
     tps = B * T * A / dt; mfu = tps * flops_per_token(n_params, cfg) / PEAK_FLOPS

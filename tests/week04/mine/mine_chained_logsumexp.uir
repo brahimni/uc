@@ -1,0 +1,8 @@
+# Chained logsumexp-style pipeline: reduce -> expand -> sub -> exp2 -> reduce -> log2 -> add
+# max-kernels: 3
+%x = [0.0 1.0 2.0 3.0]
+%m = reduce %x op=max pop=1
+%e = exp2 (sub %x (expand %m 4))
+%s = reduce %e op=add pop=1
+%lse = add %m (log2 %s)
+%t = assertclose %lse (add 3.0 (log2 1.875))

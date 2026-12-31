@@ -1,0 +1,411 @@
+"""Weeks 8-9: map one Kernel onto the GPU's axes.  Kernel in, GpuProgram (one or more launches) out.
+
+The IR is week 7's: binding a range to hardware is giving it another ExecScope.  BLOCK_X ranges become blockIdx.x,
+THREAD_X ranges are shared out among the threads of a block, and a reduction over a THREAD_X range is finished by
+the block together.  Everything maps to gridDim.x, because y and z stop at 65535 (test_big_grid).
+
+  map        one thread per output element; reductions run serially inside the thread
+  row        one block per row (the output ranges the reductions vary with): its threads share each reduction, then
+             share the row's elements.  sum(axis=-1), softmax, layernorm
+  two_stage  a full reduction: every block reduces a chunk, then one block reduces the partial results
+  gemm       a contraction sum_k a(b,m,k) * b(b,n,k): tiles staged through shared memory, register tiles per thread.
+             On bf16/f16 inputs the inner tile is a tensor-core instruction (week 9).  a and b are index expressions,
+             so implicit-GEMM convolutions, padding and permutes need nothing special.
+"""
+from __future__ import annotations
+from dataclasses import dataclass, replace
+import itertools
+import math
+import os
+import random
+from uc.dtype import DType, dtypes
+from uc.errors import CompileError
+from uc.ir import BufferAlloc, ExecScope
+from uc.legalize import HALVES
+from uc.linearize import ComputeStmt, IfStmt, Kernel, LoadStmt, LoopStmt, ScatterAddStmt, StoreStmt
+from uc.parse import shape_of
+from uc.rangeify import _RED_INIT, _KernelCtx, _ReduceInfo, _build_kernel, _flat_index, _lower_expr, _unravel_index, free_ranges
+from uc.symbolic import _flatten_add, simplify
+from uc.uop import Ops, UOp
+from uc.verify import _verify_stmts
+
+BLOCK = 256                 # threads per block when there is enough work
+TWO_STAGE_MIN = 8192        # below this one block does the whole reduction
+_ids = itertools.count(1_000_000)
+_tmp_ids = itertools.count(1)
+
+
+@dataclass(frozen=True)
+class GemmPlan:
+  """C[b,m,n] = epilogue(sum_k a(b,m,k) * b(b,n,k)), in tiles of MT x NT outputs and KT of K per step."""
+  B: int; M: int; N: int; K: int
+  vb: UOp; vm: UOp; vn: UOp; vk: UOp          # the RANGEs the expressions below are written in
+  a: UOp; b: UOp                              # f32, or raw bf16/f16 when `half` is set
+  a_fast_k: bool; b_fast_k: bool              # which tile axis is contiguous in memory: load along it (coalescing)
+  half: DType | None                          # tensor cores on this type; None = f32 on the ordinary cores
+  MT: int; NT: int; KT: int
+  acc: UOp; alloc: BufferAlloc; idx: UOp; val: UOp
+
+  @property
+  def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K
+
+
+@dataclass(frozen=True)
+class AttentionPlan:
+  """One block per 64 queries (or, for dkv, 64 keys) of one head; the other side streams through shared memory.
+
+  mode  fwd  O = softmax(Q K^T / sqrt(D)) V                         online softmax (FlashAttention)
+        lse  L = logsumexp(Q K^T / sqrt(D)) per query row, in f32   the statistic the backward pass needs
+        dq   dQ = dS K / sqrt(D)                                    FlashAttention-2 backward, query-major
+        dkv  [dK | dV], packed along the last axis:                 FlashAttention-2 backward, key-major
+             dV = P^T dO,  dK = dS^T Q / sqrt(D)
+  with P = exp(S - L) recomputed from L, dP = dO V^T and dS = P * (dP - delta), delta = rowsum(dO * O)."""
+  G: int; T: int; S: int; D: int; E: int      # heads * batch, queries, keys, key width, value width
+  vg: UOp; vt: UOp; vs: UOp; vd: UOp; ve: UOp
+  q: UOp; k: UOp; v: UOp
+  causal: bool
+  half: DType
+  acc: UOp; alloc: BufferAlloc; idx: UOp; val: UOp
+  TQ: int = 64; KT: int = 32
+  mode: str = "fwd"
+  do: UOp | None = None                       # dO(vg, vt, ve), lse(vg, vt), delta(vg, vt): the backward modes' inputs
+  lse: UOp | None = None
+  delta: UOp | None = None
+  idx2: UOp | None = None                     # dkv: where dV goes (idx is where dK goes)
+
+  @property
+  def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
+    w = {"fwd": self.D + self.E, "lse": self.D, "dq": 2 * self.D + self.E, "dkv": 2 * (self.D + self.E)}[self.mode]
+    return 2 * self.G * self.T * self.S * w // (2 if self.causal else 1)
+
+
+@dataclass(frozen=True)
+class Launch:
+  kernel: Kernel
+  grid: int
+  block: int
+
+
+@dataclass(frozen=True)
+class GpuProgram:
+  launches: list[Launch]
+  temps: list[BufferAlloc]
+  kind: str = ""                     # which mapping produced it (map, row, two_stage, gemm, attention): for profiles
+
+
+@dataclass(frozen=True)
+class _Nest:
+  """A kernel as one expression: for outs (if cond): alloc[idx] = val   (or += when scatter)."""
+  outs: tuple[UOp, ...]
+  alloc: BufferAlloc
+  idx: UOp
+  val: UOp
+  cond: UOp | None = None
+  scatter: bool = False
+
+
+def _nest(k: Kernel) -> _Nest:
+  outs, cond, body = [], None, k.body
+  while True:
+    for st in body:
+      if isinstance(st, (StoreStmt, ScatterAddStmt)):
+        return _Nest(tuple(outs), st.alloc, st.idx, st.val, cond, isinstance(st, ScatterAddStmt))
+    inner = next((st for st in body if isinstance(st, (LoopStmt, IfStmt))), None)
+    if inner is None:
+      raise CompileError(f"kernel {k.name} has no store to map onto the GPU")
+    if isinstance(inner, LoopStmt):
+      outs.append(inner.range_uop)
+    else:
+      cond = inner.cond
+    body = inner.body
+
+
+# ---------------------------------------------------------------------------
+# Expression helpers
+# ---------------------------------------------------------------------------
+def _c(v: int) -> UOp: return UOp.const(dtypes.i32, v)
+def _add(a: UOp, b: UOp) -> UOp: return UOp(Ops.ADD, dtypes.i32, (a, b))
+def _mul(a: UOp, c: int) -> UOp: return UOp(Ops.MUL, dtypes.i32, (a, _c(c)))
+def _range(bound: int, scope: ExecScope) -> UOp: return UOp(Ops.RANGE, dtypes.i32, (), (bound, next(_ids), scope))
+def _bound(ranges) -> int: return math.prod(r.arg[0] for r in ranges)
+def _unravel(ranges, flat: UOp) -> dict[UOp, UOp]: return dict(zip(ranges, _unravel_index(flat, tuple(r.arg[0] for r in ranges))))
+def _threads(n: int) -> int: return min(BLOCK, (max(n, 1) + 31) // 32 * 32)
+
+
+def _nodes(roots, op: Ops) -> list[UOp]:
+  return sorted({n for r in roots for n in r.toposort() if n.op is op}, key=lambda u: u._id)
+
+
+def _subst(root: UOp, new: dict[UOp, UOp], acc_ranges: dict[UOp, tuple[UOp, ...]] | None = None) -> UOp:
+  """Replace nodes of `root`, giving ACCs in `acc_ranges` new reduction ranges, then simplify the index math."""
+  out = dict(new)
+  for n in root.toposort():
+    if n in out:
+      continue
+    src = tuple(out[s] for s in n.src)
+    if n.op is Ops.ACC and acc_ranges and n in acc_ranges:
+      src = (src[0], *acc_ranges[n])
+    out[n] = n if all(a is b for a, b in zip(src, n.src)) and len(src) == len(n.src) else UOp(n.op, n.dtype, src, n.arg)
+  return simplify(out[root])
+
+
+def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> Kernel:
+  roots = [n.val, n.idx] + ([n.cond] if n.cond is not None else [])
+  used = {p.arg[0] for p in _nodes(roots, Ops.PARAM)} | {n.alloc.id}
+  ctx = _KernelCtx(buf_allocs={})
+  for a in params:
+    if a.id in used:
+      ctx.param_for(a)
+  for acc in _nodes(roots, Ops.ACC):
+    ctx.reduces.append(_ReduceInfo(acc, acc.arg[0], UOp.const(acc.dtype, _RED_INIT[(acc.arg[0], acc.dtype)]), acc.src[1:], acc.src[0]))
+  store = (ScatterAddStmt if n.scatter else StoreStmt)(n.alloc, n.idx, n.val)
+  return _build_kernel(name, tuple(outs), roots, ctx, lambda: [store if n.cond is None else IfStmt(n.cond, [store])])
+
+
+def _linear_coef(idx: UOp, r: UOp) -> int | None:
+  """c if idx == c*r + (terms without r), else None."""
+  c = 0
+  for t in _flatten_add(idx):
+    if t is r:
+      c += 1
+    elif t.op is Ops.MUL and t.src[0] is r and t.src[1].op is Ops.CONST:
+      c += t.src[1].arg
+    elif r in free_ranges(t):
+      return None
+  return c
+
+
+def _reads_contiguously(e: UOp, r: UOp) -> bool:
+  return any(_linear_coef(ld.src[1], r) == 1 for ld in _nodes([e], Ops.LOAD))
+
+
+def expr_stmts(roots: list[UOp], params: list[BufferAlloc]) -> list:
+  """Loads and computes, in dependency order, that evaluate `roots`."""
+  allocs = {a.id: a for a in params}
+  out, seen = [], set()
+  for root in roots:
+    for n in root.toposort():
+      if n in seen or n.op in (Ops.CONST, Ops.RANGE, Ops.PARAM, Ops.ACC):
+        continue
+      seen.add(n)
+      out.append(LoadStmt(n, allocs[n.src[0].arg[0]], n.src[1]) if n.op is Ops.LOAD else ComputeStmt(n))
+  return out
+
+
+# ---------------------------------------------------------------------------
+# Mappings
+# ---------------------------------------------------------------------------
+def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
+  total = _bound(n.outs)
+  block = min(block, _threads(total))
+  grid = -(-total // block)
+  rb, rt = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X)
+  flat, cond = _add(_mul(rb, block), rt), n.cond
+  if grid * block != total:      # the last block is partly empty: clamp what those threads read, drop what they write
+    inside = UOp(Ops.CMPLT, dtypes.bool, (flat, _c(total)))
+    cond = inside if cond is None else UOp(Ops.AND, dtypes.bool, (inside, cond))
+    flat = UOp(Ops.MIN, dtypes.i32, (flat, _c(total - 1)))
+  m = _unravel(n.outs, simplify(flat))
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(cond, m) if cond is not None else None, n.scatter)
+  return GpuProgram([Launch(_build(k.name, k.params, [rb, rt], mapped), grid, block)], [])
+
+
+DET_SCALE = 2 ** 40         # UC_DETERMINISTIC fixed point: |partial sums| < 2^23, resolution 2^-40
+
+
+def _scatter(k: Kernel, n: _Nest) -> GpuProgram:
+  """Zero the output, then one thread per source element adds it in with an atomic.  Float atomics commit in
+  whatever order the hardware picks, so f32 sums differ in the last bits from run to run (the embedding gradient).
+  UC_DETERMINISTIC=1: add round-toward-zero(v * 2^40) as int64 into a temporary instead; integer addition is
+  associative, so the result is bit-identical every run and is rounded to f32 once, at the end."""
+  rz = _range(n.alloc.size, ExecScope.SERIAL)
+  if os.environ.get("UC_DETERMINISTIC") != "1" or n.val.dtype != dtypes.f32:
+    zero = _Nest((rz,), n.alloc, rz, UOp.const(n.val.dtype, 0))
+    return GpuProgram(_map(k, zero).launches + _map(k, n).launches, [])
+  i64 = dtypes.i64
+  tmp = BufferAlloc(-next(_tmp_ids), n.alloc.size, i64, device=n.alloc.device)
+  kt = Kernel(k.name, k.params + [tmp], k.body)
+  fixed = UOp(Ops.CAST, i64, (UOp(Ops.MUL, dtypes.f32, (n.val, UOp.const(dtypes.f32, float(DET_SCALE)))),))
+  add = _Nest(n.outs, tmp, n.idx, fixed, n.cond, True)
+  back = UOp(Ops.MUL, dtypes.f32, (UOp(Ops.CAST, dtypes.f32, (UOp(Ops.LOAD, i64, (UOp(Ops.PARAM, i64, (), (tmp.id, tmp.size)), rz)),)),
+                                   UOp.const(dtypes.f32, 1.0 / DET_SCALE)))
+  launches = (_map(kt, _Nest((rz,), tmp, rz, UOp.const(i64, 0))).launches + _map(kt, add).launches
+              + _map(kt, _Nest((rz,), n.alloc, rz, back)).launches)
+  return GpuProgram(launches, [tmp])
+
+
+def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgram:
+  rows = [r for r in n.outs if r in row or r.arg[0] == 1]
+  inner = [r for r in n.outs if r not in rows]
+  grid = _bound(rows)
+  rb, outs = _range(grid, ExecScope.BLOCK_X), []
+  m = _unravel(rows, rb)
+  outs.append(rb)
+  if inner:
+    outs.append(_range(_bound(inner), ExecScope.THREAD_X))
+    m.update(_unravel(inner, outs[-1]))
+  acc_ranges = {}
+  for a in accs:                 # each reduction becomes one flat loop, shared out among the block's threads
+    acc_ranges[a] = (_range(_bound(a.src[1:]), ExecScope.THREAD_X),)
+    m.update(_unravel(a.src[1:], acc_ranges[a][0]))
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges))
+  block = _threads(max([_bound(inner)] + [_bound(a.src[1:]) for a in accs]))
+  return GpuProgram([Launch(_build(k.name, k.params, outs, mapped), grid, block)], [])
+
+
+def _two_stage(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
+  launches, temps, m2 = [], [], {r: _c(0) for r in n.outs}
+  for i, a in enumerate(accs):
+    total = _bound(a.src[1:])
+    grid = min(1024, -(-total // (BLOCK * 16)))
+    chunk = -(-total // grid)
+    init = UOp.const(a.dtype, _RED_INIT[(a.arg[0], a.dtype)])
+    rb, rt = _range(grid, ExecScope.BLOCK_X), _range(chunk, ExecScope.THREAD_X)
+    flat = _add(_mul(rb, chunk), rt)
+    inside = UOp(Ops.CMPLT, dtypes.bool, (flat, _c(total)))
+    m = {**{r: _c(0) for r in n.outs}, **_unravel(a.src[1:], simplify(UOp(Ops.MIN, dtypes.i32, (flat, _c(total - 1)))))}
+    # threads past the end contribute the identity: they must still take part in the shuffles
+    val = simplify(UOp(Ops.WHERE, a.dtype, (inside, _subst(a.src[0], m), init)))
+    tmp = BufferAlloc(-next(_tmp_ids), grid, a.dtype, device=n.alloc.device)
+    temps.append(tmp)
+    part = _Nest((), tmp, rb, UOp(Ops.ACC, a.dtype, (val, rt), a.arg))
+    launches.append(Launch(_build(f"{k.name}_part{i}", k.params + [tmp], [rb], part), grid, BLOCK))
+    rg = _range(grid, ExecScope.THREAD_X)
+    m2[a] = UOp(Ops.ACC, a.dtype, (UOp(Ops.LOAD, a.dtype, (UOp(Ops.PARAM, a.dtype, (), (tmp.id, grid)), rg)), rg), a.arg)
+  final = _Nest((), n.alloc, _subst(n.idx, m2), _subst(n.val, m2))
+  launches.append(Launch(_build(k.name, k.params + temps, [], final), 1, _threads(max(t.size for t in temps))))
+  return GpuProgram(launches, temps)
+
+
+def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int) -> GpuProgram | None:
+  """Recognize sum_k x*y where x and y each vary with output ranges the other doesn't."""
+  if len(accs) != 1 or n.scatter or n.cond is not None:
+    return None
+  acc = accs[0]
+  if acc.arg[0] != "add" or acc.dtype != dtypes.f32 or acc.src[0].op is not Ops.MUL:
+    return None
+  x, y = acc.src[0].src
+  ks, memo = acc.src[1:], {}
+  fx, fy = free_ranges(x, memo), free_ranges(y, memo)
+  if not (fx & set(ks)) or not (fy & set(ks)) or _nodes([x, y], Ops.ACC):
+    return None
+  ns = [r for r in n.outs if r in fy and r not in fx]
+  bs = [r for r in n.outs if r in fx and r in fy]
+  ms = [r for r in n.outs if r not in ns and r not in bs]
+  B, M, N, K = _bound(bs), _bound(ms), _bound(ns), _bound(ks)
+  if M < 16 or N < 16 or K < 4:
+    return None
+  strip = lambda e: e.src[0] if e.op is Ops.CAST and e.src[0].dtype in HALVES else None
+  hx, hy = strip(x), strip(y)
+  half = hx.dtype if hx is not None and hy is not None and hx.dtype == hy.dtype and arch >= 80 else None
+  if half is not None:
+    x, y = hx, hy
+  vb, vm, vn, vk = (_range(d, ExecScope.SERIAL) for d in (B, M, N, K))
+  m = {**_unravel(bs, vb), **_unravel(ms, vm), **_unravel(ns, vn)}
+  mk = {**m, **_unravel(ks, vk)}
+  hole = UOp(Ops.ACC, dtypes.f32, (), ("add", 0))      # the finished sum, bound by the renderer
+  a, b = _subst(x, mk), _subst(y, mk)
+  p = GemmPlan(B, M, N, K, vb, vm, vn, vk, a, b, _reads_contiguously(a, vk), _reads_contiguously(b, vk), half,
+               128 if M > 64 else 64, 128 if N > 64 else 64, 64 if half else 32,
+               hole, n.alloc, _subst(n.idx, m), _subst(n.val, {**m, acc: hole}))
+  _verify_stmts(expr_stmts([p.a, p.b, p.idx, p.val], k.params), {q.id: q for q in k.params}, {})
+  _verify_stmts([StoreStmt(p.alloc, p.idx, p.val)], {q.id: q for q in k.params}, {})
+  grid = B * -(-M // p.MT) * -(-N // p.NT)
+  block = (p.MT // 64) * (p.NT // 32) * 32 if half else (p.MT // 8) * (p.NT // 8)
+  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), grid, block)], [])
+
+
+# ---------------------------------------------------------------------------
+# Fused attention (week 9)
+# ---------------------------------------------------------------------------
+ATTENTION_MAX_DIM = 128     # q, k and v tiles share 48 KB, and the output accumulators must fit in registers
+ATTENTION_BWD_MAX_DIM = 64  # the backward kernels stage two layouts of two operands: wider heads need > 48 KB
+
+
+def attention_mode(node: UOp) -> str:
+  return node.arg[1] if len(node.arg) > 1 else "fwd"
+
+
+def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: dict, mats: set[UOp]) -> Kernel:
+  mode = attention_mode(node)
+  q, k, v = node.src[:3]
+  (B, H, T, D), (_, Hk, S, _), E = shape_of(q), shape_of(k), shape_of(v)[3]
+  ctx = _KernelCtx(buf_allocs=buf_allocs)
+  vg, vt, vs, vd, ve = (_range(d, ExecScope.SERIAL) for d in (B * H, T, S, D, E))
+  b, h = _unravel_index(vg, (B, H))
+  hk = simplify(UOp(Ops.DIV, dtypes.i32, (h, _c(H // Hk))))          # grouped-query attention is index math
+  low = lambda u, ix: simplify(_lower_expr(u, ix, ctx, mats))
+  qe, ke, ve_ = low(q, (b, h, vt, vd)), low(k, (b, hk, vs, vd)), low(v, (b, hk, vs, ve))
+  do = lse = delta = idx2 = None
+  if mode in ("dq", "dkv"):
+    do, lse, delta = low(node.src[3], (b, h, vt, ve)), low(node.src[4], (b, h, vt)), low(node.src[5], (b, h, vt))
+  ctx.param_for(out)
+  hole = UOp(Ops.ACC, dtypes.f32, (), ("add", 0))
+  half = q.dtype
+  val = hole if mode == "lse" else UOp(Ops.CAST, node.dtype, (hole,))
+  if mode == "fwd":
+    idx = _flat_index((vg, vt, ve), (B * H, T, E))
+  elif mode == "lse":
+    idx = _flat_index((vg, vt), (B * H, T))
+  elif mode == "dq":
+    idx = _flat_index((vg, vt, vd), (B * H, T, D))
+  else:
+    row = _add(_mul(_add(_mul(vg, S), vs), D + E), _c(D))
+    idx, idx2 = simplify(_add(_mul(_add(_mul(vg, S), vs), D + E), vd)), simplify(_add(row, ve))
+  p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
+                    hole, out, idx, val, mode=mode, do=do, lse=lse, delta=delta, idx2=idx2)
+  allocs = {a.id: a for a in ctx.params}
+  exprs = [e for e in (qe, ke, ve_, do, lse, delta, idx, idx2) if e is not None]
+  stores = [StoreStmt(out, i, val) for i in (idx, idx2) if i is not None]
+  _verify_stmts(expr_stmts(exprs, ctx.params) + stores, allocs, {})
+  return Kernel(name, list(ctx.params), [], plan=p)
+
+
+# ---------------------------------------------------------------------------
+# Choosing
+# ---------------------------------------------------------------------------
+def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
+  """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
+  if isinstance(k.plan, AttentionPlan):
+    p = k.plan
+    rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
+    return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // 16 * 32)], [], f"attention {p.mode}")
+  n = _nest(k)
+  if n.scatter:
+    return replace(_scatter(k, n), kind="scatter")
+  accs = _nodes([n.val], Ops.ACC)
+  if not accs or n.cond is not None or os.environ.get("UC_OPT") == "0":
+    return replace(_map(k, n), kind="map" if not accs else "map+reduce")
+
+  memo: dict = {}
+  frees = {frozenset(r for r in free_ranges(a, memo) if r.arg[0] > 1) for a in accs}
+  row = next(iter(frees)) if len(frees) == 1 and next(iter(frees)) <= set(n.outs) else None
+  outs, red = _bound(n.outs), max(_bound(a.src[1:]) for a in accs)
+  nested = any(_nodes([a.src[0]], Ops.ACC) for a in accs)
+  legal = {"map": lambda: _map(k, n)}
+  if row is not None:
+    legal["row"] = lambda: _row(k, n, row, accs)
+    if outs == 1 and not nested:
+      legal["two_stage"] = lambda: _two_stage(k, n, accs)
+  gemm = match_gemm(k, n, accs, arch)
+  if gemm is not None:
+    legal["gemm"] = lambda: gemm
+  if (seed := os.environ.get("UC_OPT_FUZZ")) is not None:
+    choice = random.Random(int(seed)).choice(sorted(legal))
+    return replace(legal[choice](), kind=choice)
+
+  if gemm is not None:
+    return replace(gemm, kind=f"gemm {gemm.launches[0].kernel.plan.half or 'f32'}")
+  if row is None:
+    return replace(_map(k, n), kind="map+reduce")
+  if _bound(row) < outs:                                   # inner loops reuse the reductions: map would recompute them
+    return replace(_row(k, n, row, accs), kind="row")
+  if outs == 1:
+    if red >= TWO_STAGE_MIN and not nested:
+      return replace(_two_stage(k, n, accs), kind="two_stage")
+    return replace(_row(k, n, row, accs), kind="row")
+  last = [a.src[-1] for a in accs]
+  along = red >= 64 and any(_reads_contiguously(a.src[0], r) for a, r in zip(accs, last))
+  if along or (outs < 2048 and red >= 64):
+    return replace(_row(k, n, row, accs), kind="row")
+  return replace(_map(k, n), kind="map+reduce")

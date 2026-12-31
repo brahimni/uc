@@ -1,0 +1,4 @@
+# Assert inside 2D loop
+%i = range 4
+%j = range 4
+%t = assert (cmplt (add (mul %i 4) %j) 16)

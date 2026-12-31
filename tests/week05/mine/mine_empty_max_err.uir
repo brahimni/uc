@@ -1,0 +1,4 @@
+# expect: compile-error
+# max over zero-sized axis is rejected
+%empty = shrink [1 2 3 4] [[1 1]]
+%t = reduce %empty op=max pop=1

@@ -1,0 +1,9 @@
+# f32 max/min NaN propagation inside a loop
+%nan = div 0.0 0.0
+%x = buffer f32 [1.0 2.0 3.0 4.0]
+%x1 = store %x 2 %nan
+%mx = buffer f32 [-100.0]
+%i = range 4
+%s = store %mx 0 (max (load %mx 0) (load %x1 %i))
+%out = end %s %i
+%t = assert (load %out 0) %nan

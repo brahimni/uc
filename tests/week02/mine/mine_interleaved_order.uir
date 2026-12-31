@@ -1,0 +1,8 @@
+# Independent statements interleaved in arbitrary order
+%b0 = buffer i32 [4 5 6]
+%t_old = assert (load %b0 2) 6
+%b1 = store %b0 2 (mul (load %b0 0) (load %b0 1))
+%b2 = store %b1 0 99
+%t_mid = assert (load %b1 0) 4
+%t_new = assert (load %b2 2) 20
+%t_new0 = assert (load %b2 0) 99

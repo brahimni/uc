@@ -7,6 +7,8 @@ pytest plugin: every `*.uir` file under tests/ is one test.
     UC_BACKEND=interp pytest ...        # force a backend (passed to run_uir)
     UC_TORCH_SHIM=1 pytest tests/week06 # run the Tensor-API tests against PyTorch instead of uc
                                         # (checks your tests AND your model code in uc/models)
+    UC_CUDA_EMU=1 pytest tests/week08   # no GPU?  run the CUDA backend's kernels on the CPU (reference/cuda_emu):
+                                        # correctness only.  Also with UC_DEVICE=CUDA for weeks 6 and 11
 
 Directives understood in .uir files (see docs/uir-spec.md):
     # expect: pass | compile-error | assert-fail
@@ -25,6 +27,17 @@ sys.path.insert(0, str(ROOT / "reference"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 USE_ORACLE = os.environ.get("UC_ORACLE") == "1"
+USE_CUDA_EMU = os.environ.get("UC_CUDA_EMU") == "1"
+if USE_CUDA_EMU:
+  import cuda_emu
+  cuda_emu.enable()
+  cuda_emu.patch_torch()
+
+def pytest_collection_modifyitems(items):
+  if USE_CUDA_EMU:
+    for it in items:   # 550 billion multiply-adds: seconds on a GPU, an hour in the emulator
+      if it.name == "test_flash_attention_long_context_memory":
+        it.add_marker(pytest.mark.skip(reason="needs a real GPU (too much work for the emulator)"))
 
 def pytest_collect_file(parent, file_path):
   if file_path.suffix == ".uir" and not USE_TORCH_SHIM:

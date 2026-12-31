@@ -1,0 +1,11 @@
+# 1D convolution with stride=2
+%x = buffer i32 [1 2 3 4 5 6 7]
+%w = buffer i32 [1 2 1]
+%y = buffer i32 3
+%i = range 3
+%k = range 3
+%s = store %y %i (add (load %y %i) (mul (load %x (add (mul %i 2) %k)) (load %w %k)))
+%out = end %s %i %k
+%t1 = assert (load %out 0) 8
+%t2 = assert (load %out 1) 16
+%t3 = assert (load %out 2) 24

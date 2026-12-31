@@ -16,8 +16,8 @@ Each row is one week. Read left to right: lecture, quiz, then the assignment (yo
 | 5 | [Movement ops](docs/week05/lecture.md) | [quiz](docs/week05/quiz.md) | [hw](docs/week05/assignment.md) | `rangeify.py` (movement ops) | 12 `.uir` | `pytest tests/week{01..05}` |
 | 6 | [Autodiff & speed](docs/week06/lecture.md) | [quiz](docs/week06/quiz.md) | [hw](docs/week06/assignment.md) | `tensor.py` (new) `autodiff.py` `schedule.py` (bufferize/memplan) `nn/` `optim.py` `stats.py` `models/{mnist,gpt2,resnet}.py` | 15 `test_*.py` | `pytest tests/week{01..06}` |
 | 7 | [Memory hierarchies, threading](docs/week07/lecture.md) | [quiz](docs/week07/quiz.md) | [hw](docs/week07/assignment.md) | `opt.py` | 10 `test_*.py` | `pytest tests/week{01..07}` + perf |
-| 8 | [GPUs](docs/week08/lecture.md) | [quiz](docs/week08/quiz.md) | [hw](docs/week08/assignment.md) | `runtime/cuda.py` `renderer_cuda.py` | 10 `test_*.py` | `pytest tests/week{01..08}` + week 6 on GPU + perf |
-| 9 | [Tensor cores, GEMM, flash attention](docs/week09/lecture.md) | [quiz](docs/week09/quiz.md) | [hw](docs/week09/assignment.md) | `opt.py` `renderer_cuda.py` (f16, bf16, MMA) | 10 `test_*.py` | `pytest tests/week{01..09}` + perf |
+| 8 | [GPUs](docs/week08/lecture.md) | [quiz](docs/week08/quiz.md) | [hw](docs/week08/assignment.md) | `runtime/cuda.py` `renderer_cuda.py` `opt_gpu.py` (axis binding, reductions, GEMM tiles) | 10 `test_*.py` | `pytest tests/week{01..08}` + week 6 on GPU + perf |
+| 9 | [Tensor cores, GEMM, flash attention](docs/week09/lecture.md) | [quiz](docs/week09/quiz.md) | [hw](docs/week09/assignment.md) | `legalize.py` (f16, bf16) `opt_gpu.py` `renderer_cuda.py` (MMA, fused attention) | 10 `test_*.py` | `pytest tests/week{01..09}` + perf |
 | 10 | [Multiple GPUs & sharding](docs/week10/lecture.md) | [quiz](docs/week10/quiz.md) | [hw](docs/week10/assignment.md) | `multi.py` | 8 `test_*.py` | `pytest tests/week{01..10}` |
 | 11 | [SOTA inference & training](docs/week11/lecture.md) | [quiz](docs/week11/quiz.md) | [hw](docs/week11/assignment.md) | `models/llama.py` `jit.py` | optional | `pytest tests/week{01..11}` + [benchmarks](benchmarks/README.md) |
 | 12–14 | [Final project guide](docs/week12/final-project.md) | | proposal, code, report | your extension, behind a flag | your own | every earlier week still passes |
@@ -33,6 +33,8 @@ line of each assignment.
 | what a `Tensor` method must do | [docs/tensor-api.md](docs/tensor-api.md) |
 | to check a `.uir` test you wrote (weeks 1–5) | `UC_ORACLE=1 pytest tests/weekNN/mine` |
 | to check a Python test or your model code (weeks 6+) | `UC_TORCH_SHIM=1 pytest tests/weekNN/mine` |
+| to run the GPU weeks without a GPU (correctness, not speed) | `UC_CUDA_EMU=1 pytest tests/week08 tests/week09`; add `UC_DEVICE=CUDA` for weeks 6 and 11, `UC_BACKEND=cuda` for weeks 4–5 |
+| to check that NVIDIA's compiler accepts your kernels (no GPU needed) | [tools/check_cuda.py](tools/check_cuda.py) |
 | data and weights | `python tools/download.py mnist gpt2 resnet18 qwen fineweb` |
 | reference models the tests compare against | `tests/ref/` |
 | to change a figure | `docs/figures/figs_*.py`, then `python docs/figures/make_figures.py` |

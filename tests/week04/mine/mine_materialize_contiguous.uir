@@ -1,0 +1,5 @@
+# contiguous forces a kernel boundary: exactly 2 kernels
+# min-kernels: 2
+# max-kernels: 2
+%a = contiguous (add [1 2 3 4] [10 20 30 40])
+%t = assert (reduce %a op=add pop=1) 110

@@ -1,0 +1,3 @@
+# expect: compile-error
+# Bool reduction is forbidden
+%t = reduce [true false true] op=add pop=1

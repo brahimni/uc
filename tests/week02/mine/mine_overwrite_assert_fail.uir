@@ -1,0 +1,5 @@
+# expect: assert-fail
+# Assert against overwritten version catches stale value mismatch
+%b0 = buffer i32 [1 2]
+%b1 = store %b0 0 9
+%t = assert (load %b1 0) 1

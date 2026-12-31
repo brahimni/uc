@@ -1,0 +1,5 @@
+# expect: compile-error
+# Store at index == buffer size
+%b = buffer i32 4
+%b1 = store %b 4 9
+%t = assert (load %b1 0) 0

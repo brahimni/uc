@@ -1,0 +1,6 @@
+# Elementwise where + cast on tensors
+# max-kernels: 1
+%x = [-2.5 0.0 1.5 3.9]
+%mask = cmplt (expand 0.0 4) %x
+%y = cast (where %mask %x (neg %x)) i32
+%t = assert %y [2 0 1 3]

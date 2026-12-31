@@ -145,4 +145,5 @@ stats.bytes         # bytes moved by those kernels (for roofline numbers)
 | `UC_OPT_FUZZ` | `seed`: apply a *random* sequence of legal optimizations to every kernel (week 7 fuzzing) |
 | `UC_BEAM` | `n`: beam-search kernel optimizations with width n (week 7+) |
 | `UC_VIRTUAL_GPUS` | see above |
+| `UC_LIBCUDA`, `UC_LIBNVRTC` | paths of the CUDA driver and NVRTC libraries, if they aren't where the loader looks |
 | `DEBUG` | `1`: print each kernel launch. `2`: plus generated source. `3`: plus the UOp graph |

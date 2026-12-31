@@ -49,9 +49,10 @@ tests/weekNN/mine/  the tests YOU write each week ("tests due")
 tests/ref/          PyTorch reference models (GPT-2, Llama/Qwen, ResNet-18) used by the tests
 reference/oracle.py an executable spec of UIR: checks .uir tests without a compiler
 reference/torch_shim/  the Tensor API on PyTorch: checks Python tests and your model code
+reference/cuda_emu/    a stand-in CUDA driver: runs your week 8–9 kernels on the CPU (correctness only)
 docs/               lectures, quizzes, assignments, the UIR spec, the Tensor API, figures
 benchmarks/         roofline, LLM decode speed, GPT-2 training (yours vs PyTorch)
-tools/              download.py (data and weights)
+tools/              download.py (data and weights), check_cuda.py (compile generated kernels with NVRTC)
 ```
 
 There are no solutions in this repository: `compiler/uc/` is stubs, and you write the rest.

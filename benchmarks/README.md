@@ -14,6 +14,20 @@ Targets for week 11 (scale `TOTAL_TOKENS`, `HBM_GBPS`, `PEAK_TFLOPS` to your GPU
 * **Inference:** batch-1 decode ≥ 25% of `bandwidth / bytes_of_weights` tokens/s for v1 (50% stretch on H100).
 * **Training:** at equal tokens, your validation loss matches `train_gpt2_torch.py` within 1%; MFU ≥ 25% of PyTorch eager for v1 (50% stretch with bf16 + FlashAttention backward).
 
+## Results (H100 80GB, GPT-2 124M, B=16 x 1024, accum 2, 30 steps; CSVs in `results/`)
+
+| run | tok/s | MFU | val loss @ 30 |
+|---|---|---|---|
+| uc f32 | 8k | 0.7% | 7.8106 |
+| PyTorch eager f32 (TF32 off) | 53k | 4.6% | 7.8113 |
+| uc bf16 (`BF16=1 UC_DETERMINISTIC=1`) | 39k | 3.3% | 7.8147 |
+| PyTorch eager bf16 | 224k | 19.4% | 7.8148 |
+| PyTorch `torch.compile` bf16 | 315k | 27.2% | 7.7960 |
+
+Train losses agree to about 1e-4 at every logged step. Where uc's bf16 GPU time goes (`UC_PROFILE=1`):
+tensor-core GEMMs 32% at 116 TFLOP/s average (lm_head 145-203), layernorm/softmax/elementwise kernels about 42%
+at 1-2 TFLOP/s, fused attention 26% at 13-20 TFLOP/s.
+
 ## Running a fair comparison
 
 Every setting in `common.py` can be overridden from the environment (`BATCH`, `GRAD_ACCUM`, `TOTAL_TOKENS`,

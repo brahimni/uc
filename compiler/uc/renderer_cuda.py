@@ -699,9 +699,16 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       }}
     }}
 """
+  # causal: longest-first (LPT) -- blockIdx walks query blocks from the last (most keys) down, every head at once,
+  # so the short blocks fill the tail instead of the long ones
+  order = (f"const int gt = {p.T // p.TQ}, vg = blockIdx.x % {p.G}, t0 = (gt - 1 - blockIdx.x / {p.G}) * {p.TQ};"
+           if p.causal else f"const int gt = {p.T // p.TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {p.TQ};")
+  sv = "" if lse else f"\n  unsigned short (*SV)[{KT * pe}] = (unsigned short (*)[{KT * pe}])&SK[2][0];"
   return f"""\
-  __shared__ __align__(16) unsigned short SQ[{p.TQ * pd}], SK[2][{KT * pd}]{"" if lse else f", SV[2][{KT * pe}]"};
-  const int gt = {p.T // p.TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {p.TQ};
+  extern __shared__ __align__(16) unsigned char uc_smem_raw[];       // attention_fwd_smem() bytes
+  unsigned short *SQ = (unsigned short *)uc_smem_raw;
+  unsigned short (*SK)[{KT * pd}] = (unsigned short (*)[{KT * pd}])(SQ + {p.TQ * pd});{sv}
+  {order}
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
   const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
 {bases}
@@ -1130,7 +1137,9 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   unsigned short *SA = (unsigned short *)uc_smem_raw, *SB = SA + {TQ * pd};
   unsigned short (*SX)[{KT * pd}] = (unsigned short (*)[{KT * pd}])(SB + {TQ * pe});
   unsigned short (*SY)[{KT * pe}] = (unsigned short (*)[{KT * pe}])&SX[2][0];{stat_decl}
-  const int gb = {(p.T if dq else p.S) // TQ}, vg = blockIdx.x / gb, {row_own} = blockIdx.x % gb * {TQ};
+  {f"const int gb = {p.T // TQ}, vg = blockIdx.x % {p.G}, t0 = (gb - 1 - blockIdx.x / {p.G}) * {TQ};   // longest first"
+    if dq and p.causal else
+    f"const int gb = {(p.T if dq else p.S) // TQ}, vg = blockIdx.x / gb, {row_own} = blockIdx.x % gb * {TQ};"}
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
   const int row0 = {row_own} + warp * 16 + g;      // this thread's rows: row0 and row0 + 8
 {bases}

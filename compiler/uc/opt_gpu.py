@@ -617,7 +617,12 @@ def attention_mode(node: UOp) -> str:
 
 ATTN_PIPE = os.environ.get("UC_ATTN_PIPE", "1") != "0"
 ATTN_BWD_PIPE = os.environ.get("UC_ATTN_BWD_PIPE", "1") != "0"
+ATTN_TQ = int(os.environ.get("UC_ATTN_TQ", "64"))       # queries per block of the pipelined forward (64 or 128)
 
+
+def attention_fwd_smem(p) -> int:
+  """The pipelined forward's dynamic shared memory: the Q tile and two stages of K (and V) tiles, rows padded by 8."""
+  return 2 * (p.TQ * (p.D + 8) + 2 * p.KT * (p.D + 8) + (0 if p.mode == "lse" else 2 * p.KT * (p.E + 8)))
 
 
 def attention_bwd_smem(p) -> int:
@@ -688,9 +693,10 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
       ops += (_row_operand(do, vg, vt, ve),)
     if all(o is not None for o in ops):
       direct = ops
+  tq = ATTN_TQ if direct and mode in ("fwd", "lse", "fwdlse") and T % ATTN_TQ == 0 else 64
   p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
-                    hole, out, idx, val, KT=ATTN_PIPE_KT if direct else 32, mode=mode, do=do, lse=lse, delta=delta,
-                    idx2=idx2, direct=direct)
+                    hole, out, idx, val, TQ=tq, KT=ATTN_PIPE_KT if direct else 32, mode=mode, do=do, lse=lse,
+                    delta=delta, idx2=idx2, direct=direct)
   allocs = {a.id: a for a in ctx.params}
   exprs = [e for e in (qe, ke, ve_, do, lse, delta, idx, idx2) if e is not None]
   stores = [StoreStmt(out, i, val) for i in (idx, idx2) if i is not None]
@@ -706,7 +712,7 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
-    smem = attention_bwd_smem(p) if p.direct is not None and p.mode in ("dq", "dkv") else 0
+    smem = 0 if p.direct is None else attention_bwd_smem(p) if p.mode in ("dq", "dkv") else attention_fwd_smem(p)
     return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // 16 * 32, smem)], [], f"attention {p.mode}")
   n = _nest(k)
   if n.scatter:

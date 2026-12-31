@@ -40,9 +40,21 @@ UC_FN int uc_isub(int a, int b) { return (int)((unsigned)a - (unsigned)b); }
 UC_FN int uc_imul(int a, int b) { return (int)((unsigned)a * (unsigned)b); }
 
 UC_FN float uc_bf16_to_f32(unsigned short h) { return __int_as_float((int)((unsigned)h << 16)); }
-UC_FN unsigned short uc_f32_to_bf16(float f) {
+UC_FN unsigned short uc_f32_to_bf16(float f) {     // round to nearest even; NaN -> 0x7fc0 (as torch and the C backend)
+#ifndef UC_CUDA_EMU
+  unsigned short h; asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(f));
+  return f != f ? (unsigned short)0x7fc0 : h;
+#else
   unsigned u = (unsigned)__float_as_int(f);
   return f != f ? 0x7fc0 : (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+#endif
+}
+UC_FN float uc_rcp(float x) {                         // 1 / x, IEEE round to nearest: without the division routine
+#ifndef UC_CUDA_EMU
+  return __frcp_rn(x);
+#else
+  return 1.0f / x;
+#endif
 }
 #ifndef UC_CUDA_EMU
 UC_FN float uc_f16_to_f32(unsigned short h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
@@ -226,6 +238,8 @@ class _Emitter:
       return f"(({self.ref(u.src[0])}) ? ({self.ref(u.src[1])}) : ({self.ref(u.src[2])}))"
     if any(s.dtype in HALVES for s in u.src):
       raise CompileError(f"{u.op.name} on {u.src[0].dtype} reached the CUDA renderer: uc.legalize should run it in f32")
+    if u.op is Ops.RECIP and u.dtype == dtypes.f32:
+      return f"uc_rcp({self.ref(u.src[0])})"
     if u.dtype == dtypes.i32 and bounds(u) == FULL_I32:      # may wrap: signed overflow is undefined in C++
       if u.op in _WRAP:
         return f"{_WRAP[u.op]}({self.ref(u.src[0])}, {self.ref(u.src[1])})"

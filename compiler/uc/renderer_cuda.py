@@ -427,7 +427,8 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   def desc(kfast, off):           # k-major: rows of 128 bytes, 8-row groups 1024 apart; k16 = +32 bytes
     return (f"uc_wdesc({off}, 16, 1024)", 32) if kfast else (f"uc_wdesc({off}, {KT * 128}, 1024)", 2048)
   ak, bk = p.direct[0][4] == 1, p.direct[1][4] == 1
-  da0, dast = desc(ak, f"sb + st * {asz} + (wg - 1) * {64 * 128 if ak else KT * 128}")
+  a_wg = "0" if p.pingpong else f"(wg - 1) * {64 * 128 if ak else KT * 128}"     # cooperative: this group's 64 rows
+  da0, dast = desc(ak, f"sb + st * {asz} + {a_wg}")
   db0, dbst = desc(bk, f"sb + {S * asz} + st * {bsz}")
   bars, stg = S * (asz + bsz), S * (asz + bsz) + 1024      # staging: 1 KB aligned, as TMA's swizzle needs
   if p.m_fast:      # staging [r][c] with pitch 65: threads walk r (the contiguous output axis), conflict-free
@@ -443,7 +444,7 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   const int gm = {p.M // MT}, gn = {p.N // NT}, nunits = {p.B} * gm * gn * {p.splits}, nk = {p.K // KT};
   const int wg = threadIdx.x >> 7, tid = threadIdx.x & 127;
   if (threadIdx.x == 0) {{
-    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, 2); }}
+    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, {1 if p.pingpong else 2}); }}
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }}
   __syncthreads();
@@ -468,11 +469,13 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   }}
   asm volatile("setmaxnreg.inc.sync.aligned.u32 232;");
   float *stg = (float *)(smem + {stg} + (wg - 1) * {64 * 72 * 4});
-  int it = 0;
-  for (int u = blockIdx.x; u < nunits; u += gridDim.x) {{
+  int it = 0, j = 0;
+  for (int u = blockIdx.x; u < nunits; u += gridDim.x, j++) {{
     const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / (gm * gn); int m0, n0;
-    uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
     const int kb = vs * nk / {p.splits}, ke = (vs + 1) * nk / {p.splits};
+    {"if ((j & 1) != wg - 1) { it += ke - kb; continue; }   // ping-pong: the other group's unit" if p.pingpong else ""}
+    {_PINGPONG_WAIT if p.pingpong else ""}
+    uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
     float d[{NT // 2}];
     #pragma unroll
     for (int i = 0; i < {NT // 2}; i++) d[i] = 0.0f;
@@ -491,6 +494,7 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
     }}
     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
     if (tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));
+    {_PINGPONG_DONE if p.pingpong else ""}
     const int warp = tid >> 5, g = (tid & 31) >> 2, t = tid & 3;
 {_tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}
   }}
@@ -498,7 +502,16 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
 """
 
 
+# Ping-pong: the groups' mainloops run strictly in turn (named barriers 3: group 1 done, 4: group 2 done).  Besides
+# keeping the tensor cores to one group while the other runs its epilogue, this is what makes the shared ring safe:
+# a group's first FULL wait is then at most one phase ahead of the barrier, which mbarrier parity can tell apart
+# (unordered, group 2 would wait a whole tile ahead and could mistake an earlier phase for its own).
+_PINGPONG_WAIT = 'if (j > 0) asm volatile("bar.sync %0, 256;" :: "r"(wg == 1 ? 4 : 3) : "memory");'
+_PINGPONG_DONE = 'asm volatile("bar.arrive %0, 256;" :: "r"(wg == 1 ? 3 : 4) : "memory");'
+
+
 def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> str:
+  mo = "0" if p.pingpong else "(wg - 1) * 64"
   return f"""    #pragma unroll
     for (int cc = 0; cc < {p.NT // 64}; cc++) {{
       asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
@@ -511,7 +524,7 @@ def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> 
       #pragma unroll 4
       for (int e = 0; e < 32; e++) {{
         {walk}
-        const int vm = m0 + (wg - 1) * 64 + r, vn = n0 + cc * 64 + c;
+        const int vm = m0 + {mo} + r, vn = n0 + cc * 64 + c;
 {_store(em, p, params, "        ")}
       }}
     }}"""
@@ -521,12 +534,13 @@ def _tma_epilogue(em: _Emitter, p: GemmPlan, params) -> str:
   """Each thread finishes its own accumulators in registers (the epilogue's loads hit L1/L2), rounds them to the
   output's half type and writes them into a 128-byte-swizzled staging tile, 64 x 64 per box; one thread then
   issues TMA stores, which drain while the next tile's mainloop runs."""
+  mo = "0" if p.pingpong else "(wg - 1) * 64"
   stmts = em.emit(expr_stmts([p.val], params), "          ", set(), True)
   body = "\n".join(stmts)
   val = em.ref(p.val)
   batched = len(em.tmaps[2].dims) == 3
-  store = (f"uc_tma_store3(&tm2, n0 + b * 64, m0 + (wg - 1) * 64, vb, src + b * 8192);" if batched else
-           f"uc_tma_store2(&tm2, n0 + b * 64, m0 + (wg - 1) * 64, src + b * 8192);")
+  store = (f"uc_tma_store3(&tm2, n0 + b * 64, m0 + {mo}, vb, src + b * 8192);" if batched else
+           f"uc_tma_store2(&tm2, n0 + b * 64, m0 + {mo}, src + b * 8192);")
   return f"""    unsigned char *ost = smem + {p.stages * (p.MT + p.NT) * p.KT * 2 + 1024} + (wg - 1) * {64 * p.NT * 2};
     if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
     asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
@@ -536,7 +550,7 @@ def _tma_epilogue(em: _Emitter, p: GemmPlan, params) -> str:
       unsigned short hv[2];
       #pragma unroll
       for (int h = 0; h < 2; h++) {{
-        const int vm = m0 + (wg - 1) * 64 + r, vn = n0 + c + h;
+        const int vm = m0 + {mo} + r, vn = n0 + c + h;
         const float acc = d[i + h];
 {body}
         hv[h] = {val};

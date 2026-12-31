@@ -27,7 +27,8 @@ def test_tma_is_chosen_on_sm90(monkeypatch, a_kfast, b_kfast):
   assert f", {0 if a_kfast else 1}, {0 if b_kfast else 1};" in src            # transpose bits follow the layouts
   assert l.block == 384 and l.smem <= opt_gpu.TMA_SMEM_MAX and len(l.tmaps) == 2
   ta, tb = l.tmaps
-  assert ta.box == ((64, 128) if a_kfast else (64, 64)) and tb.box == ((64, 256) if b_kfast else (64, 64))
+  mt = 64 if opt_gpu.GEMM_PINGPONG else 128                                    # rows per tile (ping-pong: per group)
+  assert ta.box == ((64, mt) if a_kfast else (64, 64)) and tb.box == ((64, 256) if b_kfast else (64, 64))
 
 
 def test_tma_not_chosen(monkeypatch):

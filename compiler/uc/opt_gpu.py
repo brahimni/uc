@@ -57,6 +57,8 @@ class GemmPlan:
   store_tma: bool = False       # half output at c0 + cb*vb + cm*vm + vn: rounded in registers, written by TMA stores
   splits: int = 1               # split-K: work unit (tile, vs) sums k-steps [vs*nk/splits, (vs+1)*nk/splits)
   vs: UOp | None = None
+  pingpong: bool = False        # consumer warpgroups take whole 64 x NT tiles in turn: one's epilogue overlaps the
+                                # other's mainloop (cooperative: both share each 128 x NT tile, 64 rows each)
 
   @property
   def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K
@@ -442,6 +444,7 @@ GEMM_PIPE = os.environ.get("UC_GEMM_PIPE", "1") != "0"
 GEMM_TMA = os.environ.get("UC_GEMM_TMA", "1") != "0"
 GEMM_TMA_STORE = os.environ.get("UC_GEMM_TMA_STORE", "1") != "0"
 GEMM_SPLIT_K = os.environ.get("UC_GEMM_SPLIT_K", "1") != "0"
+GEMM_PINGPONG = os.environ.get("UC_GEMM_PINGPONG", "0") != "0"
 TMA_SMEM_MAX = 227 * 1024   # sm_90 opt-in limit per block
 TMA_STAGING = 2 * 64 * 72 * 4  # the epilogue's f32 staging: 64 rows x 64 columns (+8 pad) per consumer warpgroup
 GEMM_PIPE_KT = 32           # two stages of 128 x (32 + 8) halves per operand: 40 KB, under the 48 KB of static shared
@@ -507,20 +510,20 @@ def _out_map(p: GemmPlan) -> TensorMap | None:
   return TensorMap(p.alloc.id, c0, dims, strides, box, swizzle=3)
 
 
-def _tma_shape(p: GemmPlan, sms: int) -> tuple[int, int]:
+def _tma_shape(p: GemmPlan, sms: int, MT: int = 128) -> tuple[int, int]:
   """(NT, splits) by a model of the time: waves of work units at a per-block rate (128 x 256 tiles run ~10% faster
   per flop than 128 x 128), plus the split-K partials' trip through memory (written and read once, f32)."""
   best = None
   for NT in (256, 128):
     if p.N % NT:
       continue
-    tiles = p.B * (p.M // 128) * (p.N // NT)
+    tiles = p.B * (p.M // MT) * (p.N // NT)
     rate = (5.3e12 if NT == 256 else 4.8e12)          # flop/s per block
     for S in range(1, 17):
       if S > 1 and (p.K // 64 // S < 4 or not GEMM_SPLIT_K or S * p.B * p.M * p.N >= 2**31):
         break
       waves = -(-tiles * S // sms)
-      t = waves * 2 * 128 * NT * (p.K / S) / rate + (S > 1) * (2 * S * p.B * p.M * p.N * 4 / 2.5e12 + 4e-6)
+      t = waves * 2 * MT * NT * (p.K / S) / (rate * MT / 128) + (S > 1) * (2 * S * p.B * p.M * p.N * 4 / 2.5e12 + 4e-6)
       if best is None or t < best[0] * 0.97:
         best = (t, NT, S)
   return best[1], best[2]
@@ -528,9 +531,10 @@ def _tma_shape(p: GemmPlan, sms: int) -> tuple[int, int]:
 
 def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuProgram:
   """flat: (vb, vm, vn) as expressions of the nest's output ranges, for split-K's final pass."""
-  NT, S = _tma_shape(p, sms)
+  MT = 64 if GEMM_PINGPONG else 128
+  NT, S = _tma_shape(p, sms, MT)
   m_fast = _linear_coef(simplify(p.idx), p.vm) == 1 and _linear_coef(simplify(p.idx), p.vn) != 1
-  p = replace(p, MT=128, NT=NT, KT=64, tma=True, m_fast=m_fast)
+  p = replace(p, MT=MT, NT=NT, KT=64, tma=True, m_fast=m_fast, pingpong=GEMM_PINGPONG)
   temps, final = [], []
   if S > 1:                     # partial sums in tmp[vs, vb, vm, vn]; a map adds them in order and runs the epilogue
     vs = _range(S, ExecScope.SERIAL)
@@ -546,12 +550,12 @@ def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuPro
     final = _map(Kernel(k.name, k.params + [tmp], k.body), _Nest(n.outs, n.alloc, n.idx, _subst(n.val, {gemm_acc: summed}))).launches
     k = Kernel(k.name, k.params + [tmp], k.body)
   out = _out_map(p) if GEMM_TMA_STORE else None
-  stages = max(s for s in range(2, 9) if tma_smem(128, NT, s, out is not None) <= TMA_SMEM_MAX)
+  stages = max(s for s in range(2, 9) if tma_smem(MT, NT, s, out is not None) <= TMA_SMEM_MAX)
   p = replace(p, stages=stages, store_tma=out is not None)
-  units = p.B * (p.M // 128) * (p.N // NT) * S
-  maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, 128), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())
+  units = p.B * (p.M // MT) * (p.N // NT) * S
+  maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, MT), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())
   return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), min(units, sms), 384,
-                            tma_smem(128, NT, stages, out is not None), maps)] + final, temps)
+                            tma_smem(MT, NT, stages, out is not None), maps)] + final, temps)
 
 
 def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int, sms: int = 1) -> GpuProgram | None:
@@ -613,6 +617,7 @@ def attention_mode(node: UOp) -> str:
 
 ATTN_PIPE = os.environ.get("UC_ATTN_PIPE", "1") != "0"
 ATTN_BWD_PIPE = os.environ.get("UC_ATTN_BWD_PIPE", "1") != "0"
+
 
 
 def attention_bwd_smem(p) -> int:

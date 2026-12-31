@@ -225,6 +225,7 @@ RECOMPUTE_MAX = int(os.environ.get("UC_RECOMPUTE_MAX", "24"))   # fused ALU ops 
 # GPU, a value read only by elementwise kernels: storing and re-reading it costs ~8 bytes per element of HBM traffic,
 # recomputing it ~1 ALU op per op of cost, and an H100 does ~20 f32 ops per byte it moves
 RECOMPUTE_MAP_MAX = int(os.environ.get("UC_RECOMPUTE_MAP_MAX", "512"))
+RECOMPUTE_INPUTS_MAX = int(os.environ.get("UC_RECOMPUTE_INPUTS_MAX", "4"))   # GPU: buffers a multi-reader value may read
 _FREE = (Ops.RESHAPE, Ops.PERMUTE, Ops.EXPAND, Ops.SHRINK, Ops.FLIP, Ops.PAD, Ops.CAST, Ops.CONTIGUOUS, Ops.DETACH)
 
 
@@ -246,38 +247,50 @@ def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_
         seen.add(u)
         order.append(u)
   def reaches_reduce(u: UOp) -> bool:   # through movement and elementwise ops, up to the first buffer
-    stack, vis = list(users_of.get(u, ())), set()
+    # On a GPU only a reduction that reads u through a broadcast (a GEMM operand: re-read once per output tile)
+    # multiplies its recomputation; a column or row sum of u itself reads each element once (or once per pass).
+    stack, vis = [(x, False) for x in users_of.get(u, ())], set()
     while stack:
-      x = stack.pop()
-      if x in vis:
+      x, bcast = stack.pop()
+      if (x, bcast) in vis:
         continue
-      vis.add(x)
+      vis.add((x, bcast))
       if x.op is Ops.REDUCE:
-        return True
+        if bcast or not gpu:
+          return True
+        continue
       if gpu and x.op is Ops.CAST and x.dtype in (dtypes.bf16, dtypes.f16) and x.src[0].dtype == dtypes.f32:
         continue      # a half cast feeding a GEMM is stored by _materialize_gemm_operands: the chain behind it runs once
       if x not in mat_nodes and (x.op in _FREE or x.op in ALU1_OPS or x.op in ALU2_OPS or x.op is Ops.WHERE):
-        stack.extend(users_of.get(x, ()))
+        stack.extend((y, bcast or x.op is Ops.EXPAND) for y in users_of.get(x, ()))
     return False
   cost: dict[UOp, int] = {}
   biggest_in: dict[UOp, int] = {}       # largest buffer the fused value reads: a buffer bigger than that is a broadcast
+  ins: dict[UOp, frozenset] = {}        # the buffers the fused value reads (GPU: re-reading them is the real cost)
   numel = lambda u: math.prod(shape_of(u))
   for u in order:
     if gpu and u.op is Ops.REDUCE and u.arg[0] == "add":      # its operands come earlier in `order`: costs are known
       _materialize_gemm_operands(u, cost, mat_nodes)
     if u in mat_nodes or u.op is Ops.TENSOR or not u.src:
       cost[u], biggest_in[u] = 0, numel(u) if u.dtype is not None else 0
+      ins[u] = frozenset((u,)) if (u in mat_nodes or u.op is Ops.TENSOR) else frozenset()
       continue
     own = 1 if (u.op in ALU1_OPS or u.op in ALU2_OPS or u.op is Ops.WHERE) else 0
     c = own + sum(cost.get(s, 0) for s in u.src)
     big = max((biggest_in.get(s, 0) for s in u.src), default=0)
+    reads = frozenset().union(*(ins.get(s, frozenset()) for s in u.src))
+    if len(reads) > 64:
+      reads = frozenset(list(reads)[:65])
     red = own and RECOMPUTE_MAX > 0 and c > RECOMPUTE_MAX and reaches_reduce(u)
     limit = max(RECOMPUTE_MAP_MAX, RECOMPUTE_MAX) if gpu else RECOMPUTE_MAX   # elementwise users only: cheap on a GPU
+    # GPU: a value read by several kernels that itself reads many buffers (the residual stream x + a1 + m1 + ...)
+    # costs every reader all those reads again: store it
+    wide = gpu and len(reads) > RECOMPUTE_INPUTS_MAX
     if (own and RECOMPUTE_MAX > 0 and numel(u) <= big
-        and (red or (c > limit and len(set(users_of.get(u, ()))) > 1))):
+        and (red or ((c > limit or wide) and len(set(users_of.get(u, ()))) > 1))):
       mat_nodes.add(u)
-      c, big = 0, numel(u)
-    cost[u], biggest_in[u] = c, big
+      c, big, reads = 0, numel(u), frozenset((u,))
+    cost[u], biggest_in[u], ins[u] = c, big, reads
 
 
 GEMM_OPERAND_OPS = int(os.environ.get("UC_GEMM_OPERAND_OPS", "2"))   # fused ALU ops a reused GEMM operand may cost

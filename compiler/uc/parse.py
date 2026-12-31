@@ -121,7 +121,8 @@ def shape_of(u: UOp) -> tuple[int, ...]:
         continue
       (B, H, T, D), S, E = _shape_cache[node.src[0]], _shape_cache[node.src[1]][2], _shape_cache[node.src[2]][3]
       mode = node.arg[1] if len(node.arg) > 1 else "fwd"      # see uc.opt_gpu.AttentionPlan
-      _shape_cache[node] = {"fwd": (B, H, T, E), "lse": (B, H, T), "dq": (B, H, T, D), "dkv": (B, H, S, D + E)}[mode]
+      _shape_cache[node] = {"fwd": (B, H, T, E), "lse": (B, H, T), "fwdlse": (B, H, T, E + 1), "dq": (B, H, T, D),
+                            "dkv": (B, H, S, D + E)}[mode]
       continue
     if op is Ops.GATHER:
       if not expanded:

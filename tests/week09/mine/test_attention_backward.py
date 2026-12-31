@@ -22,7 +22,7 @@ def _run(B, H, Hk, T, D, causal, seed=0):
   for t in (uq, uk, uv): t.requires_grad = True
   uw = Tensor(w.cpu().numpy(), device="CUDA").cast(dtypes.bf16).realize()
   o = uq.scaled_dot_product_attention(uk, uv, is_causal=causal)
-  assert o._uop.op.name == "ATTENTION", "training should use the fused kernel"
+  assert any(n.op.name == "ATTENTION" for n in o._uop.toposort()), "training should use the fused kernel"
   (o * uw).cast(dtypes.f32).sum().backward()
   for name, ut, rt in (("dq", uq, qr), ("dk", uk, kr), ("dv", uv, vr)):
     got, ref = ut.grad.cast(dtypes.f32).numpy(), rt.grad.cpu().numpy()

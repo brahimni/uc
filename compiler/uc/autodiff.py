@@ -213,8 +213,21 @@ def _attention_vjp(u: UOp, g: UOp) -> tuple[UOp, UOp, UOp]:
   causal = u.arg[0]
   q, k, v = u.src
   (B, H, T, D), (_, Hk, S, _), E = shape_of(q), shape_of(k), shape_of(v)[3]
-  f32 = lambda x: UOp(Ops.CAST, dtypes.f32, (x,))
-  lse = UOp(Ops.ATTENTION, dtypes.f32, (q, k, v), (causal, "lse"))
+  f32 = lambda x: x if x.dtype == dtypes.f32 else UOp(Ops.CAST, dtypes.f32, (x,))
+  if len(u.arg) > 1 and u.arg[1] == "fwdlse":
+    # u = [O | L] (f32): L is read from the forward's output; only O's gradient reaches it (L has no users).
+    col = lambda lo, hi: UOp(Ops.SHRINK, dtypes.f32, (u,), ((0, B), (0, H), (0, T), (lo, hi)))
+    o, lse = col(0, E), UOp(Ops.RESHAPE, dtypes.f32, (col(E, E + 1),), (B, H, T))
+    if g.op is Ops.PAD and g.arg == ((0, 0), (0, 0), (0, 0), (0, 1)):
+      g = g.src[0]                                                     # pad(dO, one zero column) from the shrink
+    else:
+      g = UOp(Ops.SHRINK, g.dtype, (g,), ((0, B), (0, H), (0, T), (0, E)))
+    if g.op is Ops.CAST and g.src[0].dtype == q.dtype:
+      g = g.src[0]                                                     # dO arrived in the inputs' half type
+    g = g if g.dtype == q.dtype else UOp(Ops.CAST, q.dtype, (g,))
+    u = o
+  else:
+    lse = UOp(Ops.ATTENTION, dtypes.f32, (q, k, v), (causal, "lse"))
   delta = UOp(Ops.REDUCE, dtypes.f32, (UOp(Ops.MUL, dtypes.f32, (f32(g), f32(u))),), ("add", (3,)))
   ins = (q, k, v, g, lse, delta)
   dq = UOp(Ops.ATTENTION, q.dtype, ins, (causal, "dq"))

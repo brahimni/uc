@@ -94,3 +94,23 @@ def test_backward_pipeline_is_chosen(monkeypatch):
   q.scaled_dot_product_attention(k, v, is_causal=True).cast(dtypes.f32).sum().backward()
   bwd = [s for s in srcs if "uc_smem_raw" in s and "SX[st]" in s]
   assert len(bwd) == 2 and all("uc_cp16(SX[" in s and "uc_load_bt(b, SX[st]" in s for s in bwd)
+
+
+@needs_cuda
+def test_training_forward_writes_lse(monkeypatch):
+  """With gradients, the forward kernel writes [O | logsumexp] (mode fwdlse) and no separate lse pass runs."""
+  import uc.runtime.cuda as rt
+  from uc.opt_gpu import AttentionPlan
+  monkeypatch.setenv("UC_CACHE_DIR", "")
+  q, k, v = (half(f32(1, 2, 128, 64), "CUDA") for _ in range(3))
+  for t in (q, k, v):
+    t.requires_grad = True
+  modes, orig = [], rt.render_launch
+  def spy(l):
+    if isinstance(l.kernel.plan, AttentionPlan):
+      modes.append(l.kernel.plan.mode)
+    return orig(l)
+  monkeypatch.setattr(rt, "render_launch", spy)
+  q.scaled_dot_product_attention(k, v, is_causal=True).cast(dtypes.f32).sum().backward()
+  q.grad.numpy()
+  assert sorted(modes) == ["dkv", "dq", "fwdlse"]

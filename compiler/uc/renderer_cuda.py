@@ -673,7 +673,8 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
 {bases}
   const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}{"" if lse else f", *gv = {ptr(vid, vb)}"};
-  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}}, O[{E // 8}][4];
+  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}}, O[{E // 8}][4];   // m: in log2 units
+  unsigned qf[{D // 16}][4];
   #pragma unroll
   for (int i = 0; i < {E // 8 * 4}; i++) O[i >> 2][i & 3] = 0.0f;
 {copy("SQ", pd, "gq", qrs, p.TQ, D, "t0")}
@@ -690,25 +691,30 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       uc_cp_wait<0>();
     }}
     __syncthreads();
-    float s[{KT // 8}][4];                       // S = Q K^T / sqrt(d), then P
+    if (kt == 0) {{                              // this warp's 16 query rows, as A fragments, for the whole loop
+      #pragma unroll
+      for (int d = 0; d < {D // 16}; d++) uc_load_a(qf[d], SQ + warp * 16 * {pd} + d * 16, {pd}, lane);
+    }}
+    float s[{KT // 8}][4];                       // S = Q K^T / sqrt(d) * log2(e), then P
     #pragma unroll
     for (int i = 0; i < {KT // 2}; i++) s[i >> 2][i & 3] = 0.0f;
     #pragma unroll
-    for (int d = 0; d < {D}; d += 16) {{
-      unsigned a[4], b[2];
-      uc_load_a(a, SQ + warp * 16 * {pd} + d, {pd}, lane);
+    for (int d = 0; d < {D // 16}; d++) {{
       #pragma unroll
       for (int j = 0; j < {KT // 8}; j++) {{
-        uc_load_b(b, SK[st] + j * 8 * {pd} + d, {pd}, lane);
-        uc_mma_{p.half}(s[j], a, b);
+        unsigned b[2];
+        uc_load_b(b, SK[st] + j * 8 * {pd} + d * 16, {pd}, lane);
+        uc_mma_{p.half}(s[j], qf[d], b);
       }}
     }}
     float mx[2] = {{m[0], m[1]}}, sum[2] = {{0.0f, 0.0f}};
+    // causal: mask only tiles whose last key lies past this warp's first query row (uniform within the warp)
+    const bool diag = {f"s0 + {KT - 1} > t0 + warp * 16" if p.causal else "false"};
     #pragma unroll
     for (int i = 0; i < {KT // 2}; i++) {{
       const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
-      const bool keep = {"key <= row0 + 8 * r" if p.causal else "true"};
-      const float v = keep ? s[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)} : -INFINITY;
+      const bool keep = !diag || key <= row0 + 8 * r;
+      const float v = keep ? s[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)} : -INFINITY;
       s[i >> 2][i & 3] = v;
       mx[r] = uc_fmaxf(mx[r], v);
     }}
@@ -720,7 +726,7 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     #pragma unroll
     for (int i = 0; i < {KT // 2}; i++) {{
       const int r = (i >> 1) & 1;
-      const float v = s[i >> 2][i & 3] == -INFINITY ? 0.0f : expf(s[i >> 2][i & 3] - mx[r]);
+      const float v = s[i >> 2][i & 3] == -INFINITY ? 0.0f : exp2f(s[i >> 2][i & 3] - mx[r]);
       s[i >> 2][i & 3] = v;
       sum[r] += v;
     }}
@@ -728,7 +734,7 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     for (int r = 0; r < 2; r++) {{
       sum[r] += uc_shfl(sum[r], 1);
       sum[r] += uc_shfl(sum[r], 2);
-      const float scale = mx[r] == m[r] ? 1.0f : expf(m[r] - mx[r]);
+      const float scale = mx[r] == m[r] ? 1.0f : exp2f(m[r] - mx[r]);
       l[r] = l[r] * scale + sum[r];
       m[r] = mx[r];
       #pragma unroll
@@ -736,7 +742,7 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     }}
 {pv}    __syncthreads();
   }}
-{_lse_epilogue(em, p, params) if lse else _o_epilogue(em, p, params, E)}"""
+{_fwd_epilogue(em, p, params, E, log2=True)}"""
 
 
 def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
@@ -813,7 +819,7 @@ def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
     }}
 {"" if lse else _pv(p, E, ps, to_half)}    __syncthreads();
   }}
-{_lse_epilogue(em, p, params) if lse else _o_epilogue(em, p, params, E)}"""
+{_fwd_epilogue(em, p, params, E)}"""
 
 
 def _pv(p: AttentionPlan, E: int, ps: int, to_half: str) -> str:
@@ -845,14 +851,24 @@ def _o_epilogue(em: _Emitter, p: AttentionPlan, params, E: int) -> str:
 """
 
 
-def _lse_epilogue(em: _Emitter, p: AttentionPlan, params) -> str:
+def _fwd_epilogue(em: _Emitter, p: AttentionPlan, params, E: int, log2: bool = False) -> str:
+  """fwd: O.  lse: L.  fwdlse: O at p.idx and L at p.idx2, from the same m and l."""
+  if p.mode == "lse":
+    return _lse_epilogue(em, p, params, log2)
+  out = _o_epilogue(em, p, params, E)
+  return out + _lse_epilogue(em, p, params, log2, p.idx2) if p.mode == "fwdlse" else out
+
+
+def _lse_epilogue(em: _Emitter, p: AttentionPlan, params, log2: bool = False, idx: UOp | None = None) -> str:
+  lse = f"(m[r] + log2f(l[r])) * {_const(dtypes.f32, 0.6931471805599453)}" if log2 else "m[r] + logf(l[r])"
+  store = _store(em, p, params, "      ") if idx is None else _store_at(em, p, params, idx, "      ")
   return f"""\
   #pragma unroll
   for (int r = 0; r < 2; r++) {{                  // the 4 lanes of a row agree on m and l: one writes
     const int vt = row0 + 8 * r;
     if (t == 0 && vt < {p.T}) {{
-      const float acc = m[r] + logf(l[r]);
-{_store(em, p, params, "      ")}
+      const float acc = {lse};
+{store}
     }}
   }}
 """

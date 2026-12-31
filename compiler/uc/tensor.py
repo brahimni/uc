@@ -984,6 +984,12 @@ class Tensor:
     B, H, T, D = self.shape
     Hk = k.shape[1]
     if self._fused_attention_ok(k, v):
+      if Tensor._grad_enabled and any(t.requires_grad for t in (self, k, v)) and os.environ.get("UC_ATTN_FWDLSE") != "0":
+        # Training: one kernel writes [O | logsumexp] in f32, so the backward does not recompute the statistic.
+        E = v.shape[3]
+        both = Tensor._from_uop(UOp(Ops.ATTENTION, dtypes.f32, (self._uop, k._uop, v._uop), (bool(is_causal), "fwdlse")),
+                                (self, k, v), self._device)
+        return both.shrink(((0, B), (0, H), (0, T), (0, E))).cast(self.dtype)
       return Tensor._from_uop(UOp(Ops.ATTENTION, self.dtype, (self._uop, k._uop, v._uop), (bool(is_causal),)), (self, k, v), self._device)
     if Hk != H:
       rep = H // Hk

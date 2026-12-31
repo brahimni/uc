@@ -68,6 +68,7 @@ class AttentionPlan:
 
   mode  fwd  O = softmax(Q K^T / sqrt(D)) V                         online softmax (FlashAttention)
         lse  L = logsumexp(Q K^T / sqrt(D)) per query row, in f32   the statistic the backward pass needs
+        fwdlse  [O | L] in f32, (B, H, T, E + 1): both from one pass  training: no second pass for L
         dq   dQ = dS K / sqrt(D)                                    FlashAttention-2 backward, query-major
         dkv  [dK | dV], packed along the last axis:                 FlashAttention-2 backward, key-major
              dV = P^T dO,  dK = dS^T Q / sqrt(D)
@@ -90,7 +91,7 @@ class AttentionPlan:
 
   @property
   def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
-    w = {"fwd": self.D + self.E, "lse": self.D, "dq": 2 * self.D + self.E, "dkv": 2 * (self.D + self.E)}[self.mode]
+    w = {"fwd": self.D + self.E, "fwdlse": self.D + self.E, "lse": self.D, "dq": 2 * self.D + self.E, "dkv": 2 * (self.D + self.E)}[self.mode]
     return 2 * self.G * self.T * self.S * w // (2 if self.causal else 1)
 
 
@@ -639,9 +640,12 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
   ctx.param_for(out)
   hole = UOp(Ops.ACC, dtypes.f32, (), ("add", 0))
   half = q.dtype
-  val = hole if mode == "lse" else UOp(Ops.CAST, node.dtype, (hole,))
+  val = hole if node.dtype == dtypes.f32 else UOp(Ops.CAST, node.dtype, (hole,))
   if mode == "fwd":
     idx = _flat_index((vg, vt, ve), (B * H, T, E))
+  elif mode == "fwdlse":                        # O at [.., e], L at [.., E]
+    idx = _flat_index((vg, vt, ve), (B * H, T, E + 1))
+    idx2 = simplify(_add(_mul(_add(_mul(vg, T), vt), E + 1), _c(E)))
   elif mode == "lse":
     idx = _flat_index((vg, vt), (B * H, T))
   elif mode == "dq":
@@ -651,7 +655,7 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
     idx, idx2 = simplify(_add(_mul(_add(_mul(vg, S), vs), D + E), vd)), simplify(_add(row, ve))
   direct = None
   if ATTN_PIPE and D % 16 == 0 and E % 16 == 0 and D <= 64 and E <= 64 and T % 64 == 0 and S % ATTN_PIPE_KT == 0 \
-     and (mode in ("fwd", "lse") or ATTN_BWD_PIPE):
+     and (mode in ("fwd", "lse", "fwdlse") or ATTN_BWD_PIPE):
     ops = (_row_operand(qe, vg, vt, vd), _row_operand(ke, vg, vs, vd), _row_operand(ve_, vg, vs, ve))
     if mode in ("dq", "dkv"):
       ops += (_row_operand(do, vg, vt, ve),)

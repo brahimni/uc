@@ -284,6 +284,17 @@ GEMM_OPERAND_OPS = int(os.environ.get("UC_GEMM_OPERAND_OPS", "2"))   # fused ALU
 GEMM_OPERAND_REUSE = 256
 
 
+def _store_narrowed_reduces(mat_nodes: set[UOp], target_set: set[UOp], users_of: dict) -> None:
+  """A reduction whose only user rounds it to bf16/f16 (autocast's bf16(x @ W) accumulates in f32): store the
+  rounded value instead.  Same values for every reader, half the bytes written and read, and the rounding runs in
+  the reduction's epilogue instead of in each reader."""
+  for r in [m for m in mat_nodes if m.op is Ops.REDUCE and m not in target_set]:
+    us = users_of.get(r, [])
+    if len(set(us)) == 1 and us[0].op is Ops.CAST and us[0].dtype in (dtypes.bf16, dtypes.f16) and r.dtype == dtypes.f32:
+      mat_nodes.discard(r)
+      mat_nodes.add(us[0])
+
+
 def _reshape_strides(shape: tuple, strides: tuple, new: tuple) -> tuple | None:
   """Strides of `new` viewing (shape, strides) without a copy, or None: PyTorch's computeStride.  Dims can merge
   only where memory is contiguous across them (stride[i] == stride[i+1] * shape[i+1])."""
@@ -469,6 +480,7 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       mat_nodes.add(n)
 
   _materialize_expensive_pointwise(targets, nodes, users_of, mat_nodes, gpu)
+  _store_narrowed_reduces(mat_nodes, target_set, users_of)
 
   if gpu and os.environ.get("UC_OPT") != "0":
     for n in nodes:                         # placeholders: the rule only looks at loop structure

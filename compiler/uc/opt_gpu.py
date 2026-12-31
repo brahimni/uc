@@ -537,7 +537,12 @@ def _out_map(p: GemmPlan) -> TensorMap | None:
 
 def _tma_shape(p: GemmPlan, sms: int, MT: int = 128) -> tuple[int, int]:
   """(NT, splits) by a model of the time: waves of work units at a per-block rate (128 x 256 tiles run ~10% faster
-  per flop than 128 x 128), plus the split-K partials' trip through memory (written and read once, f32)."""
+  per flop than 128 x 128), plus the split-K partials' trip through memory (written and read once, f32).
+  UC_GEMM_FORCE=NT,S overrides (experiments)."""
+  if (force := os.environ.get("UC_GEMM_FORCE")):
+    nt, s_ = (int(v) for v in force.split(","))
+    if p.N % nt == 0 and p.K // 64 >= s_:
+      return nt, s_
   best = None
   for NT in (256, 128):
     if p.N % NT:
@@ -565,9 +570,14 @@ def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuPro
     vs = _range(S, ExecScope.SERIAL)
     tmp = BufferAlloc(-next(_tmp_ids), S * p.B * p.M * p.N, dtypes.f32, device=n.alloc.device)
     temps.append(tmp)
-    flat_of = lambda s_, b_, m_, n_: simplify(_add(_mul(_add(_mul(_add(_mul(s_, p.B), b_), p.M), m_), p.N), n_))
+    # the partials follow the output's layout: a weight gradient stored contiguous along M (w^T) gets partials
+    # [s][b][n][m], so the final pass reads them coalesced (n-fast partials, read along m, ran 3x slower)
+    if m_fast:
+      flat_of = lambda s_, b_, m_, n_: simplify(_add(_mul(_add(_mul(_add(_mul(s_, p.B), b_), p.N), n_), p.M), m_))
+    else:
+      flat_of = lambda s_, b_, m_, n_: simplify(_add(_mul(_add(_mul(_add(_mul(s_, p.B), b_), p.M), m_), p.N), n_))
     acc = p.acc
-    p = replace(p, alloc=tmp, idx=flat_of(vs, p.vb, p.vm, p.vn), val=acc, splits=S, vs=vs, m_fast=False)
+    p = replace(p, alloc=tmp, idx=flat_of(vs, p.vb, p.vm, p.vn), val=acc, splits=S, vs=vs, m_fast=m_fast)
     rg = _range(S, ExecScope.SERIAL)
     ld = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (tmp.id, tmp.size)), flat_of(rg, *flat)))
     summed = UOp(Ops.ACC, dtypes.f32, (ld, rg), ("add", 0))

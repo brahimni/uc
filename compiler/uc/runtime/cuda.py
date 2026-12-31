@@ -323,6 +323,14 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
     ops = lambda e: sum(1 for u in e.toposort() if u.op in ALU1_OPS or u.op in ALU2_OPS)
     name = (f"{kernel.name} B{g.B} M{g.M} N{g.N} K{g.K} a:{'k' if g.a_fast_k else 'm'}-fast b:{'k' if g.b_fast_k else 'n'}-fast"
             f" ops a{ops(g.a)} b{ops(g.b)}")
+  if _PROFILE_SRC:                        # UC_PROFILE_SRC=dir: each kernel's CUDA source, named in the profile by hash
+    import hashlib
+    src = "\n\n".join(render_launch(l) for l in prog.launches)
+    h = hashlib.sha1(src.encode()).hexdigest()[:8]
+    os.makedirs(_PROFILE_SRC, exist_ok=True)
+    with open(os.path.join(_PROFILE_SRC, f"{h}.cu"), "w") as f:
+      f.write(f"// {name} {prog.kind} grid {[l.grid for l in prog.launches]} block {[l.block for l in prog.launches]}\n{src}")
+    name = f"{name} #{h}"
   return CompiledKernel(name, dev, steps, tuple((t.id, t.size, t.dtype.np) for t in prog.temps), flops,
                         kernel.est_bytes(), prog.kind)
 
@@ -330,6 +338,8 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
 # UC_PROFILE=1: wait for every kernel and time it; a table per kernel kind is printed at exit.  Serializes the GPU.
 PROFILE: dict[tuple[str, str], list] = {}
 _PROFILING = os.environ.get("UC_PROFILE") == "1"
+_PROFILE_SRC = os.environ.get("UC_PROFILE_SRC", "")      # dir: save every kernel's source, tag profile rows by hash
+_PROFILE_CSV = os.environ.get("UC_PROFILE_CSV", "")      # path: every kernel's row (kind,name,launches,s,flops,bytes)
 if _PROFILING:
   import atexit, time as _time
 
@@ -348,6 +358,12 @@ if _PROFILING:
     print(f"  top kernels:")
     for (kind, name), (n, t, f, b) in rows[:25]:
       print(f"  {kind:14s} {name[:80]:80s} {n:6d} {t:8.3f}s {t / total:6.1%} {f / t / 1e12:7.2f} TF/s {b / t / 1e9:8.1f} GB/s")
+    if _PROFILE_CSV:
+      import csv
+      with open(_PROFILE_CSV, "w", newline="") as fh:
+        w = csv.writer(fh); w.writerow(["kind", "name", "launches", "seconds", "flops", "bytes"])
+        for (kind, name), (n, t, f, b) in rows:
+          w.writerow([kind, name, n, f"{t:.6f}", f, b])
   atexit.register(_report)
 
 

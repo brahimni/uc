@@ -216,6 +216,7 @@ class _Emitter:
     self.tmaps = launch.tmaps
     self.buf = {a.id: f"b{i}" for i, a in enumerate(launch.kernel.params)}
     self.params = launch.kernel.params
+    self.lane_acc: dict[UOp, str] = {}   # inside an interchanged lane loop (simd): an ACC's per-lane array element
     self.names: dict[UOp, str] = {}
     self.ctr = itertools.count()
 
@@ -276,7 +277,7 @@ class _Emitter:
         elif any(isinstance(s, LoopStmt) and s.scope is ExecScope.WARP for s in st.body):
           out.append(f"{ind}{nm} = uc_warp_reduce<uc_{st.out.arg[0]}>({nm});")
       elif isinstance(st, AccumStmt):
-        nm, v = self.name(st.acc), self.ref(st.val)
+        nm, v = self.lane_acc.get(st.acc) or self.name(st.acc), self.ref(st.val)
         wrap = {"add": "uc_iadd", "mul": "uc_imul"}.get(st.rop) if st.acc.dtype == dtypes.i32 else None
         out.append(f"{ind}{nm} = {wrap}({nm}, {v});" if wrap else f"{ind}{_emit_accum(nm, v, st.rop, st.acc.dtype)}")
       elif isinstance(st, LoopStmt) and st.scope is ExecScope.SIMD:
@@ -309,11 +310,14 @@ class _Emitter:
         raise CompileError(f"cannot render {type(st).__name__} for CUDA")
     return out
 
-  def simd(self, st: LoopStmt, ind: str, declared: set[UOp], in_thread: bool) -> list[str]:
+  def simd(self, st: LoopStmt, ind: str, declared: set[UOp], in_thread: bool, prelude: tuple = ()) -> list[str]:
     """A loop over V vector lanes (opt_gpu._map_vec, _row).  A load or store of the loop's body at rest + lane, rest
     a multiple of V, becomes 16- or 8-byte vector accesses into a register array outside the loop -- loads before
     it, stores after it -- and the unrolled loop reads and writes the array's elements.  Other accesses stay scalar."""
     V, r = st.bound, self.name(st.range_uop)
+    red = [i for i, x in enumerate(st.body) if isinstance(x, ReduceStmt)]
+    if len(red) == 1 and self._serial_reduce(st.body[red[0]]):
+      return self._simd_reduce(st, red[0], ind, declared, in_thread)
     pre, post, inner, body = [], [], {}, []
     for x in st.body:
       rest = vec_rest(x.idx, st.range_uop, V) if isinstance(x, (LoadStmt, StoreStmt)) else None
@@ -333,7 +337,7 @@ class _Emitter:
         inner[id(x)] = f"{arr}[{r}] = {{val}};"
         post += [f"{ind}{b} = {a};" for a, b in chunks]
       body.append(x)
-    lines = []
+    lines = [f"{ind}  {p}" for p in prelude]
     sub = set(declared)
     for x in body:                      # (by id: statements that hold lists are not hashable)
       if id(x) in inner and isinstance(x, LoadStmt):
@@ -344,6 +348,33 @@ class _Emitter:
       else:
         lines += self.emit([x], ind + "  ", sub, in_thread)
     return pre + [f"{ind}#pragma unroll", f"{ind}for (int {r} = 0; {r} < {V}; {r}++) {{"] + lines + [f"{ind}}}"] + post
+
+  @staticmethod
+  def _serial_reduce(rs: ReduceStmt) -> bool:
+    """A reduction whose body is lane-local statements and then one serial loop (opt_gpu._split's slices)."""
+    *head, loop = rs.body or [None]
+    return (isinstance(loop, LoopStmt) and loop.scope in (ExecScope.SERIAL, ExecScope.UNROLL)
+            and all(isinstance(x, (LoadStmt, ComputeStmt)) for x in head))
+
+  def _simd_reduce(self, st: LoopStmt, i: int, ind: str, declared: set[UOp], in_thread: bool) -> list[str]:
+    """Lanes around a serial reduction, interchanged: one accumulator per lane, the serial loop outside and the
+    lanes inside it -- so every step of the loop reads the V lanes' operands as one vector -- then a lane loop for
+    what follows the reduction (its epilogue, the store).  Each lane adds its terms in the same order as before."""
+    V, r, rs = st.bound, self.name(st.range_uop), st.body[i]
+    *head, loop = rs.body
+    before, after = st.body[:i], st.body[i + 1:]
+    arr, ct = f"uc_acc{next(self.ctr)}", _ctype(rs.out.dtype)
+    out = [f"{ind}{ct} {arr}[{V}];", f"{ind}#pragma unroll",
+           f"{ind}for (int {r} = 0; {r} < {V}; {r}++) {arr}[{r}] = {self.ref(rs.init)};"]
+    lr = self.name(loop.range_uop)
+    out.append(f"{ind}#pragma unroll" if loop.scope is ExecScope.UNROLL else f"{ind}#pragma unroll 4             // loads of 4 steps in flight")
+    out.append(f"{ind}for (int {lr} = 0; {lr} < {loop.bound}; {lr}++) {{")
+    self.lane_acc[rs.out] = f"{arr}[{r}]"
+    out += self.simd(LoopStmt(st.range_uop, V, ExecScope.SIMD, before + head + loop.body), ind + "  ", set(declared), in_thread)
+    del self.lane_acc[rs.out]
+    out.append(f"{ind}}}")
+    bind = f"const {ct} {self.name(rs.out)} = {arr}[{r}];"
+    return out + self.simd(LoopStmt(st.range_uop, V, ExecScope.SIMD, before + after), ind, declared, in_thread, (bind,))
 
   # -- pieces shared by the tiled kernels ------------------------------------------------------------------------
   def bind(self, **names: UOp) -> None:

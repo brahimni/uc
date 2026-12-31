@@ -63,6 +63,20 @@ def test_values(shape):
   np.testing.assert_array_equal(A[..., 8:].contiguous().numpy(), a[..., 8:])         # rows start 8 floats in
 
 
-def test_reductions_per_element_stay_scalar(monkeypatch):
-  x = Tensor(f32(8, 4096, 768)).realize()                   # a column sum: split's slice kernels reduce per element
-  assert not any("uint4" in render_launch(l) for l in gpu_launches(monkeypatch, lambda: x.sum(axis=(0, 1)), 90))
+def test_column_sum_slices_read_vectors(monkeypatch):
+  """split's slice kernels: a serial row loop per output.  With lanes, the renderer runs the row loop outside the
+  lanes (an accumulator per lane), so each row step is one vector load; each lane adds its rows in the same order."""
+  x = Tensor(f32(8, 4096, 768)).realize()
+  ls = gpu_launches(monkeypatch, lambda: x.sum(axis=(0, 1)), 90)
+  src = render_launch(ls[0])
+  assert "uc_acc" in src and src.count("*(uint4 *)&b") == 2         # the row's 4 columns in, the 4 partials out
+
+
+@needs_cuda
+@pytest.mark.parametrize("shape", [(16, 1024, 768), (4, 512, 2304), (64, 1000, 64)])
+def test_column_sums_on_gpu(shape):
+  """Against float64: the slice count depends on the lane count, so vector and scalar runs group the additions
+  differently, and neither is bit-equal to the other."""
+  x = f32(*shape)
+  got = Tensor(x, device="CUDA").sum(axis=(0, 1)).numpy()
+  np.testing.assert_allclose(got, x.astype(np.float64).sum(axis=(0, 1)), rtol=1e-4, atol=1e-3)

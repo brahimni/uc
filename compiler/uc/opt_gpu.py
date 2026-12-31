@@ -331,8 +331,9 @@ def _map_vec(k: Kernel, n: _Nest, block: int) -> GpuProgram | None:
   V = 16 // n.alloc.dtype.itemsize if n.alloc.dtype.itemsize in (2, 4) else 0
   if not (MAP_VEC and V and n.outs and n.cond is None and not n.scatter and n.outs[-1].arg[0] % V == 0):
     return None
-  if _nodes([n.val], Ops.ACC):    # a reduction per element (split's slices): lanes would run V serial loops, on a
-    return None                   # quarter of the threads, with scalar loads -- measured 2.8x slower
+  accs = _nodes([n.val], Ops.ACC)
+  if accs and (len(accs) > 1 or len(accs[0].src) != 2 or _nodes([accs[0].src[0]], Ops.ACC)):
+    return None   # a reduction per element: only one serial loop, which the renderer runs outside the lanes
   total = _bound(n.outs) // V
   if total < 2048 or total % block:
     return None
@@ -508,7 +509,9 @@ def _split(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
   (consecutive threads, consecutive outputs: the reads coalesce), then a map adds the S partials of each output in
   order, which keeps the result deterministic, and applies the epilogue."""
   outs = _bound(n.outs)
-  S = max(1, min(-(-SPLIT_TARGET_BLOCKS * BLOCK // outs), max(_bound(a.src[1:]) for a in accs) // 64))
+  V = 16 // n.alloc.dtype.itemsize if MAP_VEC and n.outs and n.outs[-1].arg[0] % (16 // n.alloc.dtype.itemsize) == 0 else 1
+  # slices: enough threads (each covers V outputs when the slices vectorize) to fill SPLIT_TARGET_BLOCKS blocks
+  S = max(1, min(-(-SPLIT_TARGET_BLOCKS * BLOCK * V // outs), max(_bound(a.src[1:]) for a in accs) // (64 // V)))
   strides = [math.prod(r.arg[0] for r in n.outs[i + 1:]) for i in range(len(n.outs))]
   flat_out = simplify(functools.reduce(_add, (_mul(r, st) for r, st in zip(n.outs, strides)), _c(0)))
   launches, temps, m2 = [], [], {}

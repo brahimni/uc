@@ -76,6 +76,9 @@ class AttentionPlan:
   lse: UOp | None = None
   delta: UOp | None = None
   idx2: UOp | None = None                     # dkv: where dV goes (idx is where dK goes)
+  # q, k, v read straight from half buffers, buf[base(vg) + row_stride*row + col]: (param id, base, row_stride)
+  # each, or None.  The renderer then streams K/V tiles with cp.async, two stages deep.
+  direct: tuple | None = None
 
   @property
   def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
@@ -437,6 +440,33 @@ def attention_mode(node: UOp) -> str:
   return node.arg[1] if len(node.arg) > 1 else "fwd"
 
 
+ATTN_PIPE = os.environ.get("UC_ATTN_PIPE", "1") != "0"
+ATTN_PIPE_KT = 64           # keys per tile: Q 64 x 72 + two stages of K and V 64 x 72 halves = 45 KB of shared
+
+
+def _row_operand(e: UOp, vg: UOp, vrow: UOp, vcol: UOp) -> tuple | None:
+  """e == buf[base + rs*vrow + vcol], base any expression in vg whose every term is a multiple of 8 elements, rs a
+  multiple of 8: rows of a tile are 16-byte aligned (allocations are 64-byte aligned).  (param id, base, rs)."""
+  if e.op is not Ops.LOAD or e.dtype not in HALVES or e.src[0].op is not Ops.PARAM:
+    return None
+  rs, cc, base = 0, 0, []
+  for t in _flatten_add(simplify(e.src[1])):
+    if t is vrow or t is vcol:
+      rs, cc = (rs + 1, cc) if t is vrow else (rs, cc + 1)
+    elif t.op is Ops.MUL and t.src[0] in (vrow, vcol) and t.src[1].op is Ops.CONST:
+      rs, cc = (rs + t.src[1].arg, cc) if t.src[0] is vrow else (rs, cc + t.src[1].arg)
+    elif vrow in free_ranges(t) or vcol in free_ranges(t):
+      return None
+    elif (t.op is Ops.CONST and t.arg % 8 == 0) or (t.op is Ops.MUL and t.src[1].op is Ops.CONST and t.src[1].arg % 8 == 0):
+      base.append(t)
+    else:
+      return None
+  if cc != 1 or rs % 8 or rs <= 0:
+    return None
+  b = functools.reduce(_add, base, _c(0))
+  return (e.src[0].arg[0], simplify(b), rs)
+
+
 def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: dict, mats: set[UOp]) -> Kernel:
   mode = attention_mode(node)
   q, k, v = node.src[:3]
@@ -463,8 +493,15 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
   else:
     row = _add(_mul(_add(_mul(vg, S), vs), D + E), _c(D))
     idx, idx2 = simplify(_add(_mul(_add(_mul(vg, S), vs), D + E), vd)), simplify(_add(row, ve))
+  direct = None
+  if ATTN_PIPE and mode in ("fwd", "lse") and D % 16 == 0 and E % 16 == 0 and D <= 64 and E <= 64 \
+     and T % 64 == 0 and S % ATTN_PIPE_KT == 0:
+    ops = (_row_operand(qe, vg, vt, vd), _row_operand(ke, vg, vs, vd), _row_operand(ve_, vg, vs, ve))
+    if all(o is not None for o in ops):
+      direct = ops
   p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
-                    hole, out, idx, val, mode=mode, do=do, lse=lse, delta=delta, idx2=idx2)
+                    hole, out, idx, val, KT=ATTN_PIPE_KT if direct else 32, mode=mode, do=do, lse=lse, delta=delta,
+                    idx2=idx2, direct=direct)
   allocs = {a.id: a for a in ctx.params}
   exprs = [e for e in (qe, ke, ve_, do, lse, delta, idx, idx2) if e is not None]
   stores = [StoreStmt(out, i, val) for i in (idx, idx2) if i is not None]

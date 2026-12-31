@@ -437,11 +437,117 @@ def _store_at(em: _Emitter, p, params, idx: UOp, ind: str) -> str:
   return "\n".join(em.emit(expr_stmts([idx, p.val], params) + [StoreStmt(p.alloc, idx, p.val)], ind, set(), True))
 
 
+def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
+  """_attention with q, k, v read straight from half buffers (AttentionPlan.direct): the Q tile and two stages of
+  K and V tiles are copied with cp.async, 16 bytes per instruction, so the copy of keys s0 + KT overlaps the mma
+  of keys s0.  V stays [key][e] as in memory and P V reads it with ldmatrix.trans: no transpose in the copy."""
+  lse = p.mode == "lse"
+  KT, D, E = p.KT, p.D, p.E
+  pd, pe, to_half = D + 8, E + 8, _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs) = p.direct
+  bases = "\n".join(em.emit(expr_stmts([qb, kb] + ([] if lse else [vb]), params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda dst, pitch, src, rs, rows, w, row0: f"""\
+    for (int c = threadIdx.x; c < {rows * (w // 8)}; c += {em.block}) {{
+      const int r = c / {w // 8}, q = c % {w // 8} * 8;
+      uc_cp16({dst} + r * {pitch} + q, {src} + {rs}ll * ({row0} + r) + q);
+    }}"""
+  issue = lambda st, s0: copy(f"SK[{st}]", pd, "gk", krs, KT, D, s0) + ("" if lse else "\n" + copy(f"SV[{st}]", pe, "gv", vrs, KT, E, s0))
+  nkt = f"(t0 + {p.TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
+  pv = "" if lse else f"""\
+    #pragma unroll
+    for (int j = 0; j < {KT // 16}; j++) {{        // O += P V: two 16x8 C fragments of S are one 16x16 A fragment of P
+      unsigned a[4], b[2];
+      #pragma unroll
+      for (int r = 0; r < 4; r++) a[r] = uc_pack({to_half}(s[2 * j + (r >> 1)][2 * (r & 1)]), {to_half}(s[2 * j + (r >> 1)][2 * (r & 1) + 1]));
+      #pragma unroll
+      for (int i = 0; i < {E // 8}; i++) {{
+        uc_load_bt(b, SV[st] + j * 16 * {pe} + i * 8, {pe}, lane);
+        uc_mma_{p.half}(O[i], a, b);
+      }}
+    }}
+"""
+  return f"""\
+  __shared__ __align__(16) unsigned short SQ[{p.TQ * pd}], SK[2][{KT * pd}]{"" if lse else f", SV[2][{KT * pe}]"};
+  const int gt = {p.T // p.TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {p.TQ};
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}{"" if lse else f", *gv = {ptr(vid, vb)}"};
+  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}}, O[{E // 8}][4];
+  #pragma unroll
+  for (int i = 0; i < {E // 8 * 4}; i++) O[i >> 2][i & 3] = 0.0f;
+{copy("SQ", pd, "gq", qrs, p.TQ, D, "t0")}
+{issue("0", "0")}
+  uc_cp_commit();
+  const int nkt = {nkt};
+  for (int kt = 0; kt < nkt; kt++) {{
+    const int st = kt & 1, s0 = kt * {KT};
+    if (kt + 1 < nkt) {{
+{issue("st ^ 1", "s0 + " + str(KT))}
+      uc_cp_commit();
+      uc_cp_wait<1>();
+    }} else {{
+      uc_cp_wait<0>();
+    }}
+    __syncthreads();
+    float s[{KT // 8}][4];                       // S = Q K^T / sqrt(d), then P
+    #pragma unroll
+    for (int i = 0; i < {KT // 2}; i++) s[i >> 2][i & 3] = 0.0f;
+    #pragma unroll
+    for (int d = 0; d < {D}; d += 16) {{
+      unsigned a[4], b[2];
+      uc_load_a(a, SQ + warp * 16 * {pd} + d, {pd}, lane);
+      #pragma unroll
+      for (int j = 0; j < {KT // 8}; j++) {{
+        uc_load_b(b, SK[st] + j * 8 * {pd} + d, {pd}, lane);
+        uc_mma_{p.half}(s[j], a, b);
+      }}
+    }}
+    float mx[2] = {{m[0], m[1]}}, sum[2] = {{0.0f, 0.0f}};
+    #pragma unroll
+    for (int i = 0; i < {KT // 2}; i++) {{
+      const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+      const bool keep = {"key <= row0 + 8 * r" if p.causal else "true"};
+      const float v = keep ? s[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)} : -INFINITY;
+      s[i >> 2][i & 3] = v;
+      mx[r] = uc_fmaxf(mx[r], v);
+    }}
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {{                // a row of S is spread over the 4 lanes that share g
+      mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 1));
+      mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 2));
+    }}
+    #pragma unroll
+    for (int i = 0; i < {KT // 2}; i++) {{
+      const int r = (i >> 1) & 1;
+      const float v = s[i >> 2][i & 3] == -INFINITY ? 0.0f : expf(s[i >> 2][i & 3] - mx[r]);
+      s[i >> 2][i & 3] = v;
+      sum[r] += v;
+    }}
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {{
+      sum[r] += uc_shfl(sum[r], 1);
+      sum[r] += uc_shfl(sum[r], 2);
+      const float scale = mx[r] == m[r] ? 1.0f : expf(m[r] - mx[r]);
+      l[r] = l[r] * scale + sum[r];
+      m[r] = mx[r];
+      #pragma unroll
+      for (int i = 0; i < {E // 8}; i++) {{ O[i][2 * r] *= scale; O[i][2 * r + 1] *= scale; }}
+    }}
+{pv}    __syncthreads();
+  }}
+{_lse_epilogue(em, p, params) if lse else _o_epilogue(em, p, params, E)}"""
+
+
 def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
   """Online softmax.  Per warp: 16 queries.  m, l, O hold the running max, sum and output of both rows a thread owns.
   mode lse stops after the softmax statistics and writes m + log(l) per row: no V, no P V."""
   if p.mode in ("dq", "dkv"):
     return (_attention_dq if p.mode == "dq" else _attention_dkv)(em, p, params)
+  if p.direct is not None:
+    em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+    return _attention_pipe(em, p, params)
   lse = p.mode == "lse"
   em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
   D, E = -(-p.D // 16) * 16, -(-p.E // 8) * 8

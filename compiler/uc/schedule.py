@@ -405,6 +405,12 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       mat_nodes.add(n)
       if n.op is Ops.ATTENTION:          # the backward's row statistics are read per tile, not recomputed
         mat_nodes.update(x for x in n.src[3:] if x.op is Ops.REDUCE)
+        if gpu:                          # q, k, v, dO: a computed operand (autocast's bf16(x @ W + b)) gets a buffer, so
+          for x in n.src[:4]:            # the kernel streams it with cp.async; K and V are read by every query block
+            while x.op in (Ops.RESHAPE, Ops.PERMUTE, Ops.SHRINK, Ops.EXPAND, Ops.CONTIGUOUS, Ops.DETACH):
+              x = x.src[0]
+            if x.op is not Ops.TENSOR and not _is_live_leaf(x) and x.src:
+              mat_nodes.add(x)
     elif n.op is Ops.REDUCE and len(n.arg[1]) > 0 and _needs_mat_reduce(n):
       mat_nodes.add(n)
 

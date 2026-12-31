@@ -304,8 +304,15 @@ def backward(loss) -> None:
 
   # Temporarily hold strong refs to all referenced buffers during realization
   _keep = list(leaf_bufs)
-  realized = realize_uops(grad_uops, device=loss.device)
+  # The gradients compute the whole forward pass.  Realize the loss in the same batch and keep its buffer: a later
+  # loss.realize() / .item() would otherwise run the forward a second time (a third of a GPT-2 training step).
+  with_loss = loss._buf is None
+  realized = realize_uops(grad_uops + ([loss._uop] if with_loss else []), device=loss.device)
   for leaf, gu in zip(leaves, grad_uops):
     buf = realized[gu]
     leaf.grad = Tensor._from_buf(buf, leaf.shape, leaf.device, requires_grad=False)
+  if with_loss:
+    from uc.schedule import make_leaf_uop
+    buf = realized[loss._uop]
+    loss._uop, loss._buf, loss._live_bufs = make_leaf_uop(buf, loss.shape), buf, frozenset((buf,))
   del _keep

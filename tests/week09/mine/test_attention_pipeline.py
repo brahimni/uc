@@ -79,3 +79,18 @@ def test_pipeline_packed_qkv():
   got = q.scaled_dot_product_attention(k, v, is_causal=True).cast(dtypes.f32).numpy()
   ref = _reference(*(x[:, :, i].transpose(0, 2, 1, 3) for i in range(3)), True)
   assert np.abs(got - ref).max() < 2e-2
+
+
+@needs_cuda
+def test_backward_pipeline_is_chosen(monkeypatch):
+  """dq and dkv stream K/V (or Q/dO) tiles with cp.async and read the transposed products with ldmatrix.trans."""
+  import uc.runtime.cuda as rt
+  monkeypatch.setenv("UC_CACHE_DIR", "")
+  q, k, v = (half(f32(2, 3, 256, 64), "CUDA") for _ in range(3))
+  for t in (q, k, v):
+    t.requires_grad = True
+  srcs, orig = [], rt.render_launch
+  monkeypatch.setattr(rt, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
+  q.scaled_dot_product_attention(k, v, is_causal=True).cast(dtypes.f32).sum().backward()
+  bwd = [s for s in srcs if "uc_smem_raw" in s and "SX[st]" in s]
+  assert len(bwd) == 2 and all("uc_cp16(SX[" in s and "uc_load_bt(b, SX[st]" in s for s in bwd)

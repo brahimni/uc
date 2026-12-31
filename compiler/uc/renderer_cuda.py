@@ -741,6 +741,8 @@ def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
   """Online softmax.  Per warp: 16 queries.  m, l, O hold the running max, sum and output of both rows a thread owns.
   mode lse stops after the softmax statistics and writes m + log(l) per row: no V, no P V."""
   if p.mode in ("dq", "dkv"):
+    if p.direct is not None:
+      return _attention_bwd_pipe(em, p, params)
     return (_attention_dq if p.mode == "dq" else _attention_dkv)(em, p, params)
   if p.direct is not None:
     em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
@@ -952,6 +954,171 @@ def _attention_dq(em: _Emitter, p: AttentionPlan, params) -> str:
   }}
 """
   return src.replace("{half}", str(p.half))
+
+
+def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
+  """dq / dkv with q, k, v, dO read straight from half buffers (AttentionPlan.direct).  The block's own rows (Q and
+  dO for dq; K and V for dkv) are copied once and kept as A fragments in registers; the streamed side comes in
+  64-row tiles, two stages deep, with cp.async.  Products whose B operand is the streamed tile transposed (dQ += dS K,
+  dV += P^T dO, dK += dS^T Q) read it with ldmatrix.trans: no transposed copies.  exp2 with log2(e) folded in."""
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  dq = p.mode == "dq"
+  KT, D, E, TQ = p.KT, p.D, p.E, p.TQ
+  pd, pe, h = D + 8, E + 8, _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs), (oid, ob, ors) = p.direct
+  l2e = 1.4426950408889634
+  sc2 = _const(dtypes.f32, p.D ** -0.5 * l2e)
+  bases = "\n".join(em.emit(expr_stmts([qb, kb, vb, ob], params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda dst, pitch, src, rs, rows, w, row0: f"""\
+    for (int c = threadIdx.x; c < {rows * (w // 8)}; c += {em.block}) {{
+      const int r = c / {w // 8}, q = c % {w // 8} * 8;
+      uc_cp16({dst} + r * {pitch} + q, {src} + {rs}ll * ({row0} + r) + q);
+    }}"""
+  # own rows (fixed) and streamed rows: (name, pitch, ptr, row stride, width)
+  own = [("SA", pd, "gq", qrs, D), ("SB", pe, "go", ors, E)] if dq else [("SA", pd, "gk", krs, D), ("SB", pe, "gv", vrs, E)]
+  strm = [("SX", pd, "gk", krs, D), ("SY", pe, "gv", vrs, E)] if dq else [("SX", pd, "gq", qrs, D), ("SY", pe, "go", ors, E)]
+  stats = "" if dq else f"""
+    for (int i = threadIdx.x; i < {KT}; i += {em.block}) {{
+      const int vt = S0 + i;
+{_row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}")}
+    }}"""
+  issue = lambda st, s0: "\n".join(copy(f"{n}[{st}]", pt, g, rs, KT, w, s0) for n, pt, g, rs, w in strm) + stats.replace("ST", st).replace("S0", s0)
+  row_own = "t0" if dq else "k0"
+  first = "0"
+  if dq:
+    nkt = f"(t0 + {TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
+    kt0 = "0"
+  else:
+    nkt = str(p.T // KT)
+    kt0 = f"k0 / {KT}" if p.causal else "0"
+  # dq: rows are queries (row0), columns keys; dkv: rows keys (key0), columns queries
+  if dq:
+    keep = f"key <= row0 + 8 * r" if p.causal else "true"
+    col = "const int key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);"
+    pexpr = "exp2f(s[i >> 2][i & 3] * {sc2} - L2[r])"
+    dsexpr = "pv * (dp[i >> 2][i & 3] - Dl[r])"
+  else:
+    keep = f"row0 + 8 * r <= qq" if p.causal else "true"
+    col = "const int ql = (i >> 2) * 8 + 2 * t + (i & 1), qq = s0 + ql;"
+    pexpr = "exp2f(s[i >> 2][i & 3] * {sc2} - SL[st][ql] * " + _const(dtypes.f32, l2e) + ")"
+    dsexpr = "pv * (dp[i >> 2][i & 3] - SD[st][ql])"
+  pexpr = pexpr.replace("{sc2}", sc2)
+  def frag_mma(acc, n, src, tile, pitch):           # acc[i] += F (KT wide, from C fragments) x tile[k][n] (ldmatrix.trans)
+    return f"""\
+    #pragma unroll
+    for (int j = 0; j < {KT // 16}; j++) {{
+      unsigned a[4], b[2];
+      #pragma unroll
+      for (int r = 0; r < 4; r++) a[r] = uc_pack({h}({src}[2 * j + (r >> 1)][2 * (r & 1)]), {h}({src}[2 * j + (r >> 1)][2 * (r & 1) + 1]));
+      #pragma unroll
+      for (int i = 0; i < {n}; i++) {{
+        uc_load_bt(b, {tile} + j * 16 * {pitch} + i * 8, {pitch}, lane);
+        uc_mma_{p.half}({acc}[i], a, b);
+      }}
+    }}"""
+  def rows_mma(acc, af, nk16, tile, pitch):        # acc[j] = A (registers) x tile^T, tile [col][k]
+    return f"""\
+    #pragma unroll
+    for (int i = 0; i < {KT // 2}; i++) {acc}[i >> 2][i & 3] = 0.0f;
+    #pragma unroll
+    for (int d = 0; d < {nk16}; d++) {{
+      #pragma unroll
+      for (int j = 0; j < {KT // 8}; j++) {{
+        unsigned b[2];
+        uc_load_b(b, {tile} + j * 8 * {pitch} + d * 16, {pitch}, lane);
+        uc_mma_{p.half}({acc}[j], {af}[d], b);
+      }}
+    }}"""
+  if dq:
+    head_stats = f"""  float L2[2], Dl[2];
+  for (int r = 0; r < 2; r++) {{
+    const int vt = row0 + 8 * r;
+{_row_stats(em, p, params, "    ", "L2[r]", "Dl[r]", f"vt < {p.T}")}
+    L2[r] *= {_const(dtypes.f32, l2e)};
+  }}"""
+    accs = f"float acc1[{D // 8}][4];"
+    zero = f"for (int i = 0; i < {D // 8 * 4}; i++) acc1[i >> 2][i & 3] = 0.0f;"
+    upd = frag_mma("acc1", D // 8, "s", "SX[st]", pd)
+    epi = f"""  #pragma unroll
+  for (int i = 0; i < {D // 8 * 4}; i++) {{
+    const int r = (i >> 1) & 1, vt = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)};
+{_store(em, p, params, "    ")}
+  }}"""
+  else:
+    head_stats = ""
+    accs = f"float acc1[{D // 8}][4], acc2[{E // 8}][4];"
+    zero = f"for (int i = 0; i < {D // 8 * 4}; i++) acc1[i >> 2][i & 3] = 0.0f;\n  for (int i = 0; i < {E // 8 * 4}; i++) acc2[i >> 2][i & 3] = 0.0f;"
+    upd = frag_mma("acc2", E // 8, "s", "SY[st]", pe) + "\n" + frag_mma("acc1", D // 8, "dp", "SX[st]", pd)
+    epi = f"""  #pragma unroll
+  for (int i = 0; i < {D // 8 * 4}; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)};
+{_store_at(em, p, params, p.idx, "    ")}
+  }}
+  #pragma unroll
+  for (int i = 0; i < {E // 8 * 4}; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, ve = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc2[i >> 2][i & 3];
+{_store_at(em, p, params, p.idx2, "    ")}
+  }}"""
+  # in dq, s <- dS; in dkv, s <- P^T and dp <- dS^T
+  softmax = f"""\
+    #pragma unroll
+    for (int i = 0; i < {KT // 2}; i++) {{
+      const int r = (i >> 1) & 1; {col}
+      const float pv = ({keep}) ? {pexpr} : 0.0f;
+      {"s[i >> 2][i & 3] = " + dsexpr + ";" if dq else "s[i >> 2][i & 3] = pv; dp[i >> 2][i & 3] = " + dsexpr + ";"}
+    }}"""
+  rows = "TQ"
+  stat_decl = "" if dq else f"""
+  float (*SL)[{KT}] = (float (*)[{KT}])&SY[2][0], (*SD)[{KT}] = SL + 2;"""
+  return f"""\
+  extern __shared__ __align__(16) unsigned char uc_smem_raw[];       // attention_bwd_smem() bytes
+  unsigned short *SA = (unsigned short *)uc_smem_raw, *SB = SA + {TQ * pd};
+  unsigned short (*SX)[{KT * pd}] = (unsigned short (*)[{KT * pd}])(SB + {TQ * pe});
+  unsigned short (*SY)[{KT * pe}] = (unsigned short (*)[{KT * pe}])&SX[2][0];{stat_decl}
+  const int gb = {(p.T if dq else p.S) // TQ}, vg = blockIdx.x / gb, {row_own} = blockIdx.x % gb * {TQ};
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int row0 = {row_own} + warp * 16 + g;      // this thread's rows: row0 and row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}, *gv = {ptr(vid, vb)}, *go = {ptr(oid, ob)};
+{head_stats}
+  {accs}
+  #pragma unroll
+  {zero}
+{copy("SA", pd, own[0][2], own[0][3], TQ, D, row_own)}
+{copy("SB", pe, own[1][2], own[1][3], TQ, E, row_own)}
+  const int kt0 = {kt0}, nkt = {nkt};
+{issue("0", f"kt0 * {KT}")}
+  uc_cp_commit();
+  unsigned af[{D // 16}][4], bf[{E // 16}][4];      // own rows as A fragments, loaded once
+  float s[{KT // 8}][4], dp[{KT // 8}][4];
+  for (int kt = kt0; kt < nkt; kt++) {{
+    const int st = (kt - kt0) & 1, s0 = kt * {KT};
+    if (kt + 1 < nkt) {{
+{issue("st ^ 1", "s0 + " + str(KT))}
+      uc_cp_commit();
+      uc_cp_wait<1>();
+    }} else {{
+      uc_cp_wait<0>();
+    }}
+    __syncthreads();
+    if (kt == kt0) {{
+      #pragma unroll
+      for (int d = 0; d < {D // 16}; d++) uc_load_a(af[d], SA + warp * 16 * {pd} + d * 16, {pd}, lane);
+      #pragma unroll
+      for (int e = 0; e < {E // 16}; e++) uc_load_a(bf[e], SB + warp * 16 * {pe} + e * 16, {pe}, lane);
+    }}
+{rows_mma("s", "af", D // 16, "SX[st]", pd)}
+{rows_mma("dp", "bf", E // 16, "SY[st]", pe)}
+{softmax}
+{upd}
+    __syncthreads();
+  }}
+{epi}
+"""
 
 
 def _attention_dkv(em: _Emitter, p: AttentionPlan, params) -> str:

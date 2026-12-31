@@ -574,6 +574,14 @@ def attention_mode(node: UOp) -> str:
 
 
 ATTN_PIPE = os.environ.get("UC_ATTN_PIPE", "1") != "0"
+ATTN_BWD_PIPE = os.environ.get("UC_ATTN_BWD_PIPE", "1") != "0"
+
+
+def attention_bwd_smem(p) -> int:
+  """Dynamic shared memory of the pipelined backward: own rows (64 x (D+8), 64 x (E+8)), two stages of the streamed
+  rows, and (dkv) two stages of the 64 queries' lse and delta."""
+  return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + \
+    (16 * p.KT if p.mode == "dkv" else 0)
 ATTN_PIPE_KT = 64           # keys per tile: Q 64 x 72 + two stages of K and V 64 x 72 halves = 45 KB of shared
 
 
@@ -627,9 +635,11 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
     row = _add(_mul(_add(_mul(vg, S), vs), D + E), _c(D))
     idx, idx2 = simplify(_add(_mul(_add(_mul(vg, S), vs), D + E), vd)), simplify(_add(row, ve))
   direct = None
-  if ATTN_PIPE and mode in ("fwd", "lse") and D % 16 == 0 and E % 16 == 0 and D <= 64 and E <= 64 \
-     and T % 64 == 0 and S % ATTN_PIPE_KT == 0:
+  if ATTN_PIPE and D % 16 == 0 and E % 16 == 0 and D <= 64 and E <= 64 and T % 64 == 0 and S % ATTN_PIPE_KT == 0 \
+     and (mode in ("fwd", "lse") or ATTN_BWD_PIPE):
     ops = (_row_operand(qe, vg, vt, vd), _row_operand(ke, vg, vs, vd), _row_operand(ve_, vg, vs, ve))
+    if mode in ("dq", "dkv"):
+      ops += (_row_operand(do, vg, vt, ve),)
     if all(o is not None for o in ops):
       direct = ops
   p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
@@ -650,7 +660,8 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
-    return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // 16 * 32)], [], f"attention {p.mode}")
+    smem = attention_bwd_smem(p) if p.direct is not None and p.mode in ("dq", "dkv") else 0
+    return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // 16 * 32, smem)], [], f"attention {p.mode}")
   n = _nest(k)
   if n.scatter:
     return replace(_scatter(k, n), kind="scatter")

@@ -118,5 +118,5 @@ def test_head_split_operand_is_copied_then_pipelined(monkeypatch):
   srcs, orig = [], rt.render_launch
   monkeypatch.setattr(rt, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
   got = (Y.permute(0, 2, 1, 3).reshape(256, 256) @ W).cast(dtypes.f32).numpy()
-  assert any(PIPE in s for s in srcs)
+  assert any(PIPE in s or "wgmma.mma_async" in s for s in srcs)      # sm_90 takes the TMA kernel
   assert np.array_equal(got, bf16(y.transpose(0, 2, 1, 3).reshape(256, 256) @ w))

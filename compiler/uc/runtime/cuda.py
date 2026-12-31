@@ -23,7 +23,8 @@ from uc.renderer_cuda import render_launch
 from uc.runtime.cpu import _cache_dir
 
 _OUT_OF_MEMORY = 2
-_ATTR_CC_MAJOR, _ATTR_CC_MINOR = 75, 76
+_ATTR_CC_MAJOR, _ATTR_CC_MINOR, _ATTR_SM_COUNT = 75, 76, 16
+_ATTR_MAX_DYNAMIC_SHARED = 8
 
 # name: argument types.  Every call returns a CUresult int.  _v2: the 64-bit versions (cuda.h #defines the plain names to them).
 _CUDA_API = {
@@ -43,6 +44,7 @@ _CUDA_API = {
   "cuModuleLoadData": [POINTER(c_void_p), c_char_p],
   "cuModuleGetFunction": [POINTER(c_void_p), c_void_p, c_char_p],
   "cuLaunchKernel": [c_void_p] + [c_uint] * 7 + [c_void_p, POINTER(c_void_p), POINTER(c_void_p)],
+  "cuFuncSetAttribute": [c_void_p, c_int, c_int],
   "cuGetErrorName": [c_int, POINTER(c_char_p)],
   "cuGetErrorString": [c_int, POINTER(c_char_p)],
 }
@@ -81,6 +83,9 @@ def _load(names: list[str], api: dict, what: str) -> ctypes.CDLL:
 # ---------------------------------------------------------------------------
 # NVRTC
 # ---------------------------------------------------------------------------
+SM90A_MARK = "// uc: sm_90a"
+
+
 class Nvrtc:
   """Compiles CUDA C to machine code (cubin) for the GPU's exact architecture, or to PTX.  Needs no GPU.
 
@@ -119,6 +124,8 @@ class Nvrtc:
     cubin = self.cubin(arch)
     try:
       gpu = f"sm_{arch}" if cubin else f"compute_{self.target(arch)}"
+      if SM90A_MARK in src:               # wgmma, setmaxnreg: the arch-specific feature set, not forward compatible
+        gpu = "sm_90a" if cubin else "compute_90a"
       opts = [f"--gpu-architecture={gpu}".encode(), b"-default-device"]    # fast math stays off
       if self.lib.nvrtcCompileProgram(prog, len(opts), (c_char_p * len(opts))(*opts)) != 0:
         n = c_size_t()
@@ -140,7 +147,7 @@ class Nvrtc:
       self.lib.nvrtcDestroyProgram(byref(prog))
 
   def compile_cached(self, src: str, arch: int) -> bytes:
-    kind = f"sm_{arch}" if self.cubin(arch) else f"compute_{self.target(arch)}"
+    kind = (f"sm_{arch}" if self.cubin(arch) else f"compute_{self.target(arch)}") + ("a" if SM90A_MARK in src else "")
     key = hashlib.sha256(f"{self.version} {kind}\n{src}".encode()).hexdigest()[:24]
     path = _cache_dir() / f"uc_{key}.{'cubin' if self.cubin(arch) else 'ptx'}"
     if path.exists():
@@ -226,14 +233,25 @@ class _Device:
   def wait(self) -> None:
     self.activate()("cuStreamSynchronize", self.stream)
 
-  def function(self, src: str) -> c_void_p:
+  def function(self, src: str, smem: int = 0) -> c_void_p:
     if src not in self.functions:
       ptx, drv = self.drv.nvrtc.compile_cached(src, self.arch), self.activate()
       mod, fn = c_void_p(), c_void_p()
       drv("cuModuleLoadData", byref(mod), ptx)
       drv("cuModuleGetFunction", byref(fn), mod, b"kernel")
+      if smem > 48 * 1024:                # past 48 KB, dynamic shared memory must be opted into per function
+        drv("cuFuncSetAttribute", fn, _ATTR_MAX_DYNAMIC_SHARED, smem)
       self.functions[src] = fn
     return self.functions[src]
+
+  @property
+  def sms(self) -> int:
+    if not hasattr(self, "_sms"):
+      n, dev = c_int(), c_int()
+      self.drv("cuDeviceGet", byref(dev), self.ordinal)
+      ok = self.drv.lib.cuDeviceGetAttribute(byref(n), _ATTR_SM_COUNT, dev) == 0      # the emulator has no SMs
+      self._sms = n.value if ok and n.value > 0 else 1
+    return self._sms
 
 
 class CudaArray:
@@ -275,6 +293,35 @@ class _Step:
   grid: int
   block: int
   params: tuple[int, ...]
+  smem: int = 0
+  tmaps: tuple = ()          # opt_gpu.TensorMap: kernel arguments after the buffers, encoded per launch
+
+
+class _TMap(ctypes.Structure):
+  """CUtensorMap: 128 opaque bytes, 64-byte aligned, passed to the kernel by value (__grid_constant__)."""
+  _fields_ = [("d", c_uint64 * 16)]
+  _align_ = 64
+
+
+_tmaps: dict = {}
+
+
+def _tensor_map(drv: _Driver, ptr: int, tm) -> _TMap:
+  """Encode the TMA descriptor of a half tensor at ptr + tm.offset halves: dims innermost first, strides in bytes."""
+  key = (ptr, tm)
+  m = _tmaps.get(key)
+  if m is None:
+    if len(_tmaps) > 4096:
+      _tmaps.clear()
+    m, r = _TMap(), len(tm.dims)
+    f = drv.lib.cuTensorMapEncodeTiled
+    f.argtypes = [c_void_p, c_int, c_uint, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_int, c_int]
+    rc = f(byref(m), 1, r, c_void_p(ptr + 2 * tm.offset), (c_uint64 * r)(*tm.dims), (c_uint64 * (r - 1))(*tm.strides),
+           (ctypes.c_uint32 * r)(*tm.box), (ctypes.c_uint32 * r)(*([1] * r)), 0, tm.swizzle, 2, 0)
+    if rc != 0:
+      raise CudaError(f"cuTensorMapEncodeTiled {tm}: {drv.describe(rc)}")
+    _tmaps[key] = m
+  return m
 
 
 @dataclass(frozen=True)
@@ -313,8 +360,9 @@ def view(arena: CudaArray, np_dtype, size: int, byte_offset: int) -> CudaArray:
 
 def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
   dev = device(device_name)
-  prog = optimize_kernel_gpu(kernel, dev.arch)
-  steps = tuple(_Step(dev.function(render_launch(l)), l.grid, l.block, tuple(p.id for p in l.kernel.params)) for l in prog.launches)
+  prog = optimize_kernel_gpu(kernel, dev.arch, dev.sms)
+  steps = tuple(_Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem, l.tmaps)
+                for l in prog.launches)
   flops = prog.launches[0].kernel.plan.flops if prog.kind.startswith(("gemm", "attention")) else kernel.est_flops()
   name = kernel.name
   if prog.kind.startswith("gemm"):        # for profiles: shape, which operand axis is contiguous, ops per operand load
@@ -380,9 +428,9 @@ def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
     ck.dev.wait()
     t0 = _time.perf_counter()
   for st in ck.steps:
-    ptrs = [c_uint64(bufs[i].ptr) for i in st.params]
+    ptrs = [c_uint64(bufs[i].ptr) for i in st.params] + [_tensor_map(drv, bufs[t.param].ptr, t) for t in st.tmaps]
     params = (c_void_p * len(ptrs))(*(ctypes.addressof(p) for p in ptrs))
-    drv("cuLaunchKernel", st.fn, st.grid, 1, 1, st.block, 1, 1, 0, ck.dev.stream, params, None)
+    drv("cuLaunchKernel", st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, ck.dev.stream, params, None)
   if _PROFILING:
     ck.dev.wait()
     rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])

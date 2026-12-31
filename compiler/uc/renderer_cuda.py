@@ -129,6 +129,49 @@ UC_FN void uc_load_at(unsigned *r, const unsigned short *s, int pitch, int lane)
 UC_FN void uc_load_bt(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix2t(r, s + ((lane & 7) + (lane & 8)) * pitch); }
 """
 
+HOPPER_PREAMBLE = r"""
+// uc: sm_90a
+typedef unsigned long long uc_u64;
+struct __align__(64) uc_tmap { uc_u64 d[16]; };       // CUtensorMap, passed by value as a __grid_constant__
+// wgmma shared-memory descriptor, 128-byte swizzle: start, leading and stride byte offsets in 16-byte units
+UC_FN uc_u64 uc_wdesc(unsigned addr, unsigned lbo, unsigned sbo) {
+  return (uc_u64)((addr & 0x3FFFF) >> 4) | ((uc_u64)(lbo >> 4) << 16) | ((uc_u64)(sbo >> 4) << 32) | (1ull << 62);
+}
+UC_FN void uc_mb_init(unsigned b, unsigned n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(b), "r"(n)); }
+UC_FN void uc_mb_expect(unsigned b, unsigned bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(b), "r"(bytes) : "memory"); }
+UC_FN void uc_mb_arrive(unsigned b) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(b) : "memory"); }
+UC_FN void uc_mb_wait(unsigned b, unsigned parity) {
+  asm volatile("{\n.reg .pred p;\nW%=:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n@!p bra W%=;\n}"
+               :: "r"(b), "r"(parity) : "memory"); }
+UC_FN void uc_tma2(unsigned dst, const uc_tmap *m, int c0, int c1, unsigned bar) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(bar) : "memory"); }
+UC_FN void uc_tma_store2(const uc_tmap *m, int c0, int c1, unsigned src) {
+  asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];" :: "l"(m), "r"(c0), "r"(c1), "r"(src) : "memory"); }
+UC_FN void uc_tma_store3(const uc_tmap *m, int c0, int c1, int c2, unsigned src) {
+  asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%1, %2, %3}], [%4];" :: "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(src) : "memory"); }
+UC_FN void uc_tma3(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, unsigned bar) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(bar) : "memory"); }
+// tile t of one batch entry -> (m0, n0), in groups of 8 row tiles so consecutive blocks share operands in L2
+UC_FN void uc_tile(int t, int gm, int gn, int mt, int nt, int &m0, int &n0) {
+  const int per = 8 * gn, first = t / per * 8, size = min(gm - first, 8), r = t % per;
+  m0 = (first + r % size) * mt; n0 = r / size * nt;
+}
+"""
+
+
+def _wgmma(N: int, half: str, ta: int, tb: int) -> str:
+  """d[0:N/2] += A(64x16, descriptor da) B(16xN, descriptor db): one warpgroup, f32 accumulators in registers."""
+  n = N // 2
+  regs = ", ".join(f"%{i}" for i in range(n))
+  outs = ", ".join(f'"+f"(d[{i}])' for i in range(n))
+  return (f'asm volatile("{{\\n.reg .pred p;\\nsetp.ne.b32 p, %{n + 2}, 0;\\n"'
+          f' "wgmma.mma_async.sync.aligned.m64n{N}k16.f32.{half}.{half} {{{regs}}}, %{n}, %{n + 1}, p, 1, 1, {ta}, {tb};\\n}}\\n"'
+          f' : {outs} : "l"(da), "l"(db), "r"(1));')
+
+
 _WRAP = {Ops.ADD: "uc_iadd", Ops.SUB: "uc_isub", Ops.MUL: "uc_imul"}
 _TO_F32 = {dtypes.bf16: "uc_bf16_to_f32", dtypes.f16: "uc_f16_to_f32"}
 _FROM_F32 = {dtypes.bf16: "uc_f32_to_bf16", dtypes.f16: "uc_f32_to_f16"}
@@ -151,6 +194,7 @@ class _Emitter:
 
   def __init__(self, launch: Launch):
     self.block = launch.block
+    self.tmaps = launch.tmaps
     self.buf = {a.id: f"b{i}" for i, a in enumerate(launch.kernel.params)}
     self.names: dict[UOp, str] = {}
     self.ctr = itertools.count()
@@ -339,8 +383,161 @@ def _gemm_pipe(em: _Emitter, p: GemmPlan, params) -> str:
 """
 
 
+def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
+  """Hopper GEMM.  Persistent: each block walks tiles blockIdx.x, + gridDim.x, ...  Warp-specialized: warpgroup 0
+  (one thread) copies operand tiles with TMA into a ring of `stages` 128-byte-swizzled buffers, signalling a `full`
+  mbarrier per stage; warpgroups 1 and 2 each own 64 rows of the 128 x NT tile and run wgmma straight from shared
+  memory, then free the stage through its `empty` mbarrier.  The copy engine fills the next tile's stages while
+  the epilogue of this one runs.  Epilogue: 64-column chunks of the accumulators go through a shared f32 staging
+  tile, so consecutive threads finish consecutive outputs along the output's contiguous axis (coalesced)."""
+  MT, NT, KT, S = p.MT, p.NT, p.KT, p.stages
+  asz, bsz = MT * KT * 2, NT * KT * 2
+  half = "bf16" if p.half == dtypes.bf16 else "f16"
+  batched = [len(t.dims) == 3 for t in em.tmaps]
+
+  def loads(i, name, kfast, X, x0):
+    base = f"sb + {0 if i == 0 else S * asz} + s * {X * KT * 2}"
+    vb = ", vb" if batched[i] else ""
+    tma = "uc_tma3" if batched[i] else "uc_tma2"
+    if kfast:
+      return f"{tma}({base}, &tm{i}, kt * {KT}, {x0}{vb}, full);"
+    return " ".join(f"{tma}({base} + {a * KT * 128}, &tm{i}, {x0} + {a * 64}, kt * {KT}{vb}, full);" for a in range(X // 64))
+
+  def desc(kfast, off):           # k-major: rows of 128 bytes, 8-row groups 1024 apart; k16 = +32 bytes
+    return (f"uc_wdesc({off}, 16, 1024)", 32) if kfast else (f"uc_wdesc({off}, {KT * 128}, 1024)", 2048)
+  ak, bk = p.direct[0][4] == 1, p.direct[1][4] == 1
+  da0, dast = desc(ak, f"sb + st * {asz} + (wg - 1) * {64 * 128 if ak else KT * 128}")
+  db0, dbst = desc(bk, f"sb + {S * asz} + st * {bsz}")
+  bars, stg = S * (asz + bsz), S * (asz + bsz) + 1024      # staging: 1 KB aligned, as TMA's swizzle needs
+  if p.m_fast:      # staging [r][c] with pitch 65: threads walk r (the contiguous output axis), conflict-free
+    put = "stg[r * 65 + c] = d[i]; stg[r * 65 + c + 1] = d[i + 1];"
+    walk = "const int r = tid & 63, c = (tid >> 6) + 2 * e; const float acc = stg[r * 65 + c];"
+  else:             # pitch 72: float2 writes; threads walk c
+    put = "*(float2 *)&stg[r * 72 + c] = make_float2(d[i], d[i + 1]);"
+    walk = "const int c = tid & 63, r = (tid >> 6) + 2 * e; const float acc = stg[r * 72 + c];"
+  return f"""  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  const unsigned FULL = sb + {bars}, EMPTY = FULL + {8 * S};
+  const int gm = {p.M // MT}, gn = {p.N // NT}, nunits = {p.B} * gm * gn * {p.splits}, nk = {p.K // KT};
+  const int wg = threadIdx.x >> 7, tid = threadIdx.x & 127;
+  if (threadIdx.x == 0) {{
+    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, 2); }}
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }}
+  __syncthreads();
+  if (wg == 0) {{                                // producer
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
+    if (tid == 0) {{
+      int it = 0;
+      for (int u = blockIdx.x; u < nunits; u += gridDim.x) {{
+        const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / (gm * gn); int m0, n0;
+        uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
+        for (int kt = vs * nk / {p.splits}; kt < (vs + 1) * nk / {p.splits}; kt++, it++) {{
+          const int s = it % {S};
+          if (it >= {S}) uc_mb_wait(EMPTY + 8 * s, (it / {S} - 1) & 1);
+          const unsigned full = FULL + 8 * s;
+          uc_mb_expect(full, {asz + bsz});
+          {loads(0, "A", ak, MT, "m0")}
+          {loads(1, "B", bk, NT, "n0")}
+        }}
+      }}
+    }}
+    return;
+  }}
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;");
+  float *stg = (float *)(smem + {stg} + (wg - 1) * {64 * 72 * 4});
+  int it = 0;
+  for (int u = blockIdx.x; u < nunits; u += gridDim.x) {{
+    const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / (gm * gn); int m0, n0;
+    uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
+    const int kb = vs * nk / {p.splits}, ke = (vs + 1) * nk / {p.splits};
+    float d[{NT // 2}];
+    #pragma unroll
+    for (int i = 0; i < {NT // 2}; i++) d[i] = 0.0f;
+    for (int kt = kb; kt < ke; kt++, it++) {{
+      const int st = it % {S};
+      uc_mb_wait(FULL + 8 * st, (it / {S}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < {KT // 16}; kk++) {{
+        const uc_u64 da = {da0} + (uc_u64)(kk * {dast} >> 4), db = {db0} + (uc_u64)(kk * {dbst} >> 4);
+        {_wgmma(NT, half, 0 if ak else 1, 0 if bk else 1)}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");
+      if (kt > kb && tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));
+    }}
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    if (tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));
+    const int warp = tid >> 5, g = (tid & 31) >> 2, t = tid & 3;
+{_tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}
+  }}
+{"  if (tid == 0) asm volatile(\"cp.async.bulk.wait_group 0;\" ::: \"memory\");" if p.store_tma else ""}
+"""
+
+
+def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> str:
+  return f"""    #pragma unroll
+    for (int cc = 0; cc < {p.NT // 64}; cc++) {{
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int j = 0; j < 32; j += 2) {{
+        const int i = cc * 32 + j, r = warp * 16 + g + 8 * ((j >> 1) & 1), c = (j >> 2) * 8 + 2 * t;
+        {put}
+      }}
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll 4
+      for (int e = 0; e < 32; e++) {{
+        {walk}
+        const int vm = m0 + (wg - 1) * 64 + r, vn = n0 + cc * 64 + c;
+{_store(em, p, params, "        ")}
+      }}
+    }}"""
+
+
+def _tma_epilogue(em: _Emitter, p: GemmPlan, params) -> str:
+  """Each thread finishes its own accumulators in registers (the epilogue's loads hit L1/L2), rounds them to the
+  output's half type and writes them into a 128-byte-swizzled staging tile, 64 x 64 per box; one thread then
+  issues TMA stores, which drain while the next tile's mainloop runs."""
+  stmts = em.emit(expr_stmts([p.val], params), "          ", set(), True)
+  body = "\n".join(stmts)
+  val = em.ref(p.val)
+  batched = len(em.tmaps[2].dims) == 3
+  store = (f"uc_tma_store3(&tm2, n0 + b * 64, m0 + (wg - 1) * 64, vb, src + b * 8192);" if batched else
+           f"uc_tma_store2(&tm2, n0 + b * 64, m0 + (wg - 1) * 64, src + b * 8192);")
+  return f"""    unsigned char *ost = smem + {p.stages * (p.MT + p.NT) * p.KT * 2 + 1024} + (wg - 1) * {64 * p.NT * 2};
+    if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+    asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+    #pragma unroll
+    for (int i = 0; i < {p.NT // 2}; i += 2) {{
+      const int c = (i >> 2) * 8 + 2 * t, r = warp * 16 + g + 8 * ((i >> 1) & 1);
+      unsigned short hv[2];
+      #pragma unroll
+      for (int h = 0; h < 2; h++) {{
+        const int vm = m0 + (wg - 1) * 64 + r, vn = n0 + c + h;
+        const float acc = d[i + h];
+{body}
+        hv[h] = {val};
+      }}
+      *(unsigned *)(ost + (c >> 6) * 8192 + r * 128 + ((((c & 63) >> 3) ^ (r & 7)) << 4) + (c & 7) * 2) = uc_pack(hv[0], hv[1]);
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+    if (tid == 0) {{
+      const unsigned src = (unsigned)__cvta_generic_to_shared(ost);
+      #pragma unroll
+      for (int b = 0; b < {p.NT // 64}; b++) {store}
+      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+    }}"""
+
+
 def _gemm(em: _Emitter, p: GemmPlan, params) -> str:
   em.bind(vb=p.vb, vm=p.vm, vn=p.vn, vk=p.vk, acc=p.acc)
+  if p.vs is not None:
+    em.bind(vs=p.vs)
+  if p.tma:
+    return _gemm_tma(em, p, params)
   if p.direct is not None:
     return _gemm_pipe(em, p, params)
   ct = "unsigned short" if p.half else "float"
@@ -830,8 +1027,11 @@ def render_launch(launch: Launch) -> str:
     body, tc = _attention(em, k.plan, k.params), True
   else:
     body, tc = "\n".join(em.emit(k.body, "  ", set(), False)) + "\n", False
-  args = ", ".join(f"{_ctype(a.dtype)} *__restrict__ {em.buf[a.id]}" for a in k.params)
-  src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}\nextern "C" __global__ void kernel({args}) {{\n{body}}}\n'
+  args = ", ".join([f"{_ctype(a.dtype)} *__restrict__ {em.buf[a.id]}" for a in k.params] +
+                   [f"const __grid_constant__ uc_tmap tm{i}" for i in range(len(launch.tmaps))])
+  hopper = HOPPER_PREAMBLE if launch.tmaps else ""
+  bounds_ = f" __launch_bounds__({launch.block}, 1)" if launch.tmaps else ""
+  src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}{hopper}\nextern "C" __global__ void{bounds_} kernel({args}) {{\n{body}}}\n'
   if int(os.environ.get("DEBUG", "0")) >= 2:
     print(f"=== DEBUG=2 CUDA {k.name}: grid {launch.grid}, block {launch.block} ===\n{src}", file=sys.stderr)
   return src

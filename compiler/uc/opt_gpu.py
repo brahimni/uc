@@ -49,6 +49,14 @@ class GemmPlan:
   # both operands read straight from half buffers, buf[c0 + cb*vb + cx*vx + ck*vk]: (param id, c0, cb, cx, ck) each.
   # The renderer then copies tiles with cp.async, 16 bytes at a time, two stages deep.
   direct: tuple | None = None
+  # Hopper (sm_90a): TMA copies + wgmma, warp-specialized and persistent; `stages` deep.  m_fast: the output is
+  # contiguous along m (the epilogue walks m with consecutive threads).  Needs `direct`.
+  tma: bool = False
+  stages: int = 0
+  m_fast: bool = False
+  store_tma: bool = False       # half output at c0 + cb*vb + cm*vm + vn: rounded in registers, written by TMA stores
+  splits: int = 1               # split-K: work unit (tile, vs) sums k-steps [vs*nk/splits, (vs+1)*nk/splits)
+  vs: UOp | None = None
 
   @property
   def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K
@@ -87,10 +95,24 @@ class AttentionPlan:
 
 
 @dataclass(frozen=True)
+class TensorMap:
+  """A TMA descriptor over a half buffer, encoded at launch from the buffer's address: dims innermost first, in
+  elements; strides (one per outer dim) in bytes; box: the tile one copy moves; swizzle 3 = 128-byte swizzle."""
+  param: int
+  offset: int
+  dims: tuple
+  strides: tuple
+  box: tuple
+  swizzle: int = 3
+
+
+@dataclass(frozen=True)
 class Launch:
   kernel: Kernel
   grid: int
   block: int
+  smem: int = 0                 # dynamic shared memory, bytes
+  tmaps: tuple = ()             # TensorMaps, passed after the buffers
 
 
 @dataclass(frozen=True)
@@ -361,6 +383,11 @@ def _split(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
 
 
 GEMM_PIPE = os.environ.get("UC_GEMM_PIPE", "1") != "0"
+GEMM_TMA = os.environ.get("UC_GEMM_TMA", "1") != "0"
+GEMM_TMA_STORE = os.environ.get("UC_GEMM_TMA_STORE", "1") != "0"
+GEMM_SPLIT_K = os.environ.get("UC_GEMM_SPLIT_K", "1") != "0"
+TMA_SMEM_MAX = 227 * 1024   # sm_90 opt-in limit per block
+TMA_STAGING = 2 * 64 * 72 * 4  # the epilogue's f32 staging: 64 rows x 64 columns (+8 pad) per consumer warpgroup
 GEMM_PIPE_KT = 32           # two stages of 128 x (32 + 8) halves per operand: 40 KB, under the 48 KB of static shared
 
 
@@ -387,7 +414,91 @@ def _direct_operand(e: UOp, vb: UOp, vx: UOp, vk: UOp) -> tuple | None:
   return (e.src[0].arg[0], c0, cb, cx, ck)
 
 
-def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int) -> GpuProgram | None:
+def tma_smem(MT: int, NT: int, stages: int, store_tma: bool = False) -> int:
+  staging = 2 * 64 * NT * 2 if store_tma else TMA_STAGING
+  return stages * (MT + NT) * 64 * 2 + staging + 1024 + 1024     # tiles, epilogue staging, 1 KB alignment, mbarriers
+
+
+def _tma_maps(d: tuple, X: int, K: int, B: int, XT: int) -> TensorMap:
+  pid, c0, cb, cx, ck = d
+  inner, outer, stride, box = (K, X, cx, (64, XT)) if ck == 1 else (X, K, ck, (64, 64))
+  dims, strides = (inner, outer), (2 * stride,)
+  if B > 1 and cb:
+    dims, strides, box = dims + (B,), strides + (2 * cb,), box + (1,)
+  return TensorMap(pid, c0, dims, strides, box)
+
+
+def _out_map(p: GemmPlan) -> TensorMap | None:
+  """The output as a TMA store target: a half buffer written at c0 + cb*vb + cm*vm + vn, 16-byte aligned rows."""
+  if p.alloc.dtype not in HALVES:
+    return None
+  idx = simplify(p.idx)
+  cm, cn = _linear_coef(idx, p.vm), _linear_coef(idx, p.vn)
+  cb = _linear_coef(idx, p.vb) if p.B > 1 else 0
+  if cn != 1 or cm is None or cb is None or cm % 8 or cb % 8 or cm < p.N:
+    return None
+  rest = [t for t in _flatten_add(idx) if not (free_ranges(t) & {p.vm, p.vn, p.vb})]
+  if any(t.op is not Ops.CONST for t in rest):
+    return None
+  c0 = sum(int(t.arg) for t in rest)
+  if c0 % 8 or c0 < 0:
+    return None
+  dims, strides, box = (p.N, p.M), (2 * cm,), (64, 64)
+  if p.B > 1:
+    if not cb:
+      return None
+    dims, strides, box = dims + (p.B,), strides + (2 * cb,), box + (1,)
+  return TensorMap(p.alloc.id, c0, dims, strides, box, swizzle=3)
+
+
+def _tma_shape(p: GemmPlan, sms: int) -> tuple[int, int]:
+  """(NT, splits) by a model of the time: waves of work units at a per-block rate (128 x 256 tiles run ~10% faster
+  per flop than 128 x 128), plus the split-K partials' trip through memory (written and read once, f32)."""
+  best = None
+  for NT in (256, 128):
+    if p.N % NT:
+      continue
+    tiles = p.B * (p.M // 128) * (p.N // NT)
+    rate = (5.3e12 if NT == 256 else 4.8e12)          # flop/s per block
+    for S in range(1, 17):
+      if S > 1 and (p.K // 64 // S < 4 or not GEMM_SPLIT_K or S * p.B * p.M * p.N >= 2**31):
+        break
+      waves = -(-tiles * S // sms)
+      t = waves * 2 * 128 * NT * (p.K / S) / rate + (S > 1) * (2 * S * p.B * p.M * p.N * 4 / 2.5e12 + 4e-6)
+      if best is None or t < best[0] * 0.97:
+        best = (t, NT, S)
+  return best[1], best[2]
+
+
+def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuProgram:
+  """flat: (vb, vm, vn) as expressions of the nest's output ranges, for split-K's final pass."""
+  NT, S = _tma_shape(p, sms)
+  m_fast = _linear_coef(simplify(p.idx), p.vm) == 1 and _linear_coef(simplify(p.idx), p.vn) != 1
+  p = replace(p, MT=128, NT=NT, KT=64, tma=True, m_fast=m_fast)
+  temps, final = [], []
+  if S > 1:                     # partial sums in tmp[vs, vb, vm, vn]; a map adds them in order and runs the epilogue
+    vs = _range(S, ExecScope.SERIAL)
+    tmp = BufferAlloc(-next(_tmp_ids), S * p.B * p.M * p.N, dtypes.f32, device=n.alloc.device)
+    temps.append(tmp)
+    flat_of = lambda s_, b_, m_, n_: simplify(_add(_mul(_add(_mul(_add(_mul(s_, p.B), b_), p.M), m_), p.N), n_))
+    acc = p.acc
+    p = replace(p, alloc=tmp, idx=flat_of(vs, p.vb, p.vm, p.vn), val=acc, splits=S, vs=vs, m_fast=False)
+    rg = _range(S, ExecScope.SERIAL)
+    ld = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (tmp.id, tmp.size)), flat_of(rg, *flat)))
+    summed = UOp(Ops.ACC, dtypes.f32, (ld, rg), ("add", 0))
+    gemm_acc = _nodes([n.val], Ops.ACC)[0]
+    final = _map(Kernel(k.name, k.params + [tmp], k.body), _Nest(n.outs, n.alloc, n.idx, _subst(n.val, {gemm_acc: summed}))).launches
+    k = Kernel(k.name, k.params + [tmp], k.body)
+  out = _out_map(p) if GEMM_TMA_STORE else None
+  stages = max(s for s in range(2, 9) if tma_smem(128, NT, s, out is not None) <= TMA_SMEM_MAX)
+  p = replace(p, stages=stages, store_tma=out is not None)
+  units = p.B * (p.M // 128) * (p.N // NT) * S
+  maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, 128), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())
+  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), min(units, sms), 384,
+                            tma_smem(128, NT, stages, out is not None), maps)] + final, temps)
+
+
+def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int, sms: int = 1) -> GpuProgram | None:
   """Recognize sum_k x*y where x and y each vary with output ranges the other doesn't."""
   if len(accs) != 1 or n.scatter or n.cond is not None:
     return None
@@ -424,6 +535,10 @@ def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int) -> GpuProgram | 
                MT, NT, KT, hole, n.alloc, _subst(n.idx, m), _subst(n.val, {**m, acc: hole}), direct)
   _verify_stmts(expr_stmts([p.a, p.b, p.idx, p.val], k.params), {q.id: q for q in k.params}, {})
   _verify_stmts([StoreStmt(p.alloc, p.idx, p.val)], {q.id: q for q in k.params}, {})
+  if (GEMM_TMA and arch >= 90 and direct is not None and M % 128 == 0 and N % 128 == 0 and K % 64 == 0
+      and all(d[1] < 2**31 for d in direct)):
+    fl = lambda rs: simplify(_flat_index(tuple(rs), tuple(r.arg[0] for r in rs))) if rs else _c(0)
+    return _gemm_tma(k, n, p, sms, (fl(bs), fl(ms), fl(ns)))
   grid = B * -(-M // p.MT) * -(-N // p.NT)
   block = (p.MT // 64) * (p.NT // 32) * 32 if half else (p.MT // 8) * (p.NT // 8)
   return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), grid, block)], [])
@@ -512,7 +627,7 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
 # ---------------------------------------------------------------------------
 # Choosing
 # ---------------------------------------------------------------------------
-def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
+def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram:
   """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
@@ -540,7 +655,7 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
              and all(_mostly_contiguous(a.src[0], n.outs[-1]) and not _mostly_contiguous(a.src[0], a.src[-1]) for a in accs))
   if columns:
     legal["split"] = lambda: _split(k, n, accs)
-  gemm = match_gemm(k, n, accs, arch)
+  gemm = match_gemm(k, n, accs, arch, sms)
   if gemm is not None:
     legal["gemm"] = lambda: gemm
   if (seed := os.environ.get("UC_OPT_FUZZ")) is not None:

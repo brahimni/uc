@@ -55,6 +55,12 @@ static inline unsigned short uc_f32_to_f16(float f) { _Float16 x = (_Float16)f; 
 static inline void uc_ld(unsigned *r, const unsigned short *p, int n) { uc_self->in0 = p; uc_self->out = r; uc_wait(UC_OP_LDMATRIX, n); }
 static inline void uc_ldmatrix4(unsigned *r, const unsigned short *p) { uc_ld(r, p, 4); }
 static inline void uc_ldmatrix2(unsigned *r, const unsigned short *p) { uc_ld(r, p, 2); }
+static inline void uc_ldmatrix4t(unsigned *r, const unsigned short *p) { uc_ld(r, p, 4 + 8); }   // .trans: arg + 8
+static inline void uc_ldmatrix2t(unsigned *r, const unsigned short *p) { uc_ld(r, p, 2 + 8); }
+// cp.async: copies at once (the pipeline's waits order nothing more on the emulator)
+static inline void uc_cp16(void *s, const void *g) { memcpy(s, g, 16); }
+static inline void uc_cp_commit() {}
+template <int N> static inline void uc_cp_wait() {}
 static inline void uc_mma(int op, float *c, const unsigned *a, const unsigned *b) { uc_self->in0 = a; uc_self->in1 = b; uc_self->out = c; uc_wait(op, 0); }
 static inline void uc_mma_bf16(float *c, const unsigned *a, const unsigned *b) { uc_mma(UC_OP_MMA_BF16, c, a, b); }
 static inline void uc_mma_f16(float *c, const unsigned *a, const unsigned *b) { uc_mma(UC_OP_MMA_F16, c, a, b); }

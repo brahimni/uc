@@ -45,6 +45,9 @@ class GemmPlan:
   half: DType | None                          # tensor cores on this type; None = f32 on the ordinary cores
   MT: int; NT: int; KT: int
   acc: UOp; alloc: BufferAlloc; idx: UOp; val: UOp
+  # both operands read straight from half buffers, buf[c0 + cb*vb + cx*vx + ck*vk]: (param id, c0, cb, cx, ck) each.
+  # The renderer then copies tiles with cp.async, 16 bytes at a time, two stages deep.
+  direct: tuple | None = None
 
   @property
   def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K
@@ -277,6 +280,33 @@ def _two_stage(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
   return GpuProgram(launches, temps)
 
 
+GEMM_PIPE = os.environ.get("UC_GEMM_PIPE", "1") != "0"
+GEMM_PIPE_KT = 32           # two stages of 128 x (32 + 8) halves per operand: 40 KB, under the 48 KB of static shared
+
+
+def _direct_operand(e: UOp, vb: UOp, vx: UOp, vk: UOp) -> tuple | None:
+  """e == buf[c0 + cb*vb + cx*vx + ck*vk], a half buffer contiguous along x or k, with every row of 8 halves 16-byte
+  aligned (allocations are 64-byte aligned): (param id, c0, cb, cx, ck).  Otherwise None."""
+  if e.op is not Ops.LOAD or e.dtype not in HALVES or e.src[0].op is not Ops.PARAM:
+    return None
+  coef, c0 = {vb: 0, vx: 0, vk: 0}, 0
+  for t in _flatten_add(simplify(e.src[1])):
+    if t.op is Ops.CONST:
+      c0 += int(t.arg)
+    elif t in coef:
+      coef[t] += 1
+    elif t.op is Ops.MUL and t.src[0] in coef and t.src[1].op is Ops.CONST:
+      coef[t.src[0]] += int(t.src[1].arg)
+    else:
+      return None
+  cb, cx, ck = coef[vb], coef[vx], coef[vk]
+  if ck != 1 and cx != 1:
+    return None
+  if (cx if ck == 1 else ck) % 8 or cb % 8 or c0 % 8 or min(cb, cx, ck) < 0:
+    return None
+  return (e.src[0].arg[0], c0, cb, cx, ck)
+
+
 def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int) -> GpuProgram | None:
   """Recognize sum_k x*y where x and y each vary with output ranges the other doesn't."""
   if len(accs) != 1 or n.scatter or n.cond is not None:
@@ -305,9 +335,13 @@ def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int) -> GpuProgram | 
   mk = {**m, **_unravel(ks, vk)}
   hole = UOp(Ops.ACC, dtypes.f32, (), ("add", 0))      # the finished sum, bound by the renderer
   a, b = _subst(x, mk), _subst(y, mk)
+  MT, NT, KT, direct = 128 if M > 64 else 64, 128 if N > 64 else 64, 64 if half else 32, None
+  if half is not None and GEMM_PIPE and M % MT == 0 and N % NT == 0 and K % GEMM_PIPE_KT == 0:
+    da, db = _direct_operand(a, vb, vm, vk), _direct_operand(b, vb, vn, vk)
+    if da is not None and db is not None:
+      KT, direct = GEMM_PIPE_KT, (da, db)
   p = GemmPlan(B, M, N, K, vb, vm, vn, vk, a, b, _reads_contiguously(a, vk), _reads_contiguously(b, vk), half,
-               128 if M > 64 else 64, 128 if N > 64 else 64, 64 if half else 32,
-               hole, n.alloc, _subst(n.idx, m), _subst(n.val, {**m, acc: hole}))
+               MT, NT, KT, hole, n.alloc, _subst(n.idx, m), _subst(n.val, {**m, acc: hole}), direct)
   _verify_stmts(expr_stmts([p.a, p.b, p.idx, p.val], k.params), {q.id: q for q in k.params}, {})
   _verify_stmts([StoreStmt(p.alloc, p.idx, p.val)], {q.id: q for q in k.params}, {})
   grid = B * -(-M // p.MT) * -(-N // p.NT)

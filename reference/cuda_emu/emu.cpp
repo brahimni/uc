@@ -139,14 +139,21 @@ static const char *warp_op(uc_thread *w) {
     for (int l = 0; l < 32; l++) w[l].val = v[l];
   } else if (op == UC_OP_LDMATRIX) {
     // PTX ISA, ldmatrix .m8n8.xN.b16: lanes 8i..8i+7 point at the rows of tile i; a group of four lanes receives a row
+    // .trans (arg + 8): the same tiles, transposed: a group of four lanes receives a column
+    const bool trans = arg & 8;
+    const int n = arg & 7;
     unsigned short tile[4][8][8];
-    for (int i = 0; i < arg; i++)
+    for (int i = 0; i < n; i++)
       for (int r = 0; r < 8; r++) {
         if ((uintptr_t)w[8 * i + r].in0 % 16) return "ldmatrix row address is not 16-byte aligned";
         memcpy(tile[i][r], w[8 * i + r].in0, 16);
       }
     for (int l = 0; l < 32; l++)
-      for (int i = 0; i < arg; i++) memcpy((unsigned *)w[l].out + i, &tile[i][l / 4][l % 4 * 2], 4);
+      for (int i = 0; i < n; i++) {
+        unsigned short pair[2] = {tile[i][l / 4][l % 4 * 2], tile[i][l / 4][l % 4 * 2 + 1]};
+        if (trans) { pair[0] = tile[i][l % 4 * 2][l / 4]; pair[1] = tile[i][l % 4 * 2 + 1][l / 4]; }
+        memcpy((unsigned *)w[l].out + i, pair, 4);
+      }
   } else {
     // PTX ISA, "Matrix Fragments for mma.m16n8k16 with floating point type" (Figures 82, 84, 86)
     float A[16][16], B[16][8], C[16][8];

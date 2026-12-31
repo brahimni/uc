@@ -104,11 +104,29 @@ UC_FN void uc_ldmatrix2(unsigned *r, const unsigned short *p) {
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])); }
 UC_MMA(uc_mma_bf16, "bf16")
 UC_MMA(uc_mma_f16, "f16")
+// .trans: each lane receives a column pair of the 8x8 tile instead of a row pair (tiles stored [k][x])
+UC_FN void uc_ldmatrix4t(unsigned *r, const unsigned short *p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(uc_smem(p)) : "memory");
+}
+UC_FN void uc_ldmatrix2t(unsigned *r, const unsigned short *p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
+               : "=r"(r[0]), "=r"(r[1]) : "r"(uc_smem(p)) : "memory");
+}
+// cp.async: 16 bytes global -> shared without passing through registers (sm_80+); .cg caches in L2 only
+UC_FN void uc_cp16(void *s, const void *g) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(uc_smem(s)), "l"(g) : "memory");
+}
+UC_FN void uc_cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N> UC_FN void uc_cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
 #endif
 UC_FN unsigned uc_pack(unsigned short lo, unsigned short hi) { return (unsigned)lo | ((unsigned)hi << 16); }
 // A tiles are [row][k], B tiles [col][k]: both load along k
 UC_FN void uc_load_a(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix4(r, s + ((lane & 7) + (lane & 8)) * pitch + (lane >> 4) * 8); }
 UC_FN void uc_load_b(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix2(r, s + (lane & 7) * pitch + (lane & 8)); }
+// the same fragments from tiles stored [k][row] / [k][col]: lanes point at k rows, and .trans hands out columns
+UC_FN void uc_load_at(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix4t(r, s + ((lane & 7) + ((lane >> 4) << 3)) * pitch + (lane & 8)); }
+UC_FN void uc_load_bt(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix2t(r, s + ((lane & 7) + (lane & 8)) * pitch); }
 """
 
 _WRAP = {Ops.ADD: "uc_iadd", Ops.SUB: "uc_isub", Ops.MUL: "uc_imul"}
@@ -237,8 +255,94 @@ def _store(em: _Emitter, p, params, ind: str) -> str:
   return "\n".join(em.emit(expr_stmts([p.idx, p.val], params) + [StoreStmt(p.alloc, p.idx, p.val)], ind, set(), True))
 
 
+def _gemm_pipe(em: _Emitter, p: GemmPlan, params) -> str:
+  """Tensor-core GEMM whose operands are half buffers read with affine strides (GemmPlan.direct): tiles are copied
+  with cp.async, 16 bytes per instruction, into two stages, so the copy of step k+1 overlaps the mma of step k.
+  An operand contiguous along k is stored [x][k] and read with ldmatrix; one contiguous along m or n is stored
+  [k][x] and read with ldmatrix.trans, which yields the same fragments: no transpose through registers."""
+  KT, nk, wn = p.KT, p.K // p.KT, p.NT // 32
+
+  def side(d, name, X0, XT):
+    pid, c0, cb, cx, ck = d
+    kfast = ck == 1
+    pitch = KT + 8 if kfast else XT + 8
+    size = XT * pitch if kfast else KT * pitch
+    buf = em.buf[pid]
+    base = f"(const unsigned short *){buf} + {c0}ll + {cb}ll * vb + {cx}ll * {X0}"
+    if kfast:                                    # XT rows of KT halves: KT / 8 chunks per row
+      per = KT // 8
+      copy = f"""    for (int c = threadIdx.x; c < {XT * per}; c += {em.block}) {{
+      const int r = c / {per}, q = c % {per} * 8;
+      uc_cp16(S{name}[ST] + r * {pitch} + q, g{name} + {cx}ll * r + (K0) + q);
+    }}"""
+    else:                                        # KT rows of XT halves
+      per = XT // 8
+      copy = f"""    for (int c = threadIdx.x; c < {KT * per}; c += {em.block}) {{
+      const int r = c / {per}, q = c % {per} * 8;
+      uc_cp16(S{name}[ST] + r * {pitch} + q, g{name} + {ck}ll * ((K0) + r) + q);
+    }}"""
+    return kfast, pitch, size, f"  const unsigned short *g{name} = {base};", copy
+
+  ak, ap, asz, abase, acopy = side(p.direct[0], "A", "m0", p.MT)
+  bk, bp, bsz, bbase, bcopy = side(p.direct[1], "B", "n0", p.NT)
+  issue = lambda st, k0: (acopy + "\n" + bcopy).replace("ST", st).replace("K0", k0)
+  la = (f"uc_load_a(a[i], SA[st] + (wm + i * 16) * {ap} + kk, {ap}, lane)" if ak else
+        f"uc_load_at(a[i], SA[st] + kk * {ap} + wm + i * 16, {ap}, lane)")
+  lb = (f"uc_load_b(b[j], SB[st] + (wnn + j * 8) * {bp} + kk, {bp}, lane)" if bk else
+        f"uc_load_bt(b[j], SB[st] + kk * {bp} + wnn + j * 8, {bp}, lane)")
+  return f"""  __shared__ __align__(16) unsigned short SA[2][{asz}], SB[2][{bsz}];
+  const int gm = {p.M // p.MT}, gn = {p.N // p.NT}, blk = blockIdx.x;
+  const int vb = blk / (gm * gn), m0 = blk / gn % gm * {p.MT}, n0 = blk % gn * {p.NT};
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int wm = warp / {wn} * 64, wnn = warp % {wn} * 32;
+{abase}
+{bbase}
+  float c[4][4][4];
+  #pragma unroll
+  for (int i = 0; i < 64; i++) c[i >> 4][(i >> 2) & 3][i & 3] = 0.0f;
+{issue("0", "0")}
+  uc_cp_commit();
+  for (int kt = 0; kt < {nk}; kt++) {{
+    const int st = kt & 1;
+    if (kt + 1 < {nk}) {{
+{issue("st ^ 1", f"(kt + 1) * {KT}")}
+      uc_cp_commit();
+      uc_cp_wait<1>();
+    }} else {{
+      uc_cp_wait<0>();
+    }}
+    __syncthreads();
+    #pragma unroll
+    for (int kk = 0; kk < {KT}; kk += 16) {{
+      unsigned a[4][4], b[4][2];
+      #pragma unroll
+      for (int i = 0; i < 4; i++) {la};
+      #pragma unroll
+      for (int j = 0; j < 4; j++) {lb};
+      #pragma unroll
+      for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) uc_mma_{p.half}(c[i][j], a[i], b[j]);
+    }}
+    __syncthreads();
+  }}
+  #pragma unroll
+  for (int i = 0; i < 4; i++)
+    #pragma unroll
+    for (int j = 0; j < 4; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) {{
+        const int vm = m0 + wm + i * 16 + g + 8 * (r >> 1), vn = n0 + wnn + j * 8 + 2 * t + (r & 1);
+        const float acc = c[i][j][r];
+{_store(em, p, params, "        ")}
+      }}
+"""
+
+
 def _gemm(em: _Emitter, p: GemmPlan, params) -> str:
   em.bind(vb=p.vb, vm=p.vm, vn=p.vn, vk=p.vk, acc=p.acc)
+  if p.direct is not None:
+    return _gemm_pipe(em, p, params)
   ct = "unsigned short" if p.half else "float"
   pad = 8 if p.half else 0                       # tiles are [x][k]; 64 halves is exactly one row of the 32 banks: skew it
   tc = p.half is not None

@@ -1,5 +1,6 @@
 """Week 6: Optimizers (`SGD`, `AdamW`) matching PyTorch semantics."""
 from __future__ import annotations
+import numpy as np
 from uc.schedule import realize_uops
 from uc.tensor import Tensor
 
@@ -95,3 +96,64 @@ class AdamW(_Optimizer):
           self.m[i].assign(Tensor._from_buf(res[m._uop], p.shape, p.device))
           self.v[i].assign(Tensor._from_buf(res[v._uop], p.shape, p.device))
           p.assign(Tensor._from_buf(res[p_upd._uop], p.shape, p.device))
+
+
+class FusedStep:
+  """Gradient clipping plus AdamW for every parameter of `opts`, as one @jit function: one schedule, replayed.
+
+  `AdamW.step` schedules one update per parameter on the host, and clipping by norm reads the norm back to the
+  host first.  Here the step-dependent scalars (lr, the bias corrections) go in as a tensor argument, so every step
+  traces the same graph; the clip coefficient min(1, max_norm / (norm + 1e-6)) stays on the device, like
+  torch.nn.utils.clip_grad_norm_.  Returns the gradient norm (a lazy Tensor: read it only when you log it).
+
+    step = FusedStep([AdamW(decay), AdamW(no_decay, weight_decay=0)], max_norm=1.0)
+    norm = step(grads)          # grads in the order of opts' params; updates params, m and v
+  """
+
+  def __init__(self, opts: list[AdamW], max_norm: float | None = None):
+    from uc.jit import jit
+    self.opts = list(opts)
+    self.max_norm = max_norm
+    self.params = [p for o in self.opts for p in o.params]
+    self._fn = jit(self._update)
+
+  def _update(self, hp: Tensor, *grads: Tensor):
+    with Tensor.no_grad():
+      gs = list(grads)
+      sq = None
+      for g in gs:
+        s = (g * g).sum()
+        sq = s if sq is None else sq + s
+      norm = sq.sqrt()
+      if self.max_norm is not None:
+        coef = (self.max_norm / (norm + 1e-6)).minimum(1.0)
+        gs = [g * coef for g in gs]
+      outs, k = [], 0
+      for oi, o in enumerate(self.opts):
+        lr, bc1, bc2 = (hp[3 * oi + j] for j in range(3))
+        for i, p in enumerate(o.params):
+          g = gs[k]
+          k += 1
+          m = o.b1 * o.m[i] + (1.0 - o.b1) * g
+          v = o.b2 * o.v[i] + (1.0 - o.b2) * (g * g)
+          p_upd = p * (1.0 - lr * o.weight_decay) - lr * (m / bc1) / ((v / bc2).sqrt() + o.eps)
+          outs += [m, v, p_upd]
+      res = realize_uops([norm._uop] + [t._uop for t in outs], device=norm.device)
+      wrap = lambda t: Tensor._from_buf(res[t._uop], t.shape, t.device)
+      return wrap(norm), [wrap(t) for t in outs]
+
+  def __call__(self, grads: list[Tensor]) -> Tensor:
+    if len(grads) != len(self.params):
+      raise ValueError(f"FusedStep: {len(grads)} gradients for {len(self.params)} parameters")
+    hp = []
+    for o in self.opts:
+      o.t += 1
+      hp += [o.lr, 1.0 - o.b1 ** o.t, 1.0 - o.b2 ** o.t]
+    dev = self.params[0].device
+    norm, outs = self._fn(Tensor(np.array(hp, np.float32), device=dev), *grads)
+    k = 0
+    for o in self.opts:
+      for i, p in enumerate(o.params):
+        o.m[i].assign(outs[k]); o.v[i].assign(outs[k + 1]); p.assign(outs[k + 2])
+        k += 3
+    return norm

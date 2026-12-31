@@ -419,22 +419,38 @@ def _scatter(k: Kernel, n: _Nest) -> GpuProgram:
   return GpuProgram(launches, [tmp])
 
 
+ROW_VEC = int(os.environ.get("UC_ROW_VEC", "4"))      # lanes per thread in `row` loops (0: scalar)
+
+
 def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgram:
+  """One block per row.  Its output columns and each reduction become one flat loop shared out among the block's
+  threads -- with ROW_VEC lanes per thread (ExecScope.SIMD, as in `map`) when every loop's length allows, so the
+  renderer reads a row's contiguous operands as 16-byte (f32) or 8-byte (half) vectors."""
   rows = [r for r in n.outs if r in row or r.arg[0] == 1]
   inner = [r for r in n.outs if r not in rows]
   grid = _bound(rows)
   rb, outs = _range(grid, ExecScope.BLOCK_X), []
   m = _unravel(rows, rb)
   outs.append(rb)
+  lens = ([_bound(inner)] if inner else []) + [_bound(a.src[1:]) for a in accs]
+  V = ROW_VEC if ROW_VEC > 1 and all(x % ROW_VEC == 0 and x >= 32 * ROW_VEC for x in lens) else 1
+
+  def flat_loop(ranges) -> tuple[tuple[UOp, ...], UOp]:
+    if V == 1:
+      rt = _range(_bound(ranges), ExecScope.THREAD_X)
+      return (rt,), rt
+    rt, rv = _range(_bound(ranges) // V, ExecScope.THREAD_X), _range(V, ExecScope.SIMD)
+    return (rt, rv), _add(_mul(rt, V), rv)
   if inner:
-    outs.append(_range(_bound(inner), ExecScope.THREAD_X))
-    m.update(_unravel(inner, outs[-1]))
+    loop, flat = flat_loop(inner)
+    outs += loop
+    m.update(_unravel(inner, flat))
   acc_ranges = {}
   for a in accs:                 # each reduction becomes one flat loop, shared out among the block's threads
-    acc_ranges[a] = (_range(_bound(a.src[1:]), ExecScope.THREAD_X),)
-    m.update(_unravel(a.src[1:], acc_ranges[a][0]))
+    acc_ranges[a], flat = flat_loop(a.src[1:])
+    m.update(_unravel(a.src[1:], flat))
   mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges))
-  block = _threads(max([_bound(inner)] + [_bound(a.src[1:]) for a in accs]))
+  block = _threads(max(lens) // V)
   return GpuProgram([Launch(_build(k.name, k.params, outs, mapped), grid, block)], [])
 
 

@@ -310,21 +310,22 @@ class _Emitter:
     return out
 
   def simd(self, st: LoopStmt, ind: str, declared: set[UOp], in_thread: bool) -> list[str]:
-    """A loop over V vector lanes (opt_gpu._map_vec).  A load or store of the loop's body at rest + lane, rest a
-    multiple of V, becomes 16-byte vector accesses into a register array outside the loop -- loads before it,
-    stores after it -- and the unrolled loop reads and writes the array's elements.  Other accesses stay scalar."""
+    """A loop over V vector lanes (opt_gpu._map_vec, _row).  A load or store of the loop's body at rest + lane, rest
+    a multiple of V, becomes 16- or 8-byte vector accesses into a register array outside the loop -- loads before
+    it, stores after it -- and the unrolled loop reads and writes the array's elements.  Other accesses stay scalar."""
     V, r = st.bound, self.name(st.range_uop)
     pre, post, inner, body = [], [], {}, []
     for x in st.body:
       rest = vec_rest(x.idx, st.range_uop, V) if isinstance(x, (LoadStmt, StoreStmt)) else None
       dt = x.alloc.dtype if rest is not None else None
-      if rest is None or (V * dt.itemsize) % 16 or (isinstance(x, LoadStmt) and x.out in declared):
+      nbytes = min(16, V * dt.itemsize) if dt is not None else 0
+      if rest is None or nbytes not in (8, 16) or (V * dt.itemsize) % nbytes or (isinstance(x, LoadStmt) and x.out in declared):
         body.append(x)
         continue
       pre += self.emit(expr_stmts([rest], self.params), ind, declared, in_thread)
-      arr, ct, step = f"uc_vec{next(self.ctr)}", _ctype(dt), 16 // dt.itemsize
+      arr, ct, step, vt = f"uc_vec{next(self.ctr)}", _ctype(dt), nbytes // dt.itemsize, "uint4" if nbytes == 16 else "uint2"
       pre.append(f"{ind}__align__(16) {ct} {arr}[{V}];")
-      chunks = [(f"*(uint4 *)&{arr}[{c}]", f"*(uint4 *)&{self.buf[x.alloc.id]}[{self.ref(rest)} + {c}]") for c in range(0, V, step)]
+      chunks = [(f"*({vt} *)&{arr}[{c}]", f"*({vt} *)&{self.buf[x.alloc.id]}[{self.ref(rest)} + {c}]") for c in range(0, V, step)]
       if isinstance(x, LoadStmt):
         pre += [f"{ind}{a} = {b};" for a, b in chunks]
         inner[id(x)] = f"const {_ctype(x.out.dtype)} {self.name(x.out)} = {arr}[{r}];"

@@ -31,7 +31,7 @@ def test_map_covers_every_element_once(monkeypatch, n):
 
 def test_mapping_choices(monkeypatch):
   shape = lambda make: [(l.grid, l.block) for l in gpu_launches(monkeypatch, make)]
-  assert shape(lambda: cpu(f32(50, 300)).sum(axis=1)) == [(50, 256)]                  # one block per row
+  assert shape(lambda: cpu(f32(50, 300)).sum(axis=1)) == [(50, 96)]                   # one block per row: 75 x 4 lanes
   assert len(shape(lambda: cpu(f32(1 << 16)).sum())) == 2                             # two stages
   assert len(shape(lambda: cpu(f32(100)).sum())) == 1
   assert shape(lambda: cpu(f32(200, 64)) @ cpu(f32(64, 300))) == [(2 * 3, 256)]    # 128x128 tiles

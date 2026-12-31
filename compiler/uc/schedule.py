@@ -225,14 +225,15 @@ RECOMPUTE_MAX = int(os.environ.get("UC_RECOMPUTE_MAX", "24"))   # fused ALU ops 
 _FREE = (Ops.RESHAPE, Ops.PERMUTE, Ops.EXPAND, Ops.SHRINK, Ops.FLIP, Ops.PAD, Ops.CAST, Ops.CONTIGUOUS, Ops.DETACH)
 
 
-def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_of: dict, mat_nodes: set[UOp]) -> None:
+def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_of: dict, mat_nodes: set[UOp],
+                                     gpu: bool = False) -> None:
   """Fusing an elementwise value into its consumers is free only if it is computed once.  It is recomputed once per
   consumer, and inside a reduction once per reduction step of every output (a GEMM operand: once per output tile).
   In a whole training step (one @jit graph) the residual stream x + a1 + m1 + a2 + ... then costs every layer again
   in every later layer.  So: give an elementwise value its own buffer when its fused cost (ALU ops down to the
   nearest buffer, counting shared subexpressions each time they are recomputed) exceeds RECOMPUTE_MAX and it is
   read more than once or by a reduction.  Movement ops cost nothing.  UC_RECOMPUTE_MAX=0 turns this off."""
-  if RECOMPUTE_MAX <= 0:
+  if RECOMPUTE_MAX <= 0 and not gpu:
     return
   order: list[UOp] = []
   seen: set[UOp] = set()
@@ -257,17 +258,50 @@ def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_
   biggest_in: dict[UOp, int] = {}       # largest buffer the fused value reads: a buffer bigger than that is a broadcast
   numel = lambda u: math.prod(shape_of(u))
   for u in order:
+    if gpu and u.op is Ops.REDUCE and u.arg[0] == "add":      # its operands come earlier in `order`: costs are known
+      _materialize_gemm_operands(u, cost, mat_nodes)
     if u in mat_nodes or u.op is Ops.TENSOR or not u.src:
       cost[u], biggest_in[u] = 0, numel(u) if u.dtype is not None else 0
       continue
     own = 1 if (u.op in ALU1_OPS or u.op in ALU2_OPS or u.op is Ops.WHERE) else 0
     c = own + sum(cost.get(s, 0) for s in u.src)
     big = max((biggest_in.get(s, 0) for s in u.src), default=0)
-    if (own and c > RECOMPUTE_MAX and numel(u) <= big
+    if (own and RECOMPUTE_MAX > 0 and c > RECOMPUTE_MAX and numel(u) <= big
         and (len(set(users_of.get(u, ()))) > 1 or reaches_reduce(u))):
       mat_nodes.add(u)
       c, big = 0, numel(u)
     cost[u], biggest_in[u] = c, big
+
+
+GEMM_OPERAND_OPS = int(os.environ.get("UC_GEMM_OPERAND_OPS", "2"))   # fused ALU ops a reused GEMM operand may cost
+GEMM_OPERAND_REUSE = 256
+
+
+def _materialize_gemm_operands(r: UOp, cost: dict[UOp, int], mat_nodes: set[UOp]) -> None:
+  """A GEMM tile loads each element of A once per output tile along N (and B once per tile along M): an operand
+  computed inline is recomputed N / 128 times.  GPT-2's lm_head recomputed the final layernorm 393 times.  Store an
+  operand that costs GEMM_OPERAND_OPS or more ALU ops and is reused GEMM_OPERAND_REUSE or more times; store it in
+  its own (half) type, so the GEMM reads bf16 straight into the tensor cores."""
+  x = r.src[0]
+  while x.op in (Ops.RESHAPE, Ops.PERMUTE):
+    x = x.src[0]
+  if x.op is not Ops.MUL or GEMM_OPERAND_OPS <= 0:
+    return
+  def root(u: UOp) -> UOp:          # below the broadcast and legalize's f32 widening of a half value
+    while True:
+      if u.op in (Ops.RESHAPE, Ops.PERMUTE, Ops.EXPAND, Ops.SHRINK, Ops.FLIP, Ops.PAD, Ops.CONTIGUOUS, Ops.DETACH):
+        u = u.src[0]
+      elif u.op is Ops.CAST and u.dtype == dtypes.f32 and u.src[0].dtype in (dtypes.bf16, dtypes.f16):
+        u = u.src[0]
+      else:
+        return u
+  big = math.prod(shape_of(x))
+  for side in x.src:
+    o = root(side)
+    if o in mat_nodes or o.op is Ops.TENSOR or not o.src:
+      continue
+    if cost.get(o, 0) >= GEMM_OPERAND_OPS and big // max(1, math.prod(shape_of(o))) >= GEMM_OPERAND_REUSE:
+      mat_nodes.add(o)
 
 
 def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]:
@@ -365,7 +399,7 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     elif n.op is Ops.REDUCE and len(n.arg[1]) > 0 and _needs_mat_reduce(n):
       mat_nodes.add(n)
 
-  _materialize_expensive_pointwise(targets, nodes, users_of, mat_nodes)
+  _materialize_expensive_pointwise(targets, nodes, users_of, mat_nodes, gpu)
 
   if gpu and os.environ.get("UC_OPT") != "0":
     for n in nodes:                         # placeholders: the rule only looks at loop structure

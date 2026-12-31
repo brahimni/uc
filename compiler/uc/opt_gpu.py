@@ -249,11 +249,14 @@ def _mostly_contiguous(e: UOp, r: UOp, samples: int = 32) -> bool:
   return hits * 4 >= samples * 3
 
 
-def _contiguous_loads(e: UOp, r: UOp, samples: int = 16) -> int:
+def _contiguous_loads(e: UOp, r: UOp, samples: int = 16, among: UOp | None = None) -> int:
   """Over random points, how many (point, load) pairs step by exactly 1 element when range r does.  Counted per
-  point, so a concatenation (one live piece per point) scores one per point, like a plain load."""
+  point, so a concatenation (one live piece per point) scores one per point, like a plain load.  With `among`,
+  only loads whose index varies with that range count."""
   rng, bound = random.Random(0), r.arg[0]
   loads = [ld.src[1] for ld in _nodes([e], Ops.LOAD)]
+  if among is not None:
+    loads = [i for i in loads if among in free_ranges(i)]
   rs = sorted({x for idx in loads for x in idx.toposort() if x.op is Ops.RANGE}, key=lambda u: u._id)
   if bound < 2 or r not in rs:
     return 0
@@ -354,6 +357,25 @@ def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgra
   mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges))
   block = _threads(max([_bound(inner)] + [_bound(a.src[1:]) for a in accs]))
   return GpuProgram([Launch(_build(k.name, k.params, outs, mapped), grid, block)], [])
+
+
+WARP_ROWS = 8                  # rows per block in `warp_row`: one warp each, 256 threads
+WARP_ROW_MAX_RED = int(os.environ.get("UC_WARP_ROW_MAX_RED", "256"))
+
+
+def _warp_row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgram:
+  """Short row reductions over many rows (attention's delta = rowsum(dO * O): 196608 rows of 64): one warp per row,
+  8 rows per block, reduced with shuffles alone.  `row` gave each row a whole block of 64 threads, with a block-wide
+  reduction and a block launch per 64 elements."""
+  grid = _bound(n.outs) // WARP_ROWS
+  rb, rw = _range(grid, ExecScope.BLOCK_X), _range(WARP_ROWS, ExecScope.THREAD_Y)
+  m = _unravel(list(n.outs), simplify(_add(_mul(rb, WARP_ROWS), rw)))
+  acc_ranges = {}
+  for a in accs:
+    acc_ranges[a] = (_range(_bound(a.src[1:]), ExecScope.WARP),)
+    m.update(_unravel(a.src[1:], acc_ranges[a][0]))
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges))
+  return GpuProgram([Launch(_build(k.name, k.params, [rb, rw], mapped), grid, WARP_ROWS * 32)], [])
 
 
 def _two_stage(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
@@ -701,11 +723,17 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   # column sums: reductions that read along the fastest output axis, too few outputs to fill the GPU
   columns = (not nested and outs > 1 and red >= SPLIT_MIN_RED and outs < SPLIT_TARGET_BLOCKS * BLOCK
              and all(_mostly_contiguous(a.src[0], n.outs[-1]) for a in accs)
-             # more loads walk the columns than the rows: a layernorm-weight gradient that also reads per-row
-             # statistics (mean, rstd: contiguous along the rows) is still a column sum
-             and all(_contiguous_loads(a.src[0], n.outs[-1]) > _contiguous_loads(a.src[0], a.src[-1]) for a in accs))
+             # of the loads that vary with the column, more walk the columns than the rows: a layernorm-weight
+             # gradient also reads per-row statistics (mean, rstd), contiguous along the rows but the same for every
+             # column (a cached broadcast), so they do not count
+             and all(_contiguous_loads(a.src[0], n.outs[-1], among=n.outs[-1])
+                     > _contiguous_loads(a.src[0], a.src[-1], among=n.outs[-1]) for a in accs))
   if columns:
     legal["split"] = lambda: _split(k, n, accs)
+  warp_row = (row is not None and _bound(row) == outs and not nested and outs % WARP_ROWS == 0
+              and outs >= SPLIT_TARGET_BLOCKS * WARP_ROWS and red <= WARP_ROW_MAX_RED)
+  if warp_row:
+    legal["warp_row"] = lambda: _warp_row(k, n, row, accs)
   gemm = match_gemm(k, n, accs, arch, sms)
   if gemm is not None:
     legal["gemm"] = lambda: gemm
@@ -727,6 +755,8 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
     return replace(_row(k, n, row, accs), kind="row")
   last = [a.src[-1] for a in accs]
   along = red >= 64 and any(_reads_contiguously(a.src[0], r) for a, r in zip(accs, last))
+  if along and warp_row:
+    return replace(_warp_row(k, n, row, accs), kind="warp_row")
   if along or (outs < 2048 and red >= 64):
     return replace(_row(k, n, row, accs), kind="row")
   return replace(_map(k, n), kind="map+reduce")

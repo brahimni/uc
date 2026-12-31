@@ -35,6 +35,9 @@ def test_which_reductions_split(monkeypatch):
   assert kinds(monkeypatch, lambda: hs.permute(0, 2, 1, 3).reshape(4, 256, 192).cast(dtypes.f32).sum(axis=(0, 1))) == ["split"]
   st, g = Tensor(f32(8, 256, 1)).realize(), Tensor(f32(8, 256, 192)).realize()               # per-row statistics:
   assert kinds(monkeypatch, lambda: ((x - st) * g).sum(axis=(0, 1))) == ["split"]             # contiguous along rows,
+  mu, var = Tensor(f32(8, 256, 1)).realize(), Tensor(f32(8, 256, 1)).realize()               # two of them tie with x, g:
+  assert kinds(monkeypatch, lambda: (h(8, 256, 192).cast(dtypes.f32) * ((x - mu / 768) * (var / 768 + 1e-5).rsqrt()))
+               .sum(axis=(0, 1))) == ["split"]                                               # only column-varying loads count
   assert kinds(monkeypatch, lambda: x.sum(axis=-1)) == ["row"]                               # but outvoted by x and g
   assert kinds(monkeypatch, lambda: Tensor(f32(8, 40)).sum(axis=0)) != ["split"]             # too short to be worth it
 
@@ -64,3 +67,21 @@ def test_split_head_split_layout():
   hs = f32(4, 3, 512, 64)
   got = Tensor(hs, device="CUDA").permute(0, 2, 1, 3).reshape(4, 512, 192).sum(axis=(0, 1)).numpy()
   close(got, hs.transpose(0, 2, 1, 3).reshape(4, 512, 192).astype(np.float64).sum(axis=(0, 1)), atol=1e-3, rtol=1e-4)
+
+
+def test_short_rows_take_a_warp_each(monkeypatch):
+  """Many short rows (attention's delta = rowsum(dO * O)): one warp per row, 8 rows per block."""
+  do, o = Tensor(f32(65536, 64)).cast(dtypes.bf16).realize(), Tensor(f32(65536, 64)).realize()
+  assert kinds(monkeypatch, lambda: (do.cast(dtypes.f32) * o).sum(axis=-1)) == ["warp_row"]
+  assert kinds(monkeypatch, lambda: Tensor(f32(65536, 768)).sum(axis=-1)) == ["row"]          # long rows: a block each
+  assert kinds(monkeypatch, lambda: Tensor(f32(512, 64)).sum(axis=-1)) == ["row"]             # too few rows to fill the GPU
+
+
+@needs_cuda
+@pytest.mark.parametrize("rows,width", [(65536, 64), (8192, 200), (16384, 33)])
+def test_warp_row_values(rows, width):
+  x, y = f32(rows, width), f32(rows, width)
+  got = (Tensor(x, device="CUDA") * Tensor(y, device="CUDA")).sum(axis=-1).numpy()
+  close(got, (x.astype(np.float64) * y).sum(axis=-1), atol=1e-4, rtol=1e-5)
+  m = Tensor(x, device="CUDA").max(axis=-1).numpy()
+  np.testing.assert_array_equal(m, x.max(axis=-1))

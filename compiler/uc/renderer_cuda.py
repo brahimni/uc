@@ -63,6 +63,12 @@ struct uc_mul { template <class T> UC_FN T f(T a, T b) { return (T)(a * b); } UC
 struct uc_max { template <class T> UC_FN T f(T a, T b) { return a >= b ? a : b; } UC_FN float f(float a, float b) { return uc_fmaxf(a, b); } };
 struct uc_min { template <class T> UC_FN T f(T a, T b) { return a <= b ? a : b; } UC_FN float f(float a, float b) { return uc_fminf(a, b); } };
 
+// Reduce v over one warp; every lane gets the result.
+template <class Op, class T> static __device__ T uc_warp_reduce(T v) {
+  for (int o = 16; o; o >>= 1) v = Op::f(v, uc_shfl(v, o));
+  return v;
+}
+
 // Reduce v over the whole block; every thread gets the result.  5 shuffles, warp results through shared memory, 5 more.
 template <class Op, class T> static __device__ T uc_block_reduce(T v, T identity) {
   __shared__ T s[32];
@@ -194,6 +200,7 @@ class _Emitter:
 
   def __init__(self, launch: Launch):
     self.block = launch.block
+    self.warp_rows = False        # inside a warp_row kernel: one lane per warp writes its row
     self.tmaps = launch.tmaps
     self.buf = {a.id: f"b{i}" for i, a in enumerate(launch.kernel.params)}
     self.names: dict[UOp, str] = {}
@@ -236,7 +243,8 @@ class _Emitter:
         rhs = f"{self.buf[st.alloc.id]}[{self.ref(st.idx)}]" if isinstance(st, LoadStmt) else self.expr(st.out)
         out.append(f"{ind}const {_ctype(st.out.dtype)} {self.name(st.out)} = {rhs};")
       elif isinstance(st, StoreStmt):
-        once = "" if in_thread or self.block == 1 else "if (threadIdx.x == 0) "    # one thread writes for the block
+        once = ("" if in_thread or self.block == 1 else
+                "if ((threadIdx.x & 31) == 0) " if self.warp_rows else "if (threadIdx.x == 0) ")  # one writes per row
         out.append(f"{ind}{once}{self.buf[st.alloc.id]}[{self.ref(st.idx)}] = {self.ref(st.val)};")
       elif isinstance(st, ScatterAddStmt):
         out.append(f"{ind}uc_atomic_add(&{self.buf[st.alloc.id]}[{self.ref(st.idx)}], {self.ref(st.val)});")
@@ -250,6 +258,8 @@ class _Emitter:
         out += self.emit(st.body, ind, declared, in_thread)
         if any(isinstance(s, LoopStmt) and s.scope is ExecScope.THREAD_X for s in st.body):
           out.append(f"{ind}{nm} = uc_block_reduce<uc_{st.out.arg[0]}>({nm}, ({_ctype(st.out.dtype)}){self.ref(st.init)});")
+        elif any(isinstance(s, LoopStmt) and s.scope is ExecScope.WARP for s in st.body):
+          out.append(f"{ind}{nm} = uc_warp_reduce<uc_{st.out.arg[0]}>({nm});")
       elif isinstance(st, AccumStmt):
         nm, v = self.name(st.acc), self.ref(st.val)
         wrap = {"add": "uc_iadd", "mul": "uc_imul"}.get(st.rop) if st.acc.dtype == dtypes.i32 else None
@@ -259,6 +269,15 @@ class _Emitter:
         if st.scope is ExecScope.BLOCK_X:
           out.append(f"{ind}const int {r} = blockIdx.x;")
           out += self.emit(st.body, ind, declared, in_thread)
+          continue
+        if st.scope is ExecScope.THREAD_Y:            # warp_row: this warp's row within the block
+          self.warp_rows = True
+          out.append(f"{ind}const int {r} = threadIdx.x >> 5;")
+          out += self.emit(st.body, ind, declared, in_thread)
+          continue
+        if st.scope is ExecScope.WARP:
+          out.append(f"{ind}for (int {r} = threadIdx.x & 31; {r} < {st.bound}; {r} += 32) {{")
+          out += self.emit(st.body, ind + "  ", set(declared), True) + [f"{ind}}}"]
           continue
         if st.scope is ExecScope.THREAD_X and st.bound == self.block:
           out.append(f"{ind}{{ const int {r} = threadIdx.x;")

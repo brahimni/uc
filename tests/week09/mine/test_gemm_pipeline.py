@@ -89,3 +89,34 @@ def test_pipeline_batched_with_epilogue(a_kfast, b_kfast):
   bias = ints(128)
   got = ((A @ B).cast(dtypes.f32) + Tensor(bias, device="CUDA")).relu().numpy()
   assert np.array_equal(got, np.maximum(bf16(a @ b) + bias, 0))
+
+
+def test_reshape_strides_matches_numpy():
+  from uc.schedule import _reshape_strides
+  for shape, perm, new in [((2, 3, 4), (0, 1, 2), (6, 4)), ((2, 3, 4), (0, 2, 1), (2, 12)), ((4, 2, 8, 16), (0, 2, 1, 3), (32, 32)),
+                           ((4, 2, 8, 16), (1, 0, 2, 3), (8, 8, 16)), ((3, 1, 5), (0, 1, 2), (15,)), ((6,), (0,), (2, 1, 3))]:
+    a = np.zeros(shape, np.float32).transpose(perm)
+    st = tuple(s // 4 for s in a.strides)
+    got = _reshape_strides(a.shape, st, new)
+    try:
+      view = a.view()
+      view.shape = new                     # numpy raises if no strides can express it
+      want = tuple(s // 4 for s in view.strides)
+    except AttributeError:
+      want = None
+    assert (got is None) == (want is None), (shape, perm, new, got, want)
+    if got is not None:
+      assert all(g == w for g, w, n in zip(got, want, new) if n != 1)
+
+
+@needs_cuda
+def test_head_split_operand_is_copied_then_pipelined(monkeypatch):
+  # attention output (B, H, T, D) read as (B*T, H*D): not expressible with strides, so it is stored contiguously first
+  import uc.runtime.cuda as rt
+  y, w = ints(2, 4, 128, 64), ints(256, 256)          # reuse N = 256: the operand rule's threshold
+  Y, W = half(y), half(w)
+  srcs, orig = [], rt.render_launch
+  monkeypatch.setattr(rt, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
+  got = (Y.permute(0, 2, 1, 3).reshape(256, 256) @ W).cast(dtypes.f32).numpy()
+  assert any(PIPE in s for s in srcs)
+  assert np.array_equal(got, bf16(y.transpose(0, 2, 1, 3).reshape(256, 256) @ w))

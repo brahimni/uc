@@ -284,6 +284,56 @@ GEMM_OPERAND_OPS = int(os.environ.get("UC_GEMM_OPERAND_OPS", "2"))   # fused ALU
 GEMM_OPERAND_REUSE = 256
 
 
+def _reshape_strides(shape: tuple, strides: tuple, new: tuple) -> tuple | None:
+  """Strides of `new` viewing (shape, strides) without a copy, or None: PyTorch's computeStride.  Dims can merge
+  only where memory is contiguous across them (stride[i] == stride[i+1] * shape[i+1])."""
+  if math.prod(shape) != math.prod(new):
+    return None
+  if not shape or not new:
+    return tuple(1 for _ in new)
+  out = [0] * len(new)
+  view_d, base, t_numel, v_numel = len(new) - 1, strides[-1], 1, 1
+  for td in range(len(shape) - 1, -1, -1):
+    t_numel *= shape[td]
+    if td == 0 or (shape[td - 1] != 1 and strides[td - 1] != t_numel * base):
+      while view_d >= 0 and (v_numel < t_numel or new[view_d] == 1):
+        out[view_d] = v_numel * base
+        v_numel *= new[view_d]
+        view_d -= 1
+      if v_numel != t_numel:
+        return None
+      if td > 0:
+        base, t_numel, v_numel = strides[td - 1], 1, 1
+  return tuple(out) if view_d == -1 else None
+
+
+def _unstrided_view(u: UOp) -> UOp | None:
+  """The first RESHAPE, walking up from the buffer under u's movement ops, that no strides can express (it merges
+  dims that are not adjacent in memory, like a head-split (B, H, T, D) read as (B*T, H*D)), else None.  Casts
+  between halves and f32 keep the layout; PAD and FLIP end the walk."""
+  chain = []
+  while u.op in (Ops.RESHAPE, Ops.PERMUTE, Ops.SHRINK, Ops.EXPAND, Ops.CONTIGUOUS, Ops.DETACH) or (
+      u.op is Ops.CAST and u.dtype == dtypes.f32 and u.src[0].dtype in (dtypes.bf16, dtypes.f16)):
+    chain.append(u)
+    u = u.src[0]
+  shape = shape_of(u)
+  strides = tuple(math.prod(shape[i + 1:]) for i in range(len(shape)))
+  for n in reversed(chain):
+    if n.op is Ops.PERMUTE:
+      shape, strides = tuple(shape[i] for i in n.arg), tuple(strides[i] for i in n.arg)
+    elif n.op is Ops.SHRINK:
+      shape = tuple(e - b for b, e in n.arg)
+    elif n.op is Ops.EXPAND:
+      strides = tuple(0 if s != t else st for s, t, st in zip(shape, n.arg, strides))
+      shape = tuple(n.arg)
+    elif n.op is Ops.RESHAPE:
+      new = _reshape_strides(shape, strides, tuple(n.arg))
+      if new is None:
+        return n
+      shape, strides = tuple(n.arg), new
+  return None
+
+
 def _materialize_gemm_operands(r: UOp, cost: dict[UOp, int], mat_nodes: set[UOp]) -> None:
   """A GEMM tile loads each element of A once per output tile along N (and B once per tile along M): an operand
   computed inline is recomputed N / 128 times.  GPT-2's lm_head recomputed the final layernorm 393 times.  Store a
@@ -305,6 +355,10 @@ def _materialize_gemm_operands(r: UOp, cost: dict[UOp, int], mat_nodes: set[UOp]
         return u
   big = math.prod(shape_of(x))
   for side in x.src:
+    v = _unstrided_view(side)
+    if v is not None and v.dtype in (dtypes.bf16, dtypes.f16) and big // max(1, math.prod(shape_of(v))) >= GEMM_OPERAND_REUSE:
+      mat_nodes.add(v)            # a contiguous copy (one pass) lets the GEMM read it with cp.async
+      continue
     o = root(side)
     if o in mat_nodes or o.op is Ops.TENSOR or not o.src or o.dtype not in (dtypes.bf16, dtypes.f16):
       continue                     # f32 operands: a stored copy costs 4 bytes per element, and f32 GEMMs skip the tensor cores

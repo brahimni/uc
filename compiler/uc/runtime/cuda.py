@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 import ctypes
-from ctypes import POINTER, byref, c_char_p, c_int, c_size_t, c_uint, c_uint64, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_float, c_int, c_size_t, c_uint, c_uint64, c_void_p
 from dataclasses import dataclass
 import glob
 import hashlib
@@ -45,6 +45,10 @@ _CUDA_API = {
   "cuModuleGetFunction": [POINTER(c_void_p), c_void_p, c_char_p],
   "cuLaunchKernel": [c_void_p] + [c_uint] * 7 + [c_void_p, POINTER(c_void_p), POINTER(c_void_p)],
   "cuFuncSetAttribute": [c_void_p, c_int, c_int],
+  "cuEventCreate": [POINTER(c_void_p), c_uint],
+  "cuEventRecord": [c_void_p, c_void_p],
+  "cuEventSynchronize": [c_void_p],
+  "cuEventElapsedTime": [POINTER(c_float), c_void_p, c_void_p],
   "cuGetErrorName": [c_int, POINTER(c_char_p)],
   "cuGetErrorString": [c_int, POINTER(c_char_p)],
 }
@@ -383,15 +387,43 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
                         kernel.est_bytes(), prog.kind)
 
 
-# UC_PROFILE=1: wait for every kernel and time it; a table per kernel kind is printed at exit.  Serializes the GPU.
+# UC_PROFILE=1: time every kernel; a table per kernel kind is printed at exit.  CUDA events recorded on the stream
+# around each kernel's launches give its GPU time without stopping the host (resolved in batches), so short kernels
+# are not charged the launch and synchronization latency.  UC_PROFILE_SYNC=1: the old way -- wait for every kernel
+# and time it on the host (includes launch latency; serializes host and GPU).
 PROFILE: dict[tuple[str, str], list] = {}
 _PROFILING = os.environ.get("UC_PROFILE") == "1"
+_PROFILE_SYNC = os.environ.get("UC_PROFILE_SYNC") == "1"
+_EV_FREE: list = []
+_EV_PENDING: list = []            # (record, event before, event after, device)
+
+
+def _event(dev) -> c_void_p:
+  if _EV_FREE:
+    return _EV_FREE.pop()
+  ev = c_void_p()
+  dev.activate()("cuEventCreate", byref(ev), 0)
+  return ev
+
+
+def _resolve_events() -> None:
+  """Add every pending kernel's GPU time to PROFILE (waits for the newest event: all older ones are done)."""
+  if not _EV_PENDING:
+    return
+  _EV_PENDING[-1][3].activate()("cuEventSynchronize", _EV_PENDING[-1][2])
+  ms = c_float()
+  for rec, e0, e1, dev in _EV_PENDING:
+    dev.drv("cuEventElapsedTime", byref(ms), e0, e1)
+    rec[1] += ms.value / 1e3
+    _EV_FREE.extend((e0, e1))
+  _EV_PENDING.clear()
 _PROFILE_SRC = os.environ.get("UC_PROFILE_SRC", "")      # dir: save every kernel's source, tag profile rows by hash
 _PROFILE_CSV = os.environ.get("UC_PROFILE_CSV", "")      # path: every kernel's row (kind,name,launches,s,flops,bytes)
 if _PROFILING:
   import atexit, time as _time
 
   def _report():
+    _resolve_events()
     if not PROFILE:
       return
     rows = sorted(PROFILE.items(), key=lambda kv: -kv[1][1])
@@ -424,17 +456,28 @@ def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   if ck.temps:
     bufs = {**bufs, **{i: CudaArray(ck.dev, ck.dev.malloc(n * np.dtype(dt).itemsize), n, dt) for i, n, dt in ck.temps}}
   drv = ck.dev.activate()
-  if _PROFILING:
+  if _PROFILING and _PROFILE_SYNC:
     ck.dev.wait()
     t0 = _time.perf_counter()
+  elif _PROFILING:
+    e0 = _event(ck.dev)
+    drv("cuEventRecord", e0, ck.dev.stream)
   for st in ck.steps:
     ptrs = [c_uint64(bufs[i].ptr) for i in st.params] + [_tensor_map(drv, bufs[t.param].ptr, t) for t in st.tmaps]
     params = (c_void_p * len(ptrs))(*(ctypes.addressof(p) for p in ptrs))
     drv("cuLaunchKernel", st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, ck.dev.stream, params, None)
   if _PROFILING:
-    ck.dev.wait()
     rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])
-    rec[0] += 1; rec[1] += _time.perf_counter() - t0; rec[2] += ck.flops; rec[3] += ck.nbytes
+    rec[0] += 1; rec[2] += ck.flops; rec[3] += ck.nbytes
+    if _PROFILE_SYNC:
+      ck.dev.wait()
+      rec[1] += _time.perf_counter() - t0
+    else:
+      e1 = _event(ck.dev)
+      drv("cuEventRecord", e1, ck.dev.stream)
+      _EV_PENDING.append((rec, e0, e1, ck.dev))
+      if len(_EV_PENDING) >= 4096:
+        _resolve_events()
 
 
 def sync(device_name: str | None = None) -> None:

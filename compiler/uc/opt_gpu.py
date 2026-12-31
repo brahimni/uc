@@ -573,7 +573,8 @@ def _direct_operand(e: UOp, vb: UOp, vx: UOp, vk: UOp) -> tuple | None:
 
 
 def tma_smem(MT: int, NT: int, stages: int, store_tma: bool = False) -> int:
-  staging = 2 * 64 * NT * 2 if store_tma else TMA_STAGING
+  groups = max(2, MT // 64)      # consumer warpgroups, each with its own staging (ping-pong: two of 64 rows)
+  staging = groups * 64 * NT * 2 if store_tma else groups * TMA_STAGING // 2
   return stages * (MT + NT) * 64 * 2 + staging + 1024 + 1024     # tiles, epilogue staging, 1 KB alignment, mbarriers
 
 
@@ -609,34 +610,46 @@ def _out_map(p: GemmPlan) -> TensorMap | None:
   return TensorMap(p.alloc.id, c0, dims, strides, box, swizzle=3)
 
 
-def _tma_shape(p: GemmPlan, sms: int, MT: int = 128) -> tuple[int, int]:
-  """(NT, splits) by a model of the time: waves of work units at a per-block rate (128 x 256 tiles run ~10% faster
-  per flop than 128 x 128), plus the split-K partials' trip through memory (written and read once, f32).
-  UC_GEMM_FORCE=NT,S overrides (experiments)."""
+# flop/s of one block alone on an SM, by tile (measured at GPT-2's weight-gradient shapes, H100); all the blocks
+# together top out near TMA_TOTAL_RATE, so a part-filled wave runs each block faster than a full one
+TMA_BLOCK_RATE = {(128, 256): 6.2e12, (128, 192): 5.9e12, (128, 128): 5.2e12, (192, 192): 6.3e12, (192, 128): 5.6e12}
+TMA_TOTAL_RATE = 700e12
+TMA_MT192 = os.environ.get("UC_GEMM_MT192", "1") != "0"
+
+
+def _tma_shape(p: GemmPlan, sms: int, pingpong: bool = False) -> tuple[int, int, int]:
+  """(MT, NT, splits) by a model of the time: waves of work units, each block at min(its rate alone, the total rate
+  / blocks running), plus the split-K partials' trip through memory (written and read once, f32).
+  UC_GEMM_FORCE=NT,S or MT,NT,S overrides (experiments)."""
   if (force := os.environ.get("UC_GEMM_FORCE")):
-    nt, s_ = (int(v) for v in force.split(","))
-    if p.N % nt == 0 and p.K // 64 >= s_:
-      return nt, s_
+    v = [int(x) for x in force.split(",")]
+    mt, nt, s_ = (v if len(v) == 3 else [64 if pingpong else 128] + v)
+    if p.M % mt == 0 and p.N % nt == 0 and p.K // 64 >= s_:
+      return mt, nt, s_
   best = None
-  for NT in (256, 128):
-    if p.N % NT:
+  for (MT, NT), rate in TMA_BLOCK_RATE.items():
+    if pingpong:
+      if MT != 128:
+        continue
+      MT, rate = 64, rate / 2
+    if p.M % MT or p.N % NT or (MT == 192 and not TMA_MT192):
       continue
     tiles = p.B * (p.M // MT) * (p.N // NT)
-    rate = (5.3e12 if NT == 256 else 4.8e12)          # flop/s per block
     for S in range(1, 17):
       if S > 1 and (p.K // 64 // S < 4 or not GEMM_SPLIT_K or S * p.B * p.M * p.N >= 2**31):
         break
-      waves = -(-tiles * S // sms)
-      t = waves * 2 * MT * NT * (p.K / S) / (rate * MT / 128) + (S > 1) * (2 * S * p.B * p.M * p.N * 4 / 2.5e12 + 4e-6)
-      if best is None or t < best[0] * 0.97:
-        best = (t, NT, S)
-  return best[1], best[2]
+      units = tiles * S
+      waves = -(-units // sms)
+      r = min(rate, TMA_TOTAL_RATE / min(units, sms))
+      t = waves * 2 * MT * NT * (p.K / S) / r + (S > 1) * (2 * S * p.B * p.M * p.N * 4 / 2.5e12 + 8e-6)
+      if best is None or t < best[0] * 0.99:
+        best = (t, MT, NT, S)
+  return best[1], best[2], best[3]
 
 
 def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuProgram:
   """flat: (vb, vm, vn) as expressions of the nest's output ranges, for split-K's final pass."""
-  MT = 64 if GEMM_PINGPONG else 128
-  NT, S = _tma_shape(p, sms, MT)
+  MT, NT, S = _tma_shape(p, sms, GEMM_PINGPONG)
   m_fast = _linear_coef(simplify(p.idx), p.vm) == 1 and _linear_coef(simplify(p.idx), p.vn) != 1
   p = replace(p, MT=MT, NT=NT, KT=64, tma=True, m_fast=m_fast, pingpong=GEMM_PINGPONG)
   temps, final = [], []
@@ -663,7 +676,8 @@ def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuPro
   p = replace(p, stages=stages, store_tma=out is not None)
   units = p.B * (p.M // MT) * (p.N // NT) * S
   maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, MT), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())
-  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), min(units, sms), 384,
+  block = 128 * (1 + (2 if GEMM_PINGPONG else MT // 64))       # a producer warpgroup + a consumer per 64 rows
+  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), min(units, sms), block,
                             tma_smem(MT, NT, stages, out is not None), maps)] + final, temps)
 
 

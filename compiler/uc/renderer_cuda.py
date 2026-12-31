@@ -521,6 +521,9 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   tile, so consecutive threads finish consecutive outputs along the output's contiguous axis (coalesced)."""
   MT, NT, KT, S = p.MT, p.NT, p.KT, p.stages
   asz, bsz = MT * KT * 2, NT * KT * 2
+  groups = 2 if p.pingpong else MT // 64          # consumer warpgroups
+  # registers: 65536 per SM = 512 per thread slot of a warpgroup, shared by the producer and the consumers
+  preg, creg = (40, 232) if groups == 2 else (24, (512 - 24) // groups // 8 * 8)
   half = "bf16" if p.half == dtypes.bf16 else "f16"
   batched = [len(t.dims) == 3 for t in em.tmaps]
 
@@ -552,12 +555,12 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   const int gm = {p.M // MT}, gn = {p.N // NT}, nunits = {p.B} * gm * gn * {p.splits}, nk = {p.K // KT};
   const int wg = threadIdx.x >> 7, tid = threadIdx.x & 127;
   if (threadIdx.x == 0) {{
-    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, {1 if p.pingpong else 2}); }}
+    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, {1 if p.pingpong else groups}); }}
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }}
   __syncthreads();
   if (wg == 0) {{                                // producer
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 {preg};");
     if (tid == 0) {{
       int it = 0;
       for (int u = blockIdx.x; u < nunits; u += gridDim.x) {{
@@ -575,7 +578,7 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
     }}
     return;
   }}
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 232;");
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 {creg};");
   float *stg = (float *)(smem + {stg} + (wg - 1) * {64 * 72 * 4});
   int it = 0, j = 0;
   for (int u = blockIdx.x; u < nunits; u += gridDim.x, j++) {{

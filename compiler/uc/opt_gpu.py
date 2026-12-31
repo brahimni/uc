@@ -82,6 +82,7 @@ class AttentionPlan:
   half: DType
   acc: UOp; alloc: BufferAlloc; idx: UOp; val: UOp
   TQ: int = 64; KT: int = 32
+  R: int = 1                                  # pipelined forward: 16-row query tiles per warp (K, V fragments reused R times)
   mode: str = "fwd"
   do: UOp | None = None                       # dO(vg, vt, ve), lse(vg, vt), delta(vg, vt): the backward modes' inputs
   lse: UOp | None = None
@@ -653,6 +654,7 @@ def attention_mode(node: UOp) -> str:
 ATTN_PIPE = os.environ.get("UC_ATTN_PIPE", "1") != "0"
 ATTN_BWD_PIPE = os.environ.get("UC_ATTN_BWD_PIPE", "1") != "0"
 ATTN_TQ = int(os.environ.get("UC_ATTN_TQ", "64"))       # queries per block of the pipelined forward (64 or 128)
+ATTN_R = int(os.environ.get("UC_ATTN_R", "1"))          # its 16-row query tiles per warp: TQ / (16 R) warps a block
 
 
 def attention_fwd_smem(p) -> int:
@@ -728,9 +730,11 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
       ops += (_row_operand(do, vg, vt, ve),)
     if all(o is not None for o in ops):
       direct = ops
-  tq = ATTN_TQ if direct and mode in ("fwd", "lse", "fwdlse") and T % ATTN_TQ == 0 else 64
+  fwd_pipe = direct is not None and mode in ("fwd", "lse", "fwdlse")
+  tq = ATTN_TQ if fwd_pipe and T % ATTN_TQ == 0 else 64
+  r = ATTN_R if fwd_pipe and tq % (16 * ATTN_R) == 0 else 1
   p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
-                    hole, out, idx, val, TQ=tq, KT=ATTN_PIPE_KT if direct else 32, mode=mode, do=do, lse=lse,
+                    hole, out, idx, val, TQ=tq, KT=ATTN_PIPE_KT if direct else 32, R=r, mode=mode, do=do, lse=lse,
                     delta=delta, idx2=idx2, direct=direct)
   allocs = {a.id: a for a in ctx.params}
   exprs = [e for e in (qe, ke, ve_, do, lse, delta, idx, idx2) if e is not None]
@@ -748,7 +752,7 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
     p = k.plan
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
     smem = 0 if p.direct is None else attention_bwd_smem(p) if p.mode in ("dq", "dkv") else attention_fwd_smem(p)
-    return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // 16 * 32, smem)], [], f"attention {p.mode}")
+    return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // (16 * p.R) * 32, smem)], [], f"attention {p.mode}")
   n = _nest(k)
   if n.scatter:
     return replace(_scatter(k, n), kind="scatter")

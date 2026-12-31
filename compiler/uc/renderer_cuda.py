@@ -686,37 +686,47 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     }}"""
   issue = lambda st, s0: copy(f"SK[{st}]", pd, "gk", krs, KT, D, s0) + ("" if lse else "\n" + copy(f"SV[{st}]", pe, "gv", vrs, KT, E, s0))
   nkt = f"(t0 + {p.TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
-  pv = "" if lse else f"""\
-    #pragma unroll
-    for (int j = 0; j < {KT // 16}; j++) {{        // O += P V: two 16x8 C fragments of S are one 16x16 A fragment of P
-      unsigned a[4], b[2];
-      #pragma unroll
-      for (int r = 0; r < 4; r++) a[r] = uc_pack({to_half}(s[2 * j + (r >> 1)][2 * (r & 1)]), {to_half}(s[2 * j + (r >> 1)][2 * (r & 1) + 1]));
-      #pragma unroll
-      for (int i = 0; i < {E // 8}; i++) {{
-        uc_load_bt(b, SV[st] + j * 16 * {pe} + i * 8, {pe}, lane);
-        uc_mma_{p.half}(O[i], a, b);
-      }}
-    }}
-"""
   # causal: longest-first (LPT) -- blockIdx walks query blocks from the last (most keys) down, every head at once,
   # so the short blocks fill the tail instead of the long ones
   order = (f"const int gt = {p.T // p.TQ}, vg = blockIdx.x % {p.G}, t0 = (gt - 1 - blockIdx.x / {p.G}) * {p.TQ};"
            if p.causal else f"const int gt = {p.T // p.TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {p.TQ};")
   sv = "" if lse else f"\n  unsigned short (*SV)[{KT * pe}] = (unsigned short (*)[{KT * pe}])&SK[2][0];"
+  R, WM = p.R, 16 * p.R              # a warp owns WM query rows: R tiles of 16, each K and V fragment feeds R mmas
+  pv = "" if lse else f"""\
+    #pragma unroll
+    for (int j = 0; j < {KT // 16}; j++) {{        // O += P V: two 16x8 C fragments of S are one 16x16 A fragment of P
+      unsigned a[{R}][4], b[2];
+      #pragma unroll
+      for (int mt = 0; mt < {R}; mt++)
+        #pragma unroll
+        for (int r = 0; r < 4; r++) a[mt][r] = uc_pack({to_half}(s[mt][2 * j + (r >> 1)][2 * (r & 1)]), {to_half}(s[mt][2 * j + (r >> 1)][2 * (r & 1) + 1]));
+      #pragma unroll
+      for (int i = 0; i < {E // 8}; i++) {{
+        uc_load_bt(b, SV[st] + j * 16 * {pe} + i * 8, {pe}, lane);
+        #pragma unroll
+        for (int mt = 0; mt < {R}; mt++) uc_mma_{p.half}(Om[mt][i], a[mt], b);
+      }}
+    }}
+"""
+  # the epilogues name one 16-row tile's O, m, l and row0: bind them to tile mt
+  bind = (f"float (&O)[{E // 8}][4] = Om[mt]; " if not lse else "") + "float (&m)[2] = mm[mt], (&l)[2] = lm[mt]; const int row0 = row0w + 16 * mt;"
   return f"""\
   extern __shared__ __align__(16) unsigned char uc_smem_raw[];       // attention_fwd_smem() bytes
   unsigned short *SQ = (unsigned short *)uc_smem_raw;
   unsigned short (*SK)[{KT * pd}] = (unsigned short (*)[{KT * pd}])(SQ + {p.TQ * pd});{sv}
   {order}
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
-  const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
+  const int row0w = t0 + warp * {WM} + g;        // tile mt: rows row0w + 16 mt and row0w + 16 mt + 8
 {bases}
   const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}{"" if lse else f", *gv = {ptr(vid, vb)}"};
-  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}}, O[{E // 8}][4];   // m: in log2 units
-  unsigned qf[{D // 16}][4];
+  float mm[{R}][2], lm[{R}][2], Om[{R}][{E // 8}][4];   // m: in log2 units
+  unsigned qf[{R}][{D // 16}][4];
   #pragma unroll
-  for (int i = 0; i < {E // 8 * 4}; i++) O[i >> 2][i & 3] = 0.0f;
+  for (int mt = 0; mt < {R}; mt++) {{
+    mm[mt][0] = mm[mt][1] = -INFINITY; lm[mt][0] = lm[mt][1] = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < {E // 8 * 4}; i++) Om[mt][i >> 2][i & 3] = 0.0f;
+  }}
 {copy("SQ", pd, "gq", qrs, p.TQ, D, "t0")}
 {issue("0", "0")}
   uc_cp_commit();
@@ -731,58 +741,68 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       uc_cp_wait<0>();
     }}
     __syncthreads();
-    if (kt == 0) {{                              // this warp's 16 query rows, as A fragments, for the whole loop
+    if (kt == 0) {{                              // this warp's query rows, as A fragments, for the whole loop
       #pragma unroll
-      for (int d = 0; d < {D // 16}; d++) uc_load_a(qf[d], SQ + warp * 16 * {pd} + d * 16, {pd}, lane);
+      for (int mt = 0; mt < {R}; mt++)
+        #pragma unroll
+        for (int d = 0; d < {D // 16}; d++) uc_load_a(qf[mt][d], SQ + (warp * {WM} + mt * 16) * {pd} + d * 16, {pd}, lane);
     }}
-    float s[{KT // 8}][4];                       // S = Q K^T / sqrt(d) * log2(e), then P
+    float s[{R}][{KT // 8}][4];                  // S = Q K^T / sqrt(d) * log2(e), then P
     #pragma unroll
-    for (int i = 0; i < {KT // 2}; i++) s[i >> 2][i & 3] = 0.0f;
+    for (int i = 0; i < {R * KT // 2}; i++) s[i / {KT // 2}][(i >> 2) % {KT // 8}][i & 3] = 0.0f;
     #pragma unroll
     for (int d = 0; d < {D // 16}; d++) {{
       #pragma unroll
       for (int j = 0; j < {KT // 8}; j++) {{
         unsigned b[2];
         uc_load_b(b, SK[st] + j * 8 * {pd} + d * 16, {pd}, lane);
-        uc_mma_{p.half}(s[j], qf[d], b);
+        #pragma unroll
+        for (int mt = 0; mt < {R}; mt++) uc_mma_{p.half}(s[mt][j], qf[mt][d], b);
       }}
     }}
-    float mx[2] = {{m[0], m[1]}}, sum[2] = {{0.0f, 0.0f}};
-    // causal: mask only tiles whose last key lies past this warp's first query row (uniform within the warp)
-    const bool diag = {f"s0 + {KT - 1} > t0 + warp * 16" if p.causal else "false"};
     #pragma unroll
-    for (int i = 0; i < {KT // 2}; i++) {{
-      const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
-      const bool keep = !diag || key <= row0 + 8 * r;
-      const float v = keep ? s[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)} : -INFINITY;
-      s[i >> 2][i & 3] = v;
-      mx[r] = uc_fmaxf(mx[r], v);
-    }}
-    #pragma unroll
-    for (int r = 0; r < 2; r++) {{                // a row of S is spread over the 4 lanes that share g
-      mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 1));
-      mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 2));
-    }}
-    #pragma unroll
-    for (int i = 0; i < {KT // 2}; i++) {{
-      const int r = (i >> 1) & 1;
-      const float v = s[i >> 2][i & 3] == -INFINITY ? 0.0f : exp2f(s[i >> 2][i & 3] - mx[r]);
-      s[i >> 2][i & 3] = v;
-      sum[r] += v;
-    }}
-    #pragma unroll
-    for (int r = 0; r < 2; r++) {{
-      sum[r] += uc_shfl(sum[r], 1);
-      sum[r] += uc_shfl(sum[r], 2);
-      const float scale = mx[r] == m[r] ? 1.0f : exp2f(m[r] - mx[r]);
-      l[r] = l[r] * scale + sum[r];
-      m[r] = mx[r];
+    for (int mt = 0; mt < {R}; mt++) {{
+      const int row0 = row0w + 16 * mt;
+      float mx[2] = {{mm[mt][0], mm[mt][1]}}, sum[2] = {{0.0f, 0.0f}};
+      // causal: mask only tiles whose last key lies past this tile's first query row (uniform within the warp)
+      const bool diag = {f"s0 + {KT - 1} > t0 + warp * {WM} + 16 * mt" if p.causal else "false"};
       #pragma unroll
-      for (int i = 0; i < {E // 8}; i++) {{ O[i][2 * r] *= scale; O[i][2 * r + 1] *= scale; }}
+      for (int i = 0; i < {KT // 2}; i++) {{
+        const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+        const bool keep = !diag || key <= row0 + 8 * r;
+        const float v = keep ? s[mt][i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)} : -INFINITY;
+        s[mt][i >> 2][i & 3] = v;
+        mx[r] = uc_fmaxf(mx[r], v);
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{              // a row of S is spread over the 4 lanes that share g
+        mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 1));
+        mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 2));
+      }}
+      #pragma unroll
+      for (int i = 0; i < {KT // 2}; i++) {{
+        const int r = (i >> 1) & 1;
+        const float v = s[mt][i >> 2][i & 3] == -INFINITY ? 0.0f : exp2f(s[mt][i >> 2][i & 3] - mx[r]);
+        s[mt][i >> 2][i & 3] = v;
+        sum[r] += v;
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{
+        sum[r] += uc_shfl(sum[r], 1);
+        sum[r] += uc_shfl(sum[r], 2);
+        const float scale = mx[r] == mm[mt][r] ? 1.0f : exp2f(mm[mt][r] - mx[r]);
+        lm[mt][r] = lm[mt][r] * scale + sum[r];
+        mm[mt][r] = mx[r];
+        {"" if lse else f"#pragma unroll" + chr(10) + f"        for (int i = 0; i < {E // 8}; i++) {{ Om[mt][i][2 * r] *= scale; Om[mt][i][2 * r + 1] *= scale; }}"}
+      }}
     }}
 {pv}    __syncthreads();
   }}
-{_fwd_epilogue(em, p, params, E, log2=True)}"""
+  #pragma unroll
+  for (int mt = 0; mt < {R}; mt++) {{
+  {bind}
+{_fwd_epilogue(em, p, params, E, log2=True)}  }}
+"""
 
 
 def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
@@ -1261,7 +1281,8 @@ def render_launch(launch: Launch) -> str:
   if isinstance(k.plan, AttentionPlan) and k.plan.direct is not None:
     # cap registers for more blocks per SM: measured on the H100, dq 126 -> 136 TF/s at 3 blocks, the forward +2% at
     # 4; dkv is slower capped (248 registers uncapped).  UC_ATTN_MINB_<MODE>=n overrides.
-    minb = os.environ.get(f"UC_ATTN_MINB_{k.plan.mode.upper()}", {"dq": "3", "fwd": "4", "fwdlse": "4"}.get(k.plan.mode))
+    fwd_minb = "4" if k.plan.R == 1 else "2"         # R = 2: ~170 registers (two tiles' S and O)
+    minb = os.environ.get(f"UC_ATTN_MINB_{k.plan.mode.upper()}", {"dq": "3", "fwd": fwd_minb, "fwdlse": fwd_minb}.get(k.plan.mode))
     if minb:
       bounds_ = f" __launch_bounds__({launch.block}, {int(minb)})"
   src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}{hopper}\nextern "C" __global__ void{bounds_} kernel({args}) {{\n{body}}}\n'

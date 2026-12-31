@@ -222,6 +222,9 @@ def _inline_row_reduces(mat_nodes: set[UOp], target_set: set[UOp], users_of: dic
 
 
 RECOMPUTE_MAX = int(os.environ.get("UC_RECOMPUTE_MAX", "24"))   # fused ALU ops a value may cost before it gets a buffer
+# GPU, a value read only by elementwise kernels: storing and re-reading it costs ~8 bytes per element of HBM traffic,
+# recomputing it ~1 ALU op per op of cost, and an H100 does ~20 f32 ops per byte it moves
+RECOMPUTE_MAP_MAX = int(os.environ.get("UC_RECOMPUTE_MAP_MAX", "512"))
 _FREE = (Ops.RESHAPE, Ops.PERMUTE, Ops.EXPAND, Ops.SHRINK, Ops.FLIP, Ops.PAD, Ops.CAST, Ops.CONTIGUOUS, Ops.DETACH)
 
 
@@ -251,6 +254,8 @@ def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_
       vis.add(x)
       if x.op is Ops.REDUCE:
         return True
+      if gpu and x.op is Ops.CAST and x.dtype in (dtypes.bf16, dtypes.f16) and x.src[0].dtype == dtypes.f32:
+        continue      # a half cast feeding a GEMM is stored by _materialize_gemm_operands: the chain behind it runs once
       if x not in mat_nodes and (x.op in _FREE or x.op in ALU1_OPS or x.op in ALU2_OPS or x.op is Ops.WHERE):
         stack.extend(users_of.get(x, ()))
     return False
@@ -266,8 +271,10 @@ def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_
     own = 1 if (u.op in ALU1_OPS or u.op in ALU2_OPS or u.op is Ops.WHERE) else 0
     c = own + sum(cost.get(s, 0) for s in u.src)
     big = max((biggest_in.get(s, 0) for s in u.src), default=0)
-    if (own and RECOMPUTE_MAX > 0 and c > RECOMPUTE_MAX and numel(u) <= big
-        and (len(set(users_of.get(u, ()))) > 1 or reaches_reduce(u))):
+    red = own and RECOMPUTE_MAX > 0 and c > RECOMPUTE_MAX and reaches_reduce(u)
+    limit = max(RECOMPUTE_MAP_MAX, RECOMPUTE_MAX) if gpu else RECOMPUTE_MAX   # elementwise users only: cheap on a GPU
+    if (own and RECOMPUTE_MAX > 0 and numel(u) <= big
+        and (red or (c > limit and len(set(users_of.get(u, ()))) > 1))):
       mat_nodes.add(u)
       c, big = 0, numel(u)
     cost[u], biggest_in[u] = c, big

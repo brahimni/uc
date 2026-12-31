@@ -210,10 +210,28 @@ def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
   return GpuProgram([Launch(_build(k.name, k.params, [rb, rt], mapped), grid, block)], [])
 
 
+DET_SCALE = 2 ** 40         # UC_DETERMINISTIC fixed point: |partial sums| < 2^23, resolution 2^-40
+
+
 def _scatter(k: Kernel, n: _Nest) -> GpuProgram:
+  """Zero the output, then one thread per source element adds it in with an atomic.  Float atomics commit in
+  whatever order the hardware picks, so f32 sums differ in the last bits from run to run (the embedding gradient).
+  UC_DETERMINISTIC=1: add round-toward-zero(v * 2^40) as int64 into a temporary instead; integer addition is
+  associative, so the result is bit-identical every run and is rounded to f32 once, at the end."""
   rz = _range(n.alloc.size, ExecScope.SERIAL)
-  zero = _Nest((rz,), n.alloc, rz, UOp.const(n.val.dtype, 0))
-  return GpuProgram(_map(k, zero).launches + _map(k, n).launches, [])
+  if os.environ.get("UC_DETERMINISTIC") != "1" or n.val.dtype != dtypes.f32:
+    zero = _Nest((rz,), n.alloc, rz, UOp.const(n.val.dtype, 0))
+    return GpuProgram(_map(k, zero).launches + _map(k, n).launches, [])
+  i64 = dtypes.i64
+  tmp = BufferAlloc(-next(_tmp_ids), n.alloc.size, i64, device=n.alloc.device)
+  kt = Kernel(k.name, k.params + [tmp], k.body)
+  fixed = UOp(Ops.CAST, i64, (UOp(Ops.MUL, dtypes.f32, (n.val, UOp.const(dtypes.f32, float(DET_SCALE)))),))
+  add = _Nest(n.outs, tmp, n.idx, fixed, n.cond, True)
+  back = UOp(Ops.MUL, dtypes.f32, (UOp(Ops.CAST, dtypes.f32, (UOp(Ops.LOAD, i64, (UOp(Ops.PARAM, i64, (), (tmp.id, tmp.size)), rz)),)),
+                                   UOp.const(dtypes.f32, 1.0 / DET_SCALE)))
+  launches = (_map(kt, _Nest((rz,), tmp, rz, UOp.const(i64, 0))).launches + _map(kt, add).launches
+              + _map(kt, _Nest((rz,), n.alloc, rz, back)).launches)
+  return GpuProgram(launches, [tmp])
 
 
 def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgram:

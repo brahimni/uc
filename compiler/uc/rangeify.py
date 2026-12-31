@@ -23,7 +23,7 @@ from uc.dtype import dtypes
 from uc.errors import AssertFailure, CompileError
 from uc.ir import BufferAlloc, ExecScope, MemSpace
 from uc.linearize import (
-  AccumStmt, AssertCloseStmt, AssertStmt, ComputeStmt, Kernel,
+  AccumStmt, AssertCloseStmt, AssertStmt, ComputeStmt, IfStmt, Kernel,
   LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt, ZeroStmt,
 )
 from uc.parse import Check, shape_of
@@ -124,6 +124,9 @@ class _ReduceInfo:
   init: UOp
   red_ranges: tuple[UOp, ...]
   val: UOp
+  # side stores run inside the reduction's loop, once per element: (alloc, idx, val, cond or None).  A column sum
+  # that also writes the value it sums (uc.schedule._fuse_column_sum_stores) computes that value once.
+  side: tuple = ()
 
 
 @dataclass
@@ -446,10 +449,14 @@ def _build_kernel(name: str, out_ranges: tuple[UOp, ...], roots: list[UOp],
             out_list.append(LoadStmt(nd, alloc_by_param[nd.src[0]], nd.src[1]))
           elif nd.op is Ops.ACC:
             ri = red_by_acc[nd]
-            rbody = build_nested_block(
-              [ri.val], ri.red_ranges, set(env_em),
-              lambda: [AccumStmt(ri.acc_uop, ri.rop, ri.val)],
-            )
+            side_roots = [x for (_, i, v, c) in ri.side for x in (i, v) + ((c,) if c is not None else ())]
+            def tail(ri=ri):
+              out = [AccumStmt(ri.acc_uop, ri.rop, ri.val)]
+              for alloc, i, v, c in ri.side:
+                st = StoreStmt(alloc, i, v)
+                out.append(st if c is None else IfStmt(c, [st]))
+              return out
+            rbody = build_nested_block([ri.val] + side_roots, ri.red_ranges, set(env_em), tail)
             out_list.append(ReduceStmt(ri.acc_uop, ri.init, rbody))
           else:
             out_list.append(ComputeStmt(nd))

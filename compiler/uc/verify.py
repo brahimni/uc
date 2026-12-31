@@ -223,14 +223,14 @@ def verify_stage2(schedule, live_input_ids: set[int], lifespans: dict[int, tuple
         raise CompileError(f"Stage 2 violation: cross-device edge ({p.device} -> {dev}) without COPY")
       if p.space is not MemSpace.GLOBAL:
         raise CompileError(f"Stage 2 violation: kernel param {p.id} not in GLOBAL space")
-    oa = item.out_alloc
-    if oa.space is not MemSpace.GLOBAL:
-      raise CompileError(f"Stage 2 violation: output alloc {oa.id} not in GLOBAL space")
-    produced.add(oa.id)
-    if oa.id in lifespans and oa.id not in seen_ids:
-      seen_ids.add(oa.id)
-      b, d = lifespans[oa.id]
-      pooled.append((oa.id, b, d, oa.byte_offset, oa.byte_offset + oa.nbytes, dev))
+    for oa in (item.outs() if hasattr(item, "outs") else [item.out_alloc]):
+      if oa.space is not MemSpace.GLOBAL:
+        raise CompileError(f"Stage 2 violation: output alloc {oa.id} not in GLOBAL space")
+      produced.add(oa.id)
+      if oa.id in lifespans and oa.id not in seen_ids:
+        seen_ids.add(oa.id)
+        b, d = lifespans[oa.id]
+        pooled.append((oa.id, b, d, oa.byte_offset, oa.byte_offset + oa.nbytes, dev))
 
   # Disjointness check: any two pooled buffers overlapping in bytes MUST have disjoint [birth, death]
   for i in range(len(pooled)):

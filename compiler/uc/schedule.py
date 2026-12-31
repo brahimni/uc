@@ -6,7 +6,7 @@ Turns a Stage 1 functional tensor DAG into an ordered schedule of `Kernel` launc
   * `verify_stage1` before partitioning and `verify_stage2` before execution
 """
 from __future__ import annotations
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import itertools
 import math
 import os
@@ -91,6 +91,10 @@ class ScheduleItem:
   kernel: Kernel
   out_alloc: BufferAlloc
   input_allocs: list[BufferAlloc]
+  extra: list = field(default_factory=list)      # (node, alloc): more outputs the kernel writes (Kernel.side)
+
+  def outs(self) -> list[BufferAlloc]:
+    return [self.out_alloc] + [a for _, a in self.extra]
 
 
 @dataclass
@@ -118,11 +122,11 @@ def _plan_arena(schedule: list[ScheduleItem], intermediate_ids: set[int]) -> tup
   size_bytes: dict[int, int] = {}
 
   for i, item in enumerate(schedule):
-    oa = item.out_alloc
-    if oa.id in intermediate_ids:
-      birth[oa.id] = i
-      death[oa.id] = i
-      size_bytes[oa.id] = _align64(max(1, oa.nbytes))
+    for oa in item.outs():
+      if oa.id in intermediate_ids:
+        birth[oa.id] = i
+        death[oa.id] = i
+        size_bytes[oa.id] = _align64(max(1, oa.nbytes))
     for inp in item.input_allocs:
       if inp.id in intermediate_ids:
         death[inp.id] = max(death.get(inp.id, i), i)
@@ -152,8 +156,9 @@ def _plan_arena(schedule: list[ScheduleItem], intermediate_ids: set[int]) -> tup
         still_in_use.append((d, off, sz))
     in_use = still_in_use
 
-    oa = item.out_alloc
-    if oa.id in intermediate_ids:
+    for oa in item.outs():
+      if oa.id not in intermediate_ids:
+        continue
       need = size_bytes[oa.id]
       best_idx = -1
       best_sz = 1 << 62
@@ -172,6 +177,82 @@ def _plan_arena(schedule: list[ScheduleItem], intermediate_ids: set[int]) -> tup
       in_use.append((death[oa.id], off, need))
 
   return offsets, lifespans, arena_size
+
+
+def _peel_reshape(u: UOp) -> UOp:
+  while u.op is Ops.RESHAPE:
+    u = u.src[0]
+  return u
+
+
+def _column_sum_source(s: UOp) -> tuple[UOp, int] | None:
+  """(Y, k) when S (through reshapes) = sum of Y over Y's first k axes, the rest kept in order -- Y possibly seen
+  through one permute (the bias gradient sums dpre^T over its last axis).  Otherwise None."""
+  r = _peel_reshape(s)
+  if r.op is not Ops.REDUCE or r.arg[0] != "add" or not r.arg[1]:
+    return None
+  y, axes = r.src[0], tuple(sorted(r.arg[1]))
+  order = list(range(len(shape_of(y))))
+  if y.op is Ops.PERMUTE:
+    y, order = y.src[0], list(y.arg)
+  red = [order[a] for a in axes]
+  kept = [order[a] for a in range(len(order)) if a not in axes]
+  k = len(red)
+  if red != list(range(k)) or kept != list(range(k, len(order))) or not kept:
+    return None
+  if math.prod(shape_of(s)) != math.prod(shape_of(y)[k:]):
+    return None
+  return y, k
+
+
+def _column_sum_pairs(mat_order: list[UOp], mat_nodes: set[UOp], users_of: dict) -> dict[UOp, UOp]:
+  """{S: M} where S = sum of Y over its leading axes (through reshapes) and M = half(Y), Y elementwise, not stored.
+
+  The tanh-GELU backward: dpre (f32, recomputed from the GEMM output and dh) is summed over the rows for the bias
+  gradient and rounded to bf16 for the dX and dW GEMMs.  Two kernels recompute it -- the column sum does so inside
+  its serial row loop, where the derivative's ~60 instructions per element made it compute-bound (245 us of
+  GPT-2's 423 us per layer).  One kernel computes Y once per element, stores half(Y) and accumulates the sum."""
+  pairs: dict[UOp, UOp] = {}
+  used: set[UOp] = set()
+  for s in mat_order:
+    if s in used or (src := _column_sum_source(s)) is None:
+      continue
+    y, _ = src
+    ys = shape_of(y)
+    if y in mat_nodes or y.op is Ops.TENSOR or not y.src or y.dtype != dtypes.f32:
+      continue
+    for m in users_of.get(y, ()):
+      if (m in mat_nodes and m not in used and m.op is Ops.CAST and m.dtype in (dtypes.bf16, dtypes.f16)
+          and shape_of(m) == ys):
+        pairs[s] = m
+        used.update((s, m))
+        break
+  return pairs
+
+
+def _column_sum_with_store(ki: int, s: UOp, m: UOp, buf_allocs: dict, mat_nodes: set[UOp], nodes: set[UOp]) -> ScheduleItem:
+  """One kernel for a _column_sum_pairs pair: S's reduction, with M = half(Y) stored inside its loop (Kernel.side).
+  Y's reduced axes lead, so Y[flat] = Y[red_flat * |S| + out_flat] and the store needs no index math beyond that."""
+  ctx = _KernelCtx(buf_allocs=buf_allocs)
+  shape, (y, k) = shape_of(s), _column_sum_source(s)
+  ys = shape_of(y)
+  out_alloc, m_alloc = buf_allocs[s], buf_allocs[m]
+  others = (mat_nodes - {s, m}) | {n for n in nodes if n.op is Ops.TENSOR}
+  out_ranges = tuple(ctx.new_range(d) for d in shape)
+  val = _lower_expr(s, out_ranges, ctx, others)
+  (ri,) = ctx.reduces
+  red = tuple(ri.red_ranges)
+  assert tuple(x.arg[0] for x in red) == ys[:k], (red, ys, k)
+  flat_out = _flat_index(out_ranges, shape)
+  m_idx = simplify(UOp(Ops.ADD, dtypes.i32, (UOp(Ops.MUL, dtypes.i32, (_flat_index(red, ys[:k]),
+                                                                           UOp.const(dtypes.i32, math.prod(shape)))), flat_out)))
+  m_val = UOp(Ops.CAST, m.dtype, (ri.val,))
+  ri.side = ((m_alloc, m_idx, m_val, None),)
+  k = _build_kernel(f"s2_k_{ki}", out_ranges, [val, flat_out], ctx,
+                    lambda: [StoreStmt(out_alloc, flat_out, val)], extra_params=[out_alloc, m_alloc])
+  k = replace(k, side=((m_alloc, m_idx, m_val, red + out_ranges),))
+  inp = [p for p in k.params if p.id not in (out_alloc.id, m_alloc.id)]
+  return ScheduleItem(s, k, out_alloc, inp, [(m, m_alloc)])
 
 
 ROW_FUSE_MAX = 4096   # a reduction with no parallel rows may be recomputed by at most this many threads
@@ -552,11 +633,23 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     if m not in target_set:
       intermediate_ids.add(alloc.id)
 
+  # GPU: a column sum and a stored copy of the same unstored value share one kernel (see _column_sum_pairs)
+  pairs = (_column_sum_pairs(mat_order, mat_nodes, users_of)
+           if gpu and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_COLSUM_STORE", "1") != "0" else {})
+  partner = {**pairs, **{m: s for s, m in pairs.items()}}
+  done: set[UOp] = set()
+
   # Build kernels for each non-empty materialized node
   schedule: list[ScheduleItem] = []
   for ki, m in enumerate(mat_order):
     shape = shape_of(m)
-    if math.prod(shape) == 0:
+    if math.prod(shape) == 0 or m in done:
+      continue
+    if m in partner:                       # the first of a pair: build the sum, with the copy as its side store
+      s_node = m if m in pairs else partner[m]
+      c_node = pairs[s_node]
+      done.update((s_node, c_node))
+      schedule.append(_column_sum_with_store(ki, s_node, c_node, buf_allocs, mat_nodes, nodes))
       continue
     out_alloc = buf_allocs[m]
     other_mats = (mat_nodes - {m}) | {n for n in nodes if n.op is Ops.TENSOR}
@@ -586,13 +679,15 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     # Patch byte_offset onto every pooled BufferAlloc
     patched: dict[int, BufferAlloc] = {}
     for item in schedule:
-      if item.out_alloc.id in offsets:
-        oa2 = replace(item.out_alloc, byte_offset=offsets[item.out_alloc.id])
-        patched[oa2.id] = oa2
-        item.out_alloc = oa2
+      for oa in item.outs():
+        if oa.id in offsets:
+          patched[oa.id] = replace(oa, byte_offset=offsets[oa.id])
+      item.out_alloc = patched.get(item.out_alloc.id, item.out_alloc)
+      item.extra = [(nd, patched.get(a.id, a)) for nd, a in item.extra]
     for item in schedule:
       item.input_allocs = [patched.get(p.id, p) for p in item.input_allocs]
-      item.kernel = replace(item.kernel, params=[patched.get(p.id, p) for p in item.kernel.params])
+      item.kernel = replace(item.kernel, params=[patched.get(p.id, p) for p in item.kernel.params],
+                            side=tuple((patched.get(a.id, a), i, v, r) for a, i, v, r in item.kernel.side))
 
   verify_stage2(schedule, live_input_ids, lifespans)
 
@@ -600,13 +695,13 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
   be = backend_for(dev)
   arena = be.alloc(arena_size, np.uint8, dev) if arena_size > 0 else None
   for item in schedule:
-    oa = item.out_alloc
-    st_dt = np_storage_dtype(oa.dtype)
-    if oa.id in intermediate_ids:
-      live_bufs[oa.id] = be.view(arena, st_dt, oa.size, oa.byte_offset)
-    else:
-      live_bufs[oa.id] = be.alloc(oa.size, st_dt, dev)
-      target_bufs[item.node] = Buffer(oa, live_bufs[oa.id], dev)
+    for nd, oa in [(item.node, item.out_alloc)] + item.extra:
+      st_dt = np_storage_dtype(oa.dtype)
+      if oa.id in intermediate_ids:
+        live_bufs[oa.id] = be.view(arena, st_dt, oa.size, oa.byte_offset)
+      else:
+        live_bufs[oa.id] = be.alloc(oa.size, st_dt, dev)
+        target_bufs[nd] = Buffer(oa, live_bufs[oa.id], dev)
 
   # Compile and launch in topological order
   if os.environ.get("UC_BACKEND") == "interp" and not gpu:
@@ -619,7 +714,7 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       compiled_kernels.append(ck)
       be.exec_kernel(ck, live_bufs)
     if _JIT_CAPTURE is not None:
-      outs = [item.out_alloc for item in schedule]
+      outs = [oa for item in schedule for oa in item.outs()]
       _JIT_CAPTURE.append(CapturedSchedule(
         compiled_kernels=compiled_kernels,
         arena_size=arena_size,

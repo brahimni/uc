@@ -134,6 +134,7 @@ class _Nest:
   val: UOp
   cond: UOp | None = None
   scatter: bool = False
+  side: tuple = ()               # stores inside the nest's one reduction: (alloc, idx, val, cond or None), see Kernel.side
 
 
 def _nest(k: Kernel) -> _Nest:
@@ -141,7 +142,8 @@ def _nest(k: Kernel) -> _Nest:
   while True:
     for st in body:
       if isinstance(st, (StoreStmt, ScatterAddStmt)):
-        return _Nest(tuple(outs), st.alloc, st.idx, st.val, cond, isinstance(st, ScatterAddStmt))
+        side = tuple((a, i, v, None) for a, i, v, _ in k.side)
+        return _Nest(tuple(outs), st.alloc, st.idx, st.val, cond, isinstance(st, ScatterAddStmt), side)
     inner = next((st for st in body if isinstance(st, (LoopStmt, IfStmt))), None)
     if inner is None:
       raise CompileError(f"kernel {k.name} has no store to map onto the GPU")
@@ -183,13 +185,18 @@ def _subst(root: UOp, new: dict[UOp, UOp], acc_ranges: dict[UOp, tuple[UOp, ...]
 
 def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> Kernel:
   roots = [n.val, n.idx] + ([n.cond] if n.cond is not None else [])
-  used = {p.arg[0] for p in _nodes(roots, Ops.PARAM)} | {n.alloc.id}
+  side_roots = [x for (_, i, v, c) in n.side for x in (i, v) + ((c,) if c is not None else ())]
+  used = {p.arg[0] for p in _nodes(roots + side_roots, Ops.PARAM)} | {n.alloc.id} | {a.id for a, *_ in n.side}
   ctx = _KernelCtx(buf_allocs={})
   for a in params:
     if a.id in used:
       ctx.param_for(a)
-  for acc in _nodes(roots, Ops.ACC):
-    ctx.reduces.append(_ReduceInfo(acc, acc.arg[0], UOp.const(acc.dtype, _RED_INIT[(acc.arg[0], acc.dtype)]), acc.src[1:], acc.src[0]))
+  accs = _nodes(roots, Ops.ACC)
+  if n.side and len(accs) != 1:
+    raise CompileError(f"kernel {name}: side stores need exactly one reduction, got {len(accs)}")
+  for acc in accs:
+    ctx.reduces.append(_ReduceInfo(acc, acc.arg[0], UOp.const(acc.dtype, _RED_INIT[(acc.arg[0], acc.dtype)]), acc.src[1:],
+                                   acc.src[0], n.side))
   store = (ScatterAddStmt if n.scatter else StoreStmt)(n.alloc, n.idx, n.val)
   return _build_kernel(name, tuple(outs), roots, ctx, lambda: [store if n.cond is None else IfStmt(n.cond, [store])])
 
@@ -303,8 +310,9 @@ def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
     rb, rt, rv = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X), _range(u, ExecScope.UNROLL)
     flat = simplify(_add(_add(_mul(rb, block * u), _mul(rv, block)), rt))
     m = _unravel(n.outs, flat)
+    side = tuple((a, _subst(i, m), _subst(v, m), _subst(c, m) if c is not None else None) for a, i, v, c in n.side)
     mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(n.cond, m) if n.cond is not None else None,
-                   n.scatter)
+                   n.scatter, side)
     return GpuProgram([Launch(_build(k.name, k.params, [rb, rt, rv], mapped), grid, block)], [])
   grid = -(-total // block)
   rb, rt = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X)
@@ -314,8 +322,22 @@ def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
     cond = inside if cond is None else UOp(Ops.AND, dtypes.bool, (inside, cond))
     flat = UOp(Ops.MIN, dtypes.i32, (flat, _c(total - 1)))
   m = _unravel(n.outs, simplify(flat))
-  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(cond, m) if cond is not None else None, n.scatter)
+  side = tuple((a, _subst(i, m), _subst(v, m), _and(_subst(c, m) if c is not None else None, cond)) for a, i, v, c in n.side)
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(cond, m) if cond is not None else None, n.scatter,
+                 side)
   return GpuProgram([Launch(_build(k.name, k.params, [rb, rt], mapped), grid, block)], [])
+
+
+def _and(a: UOp | None, b: UOp | None) -> UOp | None:
+  return b if a is None else a if b is None else UOp(Ops.AND, dtypes.bool, (a, b))
+
+
+def _side_map(k: Kernel) -> GpuProgram:
+  """A kernel's side store (Kernel.side) as a map of its own: one thread per element of the stored value."""
+  launches = []
+  for alloc, idx, val, ranges in k.side:
+    launches += _map(k, _Nest(tuple(ranges), alloc, idx, val)).launches
+  return GpuProgram(launches, [])
 
 
 DET_SCALE = 2 ** 40         # UC_DETERMINISTIC fixed point: |partial sums| < 2^23, resolution 2^-40
@@ -430,7 +452,10 @@ def _split(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
     val = simplify(UOp(Ops.WHERE, a.dtype, (inside, _subst(a.src[0], m), init)))
     tmp = BufferAlloc(-next(_tmp_ids), S * outs, a.dtype, device=n.alloc.device)
     temps.append(tmp)
-    part = _Nest((rs, *n.outs), tmp, simplify(_add(_mul(rs, outs), flat_out)), UOp(Ops.ACC, a.dtype, (val, rc), a.arg))
+    side = tuple((sa, _subst(si, m), _subst(sv, m), _and(_subst(sc, m) if sc is not None else None, inside))
+                 for sa, si, sv, sc in n.side)        # the value the column sum reads, stored once per element
+    part = _Nest((rs, *n.outs), tmp, simplify(_add(_mul(rs, outs), flat_out)), UOp(Ops.ACC, a.dtype, (val, rc), a.arg),
+                 side=side)
     launches += _map(Kernel(f"{k.name}_part{i}", k.params + [tmp], k.body), part).launches
     rg = _range(S, ExecScope.SERIAL)
     ld = UOp(Ops.LOAD, a.dtype, (UOp(Ops.PARAM, a.dtype, (), (tmp.id, tmp.size)), simplify(_add(_mul(rg, outs), flat_out))))
@@ -750,12 +775,19 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
     legal["gemm"] = lambda: gemm
   if (seed := os.environ.get("UC_OPT_FUZZ")) is not None:
     choice = random.Random(int(seed)).choice(sorted(legal))
+    if n.side and choice not in ("split", "map"):         # those two write side stores; the rest need a map for them
+      rest = legal[choice]() if choice == "gemm" else optimize_kernel_gpu(replace(k, side=()), arch, sms)
+      return replace(rest, launches=_side_map(k).launches + rest.launches, kind=choice)
     return replace(legal[choice](), kind=choice)
 
   if gemm is not None:
     return replace(gemm, kind=f"gemm {gemm.launches[0].kernel.plan.half or 'f32'}")
   if columns and (row is None or _bound(row) == outs):
-    return replace(_split(k, n, accs), kind="split")
+    return replace(_split(k, n, accs), kind="split+store" if n.side else "split")
+  if n.side:                     # only `split` writes side stores: store them with their own map, then map the rest
+    side_prog = _side_map(k)
+    rest = optimize_kernel_gpu(replace(k, side=()), arch, sms)
+    return replace(rest, launches=side_prog.launches + rest.launches)
   if row is None:
     return replace(_map(k, n), kind="map+reduce")
   if _bound(row) < outs:                                   # inner loops reuse the reductions: map would recompute them

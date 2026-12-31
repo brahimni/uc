@@ -78,7 +78,8 @@ class Ops(Enum):
   ASSIGN = auto()
   GATHER = auto()
   SCATTER_ADD = auto()
-  ATTENTION = auto()     # fused scaled-dot-product attention (week 9): src (q, k, v), arg (causal,)
+  ATTENTION = auto()     # fused scaled-dot-product attention (week 9): src (q, k, v), arg (causal,); backward modes
+                         # arg (causal, mode), mode lse/dq/dkv, src (q, k, v[, dO, lse, delta]): see opt_gpu.AttentionPlan
   REDISTRIBUTE = auto()
 
   # Untyped lambda calculus (Week 1.3)

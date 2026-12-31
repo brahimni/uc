@@ -52,7 +52,14 @@ class GemmPlan:
 
 @dataclass(frozen=True)
 class AttentionPlan:
-  """One block per 64 queries of one head; keys and values stream through shared memory (online softmax)."""
+  """One block per 64 queries (or, for dkv, 64 keys) of one head; the other side streams through shared memory.
+
+  mode  fwd  O = softmax(Q K^T / sqrt(D)) V                         online softmax (FlashAttention)
+        lse  L = logsumexp(Q K^T / sqrt(D)) per query row, in f32   the statistic the backward pass needs
+        dq   dQ = dS K / sqrt(D)                                    FlashAttention-2 backward, query-major
+        dkv  [dK | dV], packed along the last axis:                 FlashAttention-2 backward, key-major
+             dV = P^T dO,  dK = dS^T Q / sqrt(D)
+  with P = exp(S - L) recomputed from L, dP = dO V^T and dS = P * (dP - delta), delta = rowsum(dO * O)."""
   G: int; T: int; S: int; D: int; E: int      # heads * batch, queries, keys, key width, value width
   vg: UOp; vt: UOp; vs: UOp; vd: UOp; ve: UOp
   q: UOp; k: UOp; v: UOp
@@ -60,9 +67,16 @@ class AttentionPlan:
   half: DType
   acc: UOp; alloc: BufferAlloc; idx: UOp; val: UOp
   TQ: int = 64; KT: int = 32
+  mode: str = "fwd"
+  do: UOp | None = None                       # dO(vg, vt, ve), lse(vg, vt), delta(vg, vt): the backward modes' inputs
+  lse: UOp | None = None
+  delta: UOp | None = None
+  idx2: UOp | None = None                     # dkv: where dV goes (idx is where dK goes)
 
   @property
-  def flops(self) -> int: return 2 * self.G * self.T * self.S * (self.D + self.E) // (2 if self.causal else 1)
+  def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
+    w = {"fwd": self.D + self.E, "lse": self.D, "dq": 2 * self.D + self.E, "dkv": 2 * (self.D + self.E)}[self.mode]
+    return 2 * self.G * self.T * self.S * w // (2 if self.causal else 1)
 
 
 @dataclass(frozen=True)
@@ -287,23 +301,45 @@ def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int) -> GpuProgram | 
 # Fused attention (week 9)
 # ---------------------------------------------------------------------------
 ATTENTION_MAX_DIM = 128     # q, k and v tiles share 48 KB, and the output accumulators must fit in registers
+ATTENTION_BWD_MAX_DIM = 64  # the backward kernels stage two layouts of two operands: wider heads need > 48 KB
+
+
+def attention_mode(node: UOp) -> str:
+  return node.arg[1] if len(node.arg) > 1 else "fwd"
 
 
 def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: dict, mats: set[UOp]) -> Kernel:
-  q, k, v = node.src
+  mode = attention_mode(node)
+  q, k, v = node.src[:3]
   (B, H, T, D), (_, Hk, S, _), E = shape_of(q), shape_of(k), shape_of(v)[3]
   ctx = _KernelCtx(buf_allocs=buf_allocs)
   vg, vt, vs, vd, ve = (_range(d, ExecScope.SERIAL) for d in (B * H, T, S, D, E))
   b, h = _unravel_index(vg, (B, H))
   hk = simplify(UOp(Ops.DIV, dtypes.i32, (h, _c(H // Hk))))          # grouped-query attention is index math
-  qe, ke, ve_ = (simplify(_lower_expr(u, ix, ctx, mats)) for u, ix in ((q, (b, h, vt, vd)), (k, (b, hk, vs, vd)), (v, (b, hk, vs, ve))))
+  low = lambda u, ix: simplify(_lower_expr(u, ix, ctx, mats))
+  qe, ke, ve_ = low(q, (b, h, vt, vd)), low(k, (b, hk, vs, vd)), low(v, (b, hk, vs, ve))
+  do = lse = delta = idx2 = None
+  if mode in ("dq", "dkv"):
+    do, lse, delta = low(node.src[3], (b, h, vt, ve)), low(node.src[4], (b, h, vt)), low(node.src[5], (b, h, vt))
   ctx.param_for(out)
   hole = UOp(Ops.ACC, dtypes.f32, (), ("add", 0))
-  val = UOp(Ops.CAST, node.dtype, (hole,))
-  p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], node.dtype,
-                    hole, out, _flat_index((vg, vt, ve), (B * H, T, E)), val)
+  half = q.dtype
+  val = hole if mode == "lse" else UOp(Ops.CAST, node.dtype, (hole,))
+  if mode == "fwd":
+    idx = _flat_index((vg, vt, ve), (B * H, T, E))
+  elif mode == "lse":
+    idx = _flat_index((vg, vt), (B * H, T))
+  elif mode == "dq":
+    idx = _flat_index((vg, vt, vd), (B * H, T, D))
+  else:
+    row = _add(_mul(_add(_mul(vg, S), vs), D + E), _c(D))
+    idx, idx2 = simplify(_add(_mul(_add(_mul(vg, S), vs), D + E), vd)), simplify(_add(row, ve))
+  p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
+                    hole, out, idx, val, mode=mode, do=do, lse=lse, delta=delta, idx2=idx2)
   allocs = {a.id: a for a in ctx.params}
-  _verify_stmts(expr_stmts([qe, ke, ve_, p.idx], ctx.params) + [StoreStmt(out, p.idx, val)], allocs, {})
+  exprs = [e for e in (qe, ke, ve_, do, lse, delta, idx, idx2) if e is not None]
+  stores = [StoreStmt(out, i, val) for i in (idx, idx2) if i is not None]
+  _verify_stmts(expr_stmts(exprs, ctx.params) + stores, allocs, {})
   return Kernel(name, list(ctx.params), [], plan=p)
 
 
@@ -314,7 +350,8 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
   """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
-    return GpuProgram([Launch(k, p.G * -(-p.T // p.TQ), p.TQ // 16 * 32)], [], "attention")
+    rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
+    return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // 16 * 32)], [], f"attention {p.mode}")
   n = _nest(k)
   if n.scatter:
     return replace(_scatter(k, n), kind="scatter")

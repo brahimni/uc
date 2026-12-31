@@ -360,6 +360,8 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       continue
     if n in target_set or n.op in (Ops.CONTIGUOUS, Ops.SCATTER_ADD, Ops.ATTENTION):
       mat_nodes.add(n)
+      if n.op is Ops.ATTENTION:          # the backward's row statistics are read per tile, not recomputed
+        mat_nodes.update(x for x in n.src[3:] if x.op is Ops.REDUCE)
     elif n.op is Ops.REDUCE and len(n.arg[1]) > 0 and _needs_mat_reduce(n):
       mat_nodes.add(n)
 

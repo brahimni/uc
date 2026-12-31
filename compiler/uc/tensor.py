@@ -932,16 +932,18 @@ class Tensor:
     return -picked.mean()
 
   def _fused_attention_ok(self, k: Tensor, v: Tensor) -> bool:
-    """Week 9: one tensor-core kernel with online softmax.  Forward only: training uses the unfused graph."""
-    from uc.opt_gpu import ATTENTION_MAX_DIM
+    """Week 9: one tensor-core kernel with online softmax.  With gradients, autodiff adds three more (uc.autodiff:
+    _attention_vjp), which stage more tiles: heads up to ATTENTION_BWD_MAX_DIM wide.  UC_FUSED_ATTN=0 turns it off."""
+    from uc.opt_gpu import ATTENTION_BWD_MAX_DIM, ATTENTION_MAX_DIM
     ts = (self, k, v)
     if any(t._placement is not None or t.dtype != self.dtype for t in ts) or self.dtype not in (dtypes.bf16, dtypes.f16):
       return False
-    if Tensor._grad_enabled and any(t.requires_grad for t in ts):
+    width = max(self.shape[3], v.shape[3])
+    if Tensor._grad_enabled and any(t.requires_grad for t in ts) and width > ATTENTION_BWD_MAX_DIM:
       return False
     dev = normalize_device(self._device)
-    return (dev.startswith("CUDA") and os.environ.get("UC_OPT") != "0" and all(t.numel() for t in ts)
-            and max(self.shape[3], v.shape[3]) <= ATTENTION_MAX_DIM and backend_for(dev).has_tensor_cores(dev))
+    return (dev.startswith("CUDA") and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_FUSED_ATTN") != "0"
+            and all(t.numel() for t in ts) and width <= ATTENTION_MAX_DIM and backend_for(dev).has_tensor_cores(dev))
 
   def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False) -> Tensor:
     B, H, T, D = self.shape

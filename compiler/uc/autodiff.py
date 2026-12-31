@@ -198,10 +198,33 @@ def _vjp_uop(u: UOp, g: UOp) -> tuple[UOp | None, ...]:
       cnt_exp = _unreduce(cnt, axes, xs)
       return (UOp(Ops.DIV, dt, (UOp(Ops.MUL, dt, (g_exp, eq_f)), cnt_exp)),)
 
+  if op is Ops.ATTENTION:
+    return _attention_vjp(u, g)
+
   if op in (Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.AND, Ops.OR, Ops.XOR, Ops.NOT, Ops.SHL, Ops.SHR):
     return (None,) * len(u.src)
 
   raise CompileError(f"autodiff: no VJP rule for {op.name}")
+
+
+def _attention_vjp(u: UOp, g: UOp) -> tuple[UOp, UOp, UOp]:
+  """Fused attention backward (FlashAttention-2).  Three tensor-core kernels instead of the T x S matrices:
+  L = logsumexp of the scores, dQ, and [dK | dV] packed.  delta = rowsum(dO * O) is an ordinary row reduction."""
+  causal = u.arg[0]
+  q, k, v = u.src
+  (B, H, T, D), (_, Hk, S, _), E = shape_of(q), shape_of(k), shape_of(v)[3]
+  f32 = lambda x: UOp(Ops.CAST, dtypes.f32, (x,))
+  lse = UOp(Ops.ATTENTION, dtypes.f32, (q, k, v), (causal, "lse"))
+  delta = UOp(Ops.REDUCE, dtypes.f32, (UOp(Ops.MUL, dtypes.f32, (f32(g), f32(u))),), ("add", (3,)))
+  ins = (q, k, v, g, lse, delta)
+  dq = UOp(Ops.ATTENTION, q.dtype, ins, (causal, "dq"))
+  dkv = UOp(Ops.ATTENTION, q.dtype, ins, (causal, "dkv"))              # (B, H, S, D + E), per query head
+  if Hk != H:                                                          # grouped-query: sum each group's heads
+    grouped = UOp(Ops.RESHAPE, q.dtype, (dkv,), (B, Hk, H // Hk, S, D + E))
+    dkv = UOp(Ops.REDUCE, q.dtype, (grouped,), ("add", (2,)))
+  dk = UOp(Ops.SHRINK, q.dtype, (dkv,), ((0, B), (0, Hk), (0, S), (0, D)))
+  dv = UOp(Ops.SHRINK, q.dtype, (dkv,), ((0, B), (0, Hk), (0, S), (D, D + E)))
+  return dq, dk, dv
 
 
 def backward(loss) -> None:

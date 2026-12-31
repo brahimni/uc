@@ -536,10 +536,14 @@ class Tensor:
   def cos(self): return (self + (math.pi / 2.0)).sin()
   def abs(self): return (self < 0.0).where(-self, self) if self.dtype.is_float else (self < 0).where(-self, self)
   def relu(self): return (self > (0.0 if self.dtype.is_float else 0)).where(self, 0.0 if self.dtype.is_float else 0)
-  def sigmoid(self): return (1.0 + (-self).exp()).reciprocal()
+  def sigmoid(self):
+    # from z = e^-|x| in (0, 1]: 1 / (1 + e^-x) overflows to inf for x < -88, and its gradient to 0 * inf = nan
+    z = (-self.abs()).exp()
+    r = (1.0 + z).reciprocal()
+    return (self < 0.0).where(z * r, r)
   def tanh(self):
-    e2x = (2.0 * self).exp()
-    return (e2x - 1.0) / (e2x + 1.0)
+    # 2 sigmoid(2x) - 1: (e^2x - 1) / (e^2x + 1) is inf / inf = nan once e^2x overflows (x > 44)
+    return 2.0 * (2.0 * self).sigmoid() - 1.0
   def silu(self): return self * self.sigmoid()
   def gelu(self):
     # tanh approximation (GPT-2)

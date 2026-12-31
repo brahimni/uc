@@ -147,6 +147,30 @@ class _KernelCtx:
     return UOp(Ops.RANGE, dtypes.i32, (), (bound, rid, ExecScope.SERIAL))
 
 
+def _onehot_pick(u: UOp, inner: tuple, red_ranges: tuple, red_dims: list, axes: tuple, ctx, mat_set) -> UOp | None:
+  """sum over r of where(r == e, x(r), 0), e not depending on r, is where(0 <= e < D, x(e), 0): one read instead of
+  a pass over the axis.  Cross-entropy's one-hot pick of the target logit (whose gradient stays elementwise, where a
+  gather's would be a scatter)."""
+  w = u.src[0]
+  if u.arg[0] != "add" or len(axes) != 1 or w.op is not Ops.WHERE:
+    return None
+  r, D = red_ranges[0], red_dims[0]
+  zero = simplify(_lower_expr(w.src[2], inner, ctx, mat_set))
+  cond = simplify(_lower_expr(w.src[0], inner, ctx, mat_set))
+  if zero.op is not Ops.CONST or zero.arg != 0 or cond.op is not Ops.CMPEQ:
+    return None
+  a, b = cond.src
+  e = b if a is r else a if b is r else None
+  if e is None or r in free_ranges(e) or e.dtype != dtypes.i32:
+    return None
+  ec = simplify(UOp(Ops.MAX, dtypes.i32, (_c_i32(0), UOp(Ops.MIN, dtypes.i32, (e, _c_i32(D - 1))))))
+  at = tuple(ec if x is r else x for x in inner)
+  x = _lower_expr(w.src[1], at, ctx, mat_set)
+  inside = UOp(Ops.AND, dtypes.bool, (UOp(Ops.CMPLT, dtypes.bool, (e, _c_i32(D))),
+                                      UOp(Ops.NOT, dtypes.bool, (UOp(Ops.CMPLT, dtypes.bool, (e, _c_i32(0))),))))
+  return UOp(Ops.WHERE, u.dtype, (simplify(inside), x if x.dtype == u.dtype else UOp(Ops.CAST, u.dtype, (x,)), UOp.const(u.dtype, 0)))
+
+
 def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp]) -> UOp:
   key = (u, idxs)
   if key in ctx.memo:
@@ -161,6 +185,8 @@ def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp
     res = UOp(Ops.LOAD, u.dtype, (p, flat))
   elif u.op is Ops.CONST:
     res = u
+  elif u.op is Ops.IOTA:
+    res = idxs[u.arg[1]]
   elif u.op is Ops.CONTIGUOUS or u.op is Ops.DETACH:
     # Unmaterialized contiguous/detach: pass straight through
     res = _lower_expr(u.src[0], idxs, ctx, mat_set)
@@ -266,6 +292,10 @@ def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp
           else:
             inner_list.append(idxs[oi])
             oi += 1
+        pick = _onehot_pick(u, tuple(inner_list), red_ranges, red_dims, axes, ctx, mat_set)
+        if pick is not None:
+          ctx.memo[key] = pick
+          return pick
         val = simplify(_lower_expr(u.src[0], tuple(inner_list), ctx, mat_set))
         init_c = UOp.const(u.dtype, init_val)
         aid = next(ctx.acc_ctr)

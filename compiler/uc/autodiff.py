@@ -58,7 +58,7 @@ def _vjp_uop(u: UOp, g: UOp) -> tuple[UOp | None, ...]:
   dt = u.dtype
   s = shape_of(u)
 
-  if op is Ops.CONST or op is Ops.TENSOR or op is Ops.DETACH:
+  if op is Ops.CONST or op is Ops.TENSOR or op is Ops.DETACH or op is Ops.IOTA:
     return (None,) * len(u.src)
 
   if op is Ops.CONTIGUOUS:

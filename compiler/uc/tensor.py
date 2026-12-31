@@ -265,6 +265,12 @@ class Tensor:
     return cls(np.arange(start, stop, step, dtype=_value_dtype(dtype)), dtype=dtype, device=device)
 
   @classmethod
+  def iota(cls, shape: tuple, axis: int, device: str | None = None) -> Tensor:
+    """i32 tensor whose value is the index along `axis`: arange without a buffer (it lowers to the loop index)."""
+    from uc.schedule import normalize_device
+    return cls._from_uop(UOp(Ops.IOTA, dtypes.i32, (), (tuple(shape), axis % len(shape))), (), normalize_device(device))
+
+  @classmethod
   def eye(cls, n: int, dtype: DType = dtypes.f32, device: str | None = None) -> Tensor:
     return cls(np.eye(n, dtype=_value_dtype(dtype)), dtype=dtype, device=device)
 
@@ -609,17 +615,19 @@ class Tensor:
     big = Tensor.full(self.shape, d, dtype=dtypes.i32, device=self._device)
     return is_max.where(idxs, big).min(axis=a)
 
+  # The max only keeps exp() in range: these functions do not depend on it, so it is detached.  Differentiating
+  # through it adds a term that is zero in exact arithmetic and costs passes over the input (the argmax one-hot).
   def logsumexp(self, axis: int = -1) -> Tensor:
-    m = self.max(axis=axis, keepdim=True)
+    m = self.max(axis=axis, keepdim=True).detach()
     return m.squeeze(axis) + (self - m).exp().sum(axis=axis).log()
 
   def softmax(self, axis: int = -1) -> Tensor:
-    m = self.max(axis=axis, keepdim=True)
+    m = self.max(axis=axis, keepdim=True).detach()
     e = (self - m).exp()
     return e * e.sum(axis=axis, keepdim=True).reciprocal()
 
   def log_softmax(self, axis: int = -1) -> Tensor:
-    m = self.max(axis=axis, keepdim=True)
+    m = self.max(axis=axis, keepdim=True).detach()
     shifted = self - m
     return shifted - shifted.exp().sum(axis=axis, keepdim=True).log()
 
@@ -951,7 +959,7 @@ class Tensor:
     # zeroed (N, C) buffer (3.3 GB for GPT-2's logits, twice that as UC_DETERMINISTIC's int64 accumulator).
     lsm = self.log_softmax(axis=-1)
     n, C = self.shape
-    cols = Tensor.arange(C, dtype=dtypes.i32, device=self._device).reshape(1, C)
+    cols = Tensor.iota((1, C), 1, device=self._device)          # an index, not a buffer
     hit = cols == labels.cast(dtypes.i32).reshape(n, 1)
     picked = hit.where(lsm, 0.0).sum(axis=-1)
     return -picked.mean()

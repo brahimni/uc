@@ -14,6 +14,7 @@ the block together.  Everything maps to gridDim.x, because y and z stop at 65535
 """
 from __future__ import annotations
 from dataclasses import dataclass, replace
+import functools
 import itertools
 import math
 import os
@@ -25,8 +26,8 @@ from uc.legalize import HALVES
 from uc.linearize import ComputeStmt, IfStmt, Kernel, LoadStmt, LoopStmt, ScatterAddStmt, StoreStmt
 from uc.parse import shape_of
 from uc.rangeify import _RED_INIT, _KernelCtx, _ReduceInfo, _build_kernel, _flat_index, _lower_expr, _unravel_index, free_ranges
-from uc.symbolic import _flatten_add, simplify
-from uc.uop import Ops, UOp
+from uc.symbolic import _flatten_add, exec_alu, simplify
+from uc.uop import ALU1_OPS, ALU2_OPS, Ops, UOp
 from uc.verify import _verify_stmts
 
 BLOCK = 256                 # threads per block when there is enough work
@@ -182,6 +183,46 @@ def _reads_contiguously(e: UOp, r: UOp) -> bool:
   return any(_linear_coef(ld.src[1], r) == 1 for ld in _nodes([e], Ops.LOAD))
 
 
+def _eval_index(u: UOp, env: dict[UOp, int], memo: dict) -> int | None:
+  """An integer index expression at one point; None if it reads memory (a gather) or uses an unknown op."""
+  if u in memo:
+    return memo[u]
+  if u.op is Ops.CONST:
+    v = u.arg
+  elif u.op is Ops.RANGE:
+    v = env.get(u, 0)
+  elif u.op in (ALU1_OPS | ALU2_OPS) or u.op is Ops.WHERE:
+    args = [_eval_index(s, env, memo) for s in u.src]
+    if any(a is None for a in args):
+      return None
+    v = exec_alu(u.op, u.dtype, tuple(args))
+  else:
+    return None
+  memo[u] = v
+  return v
+
+
+def _mostly_contiguous(e: UOp, r: UOp, samples: int = 32) -> bool:
+  """When range r steps by 1, does some load of e step by exactly 1 element, at 3 in 4 random points?  Catches
+  layouts _linear_coef cannot: a head-split view (o // 64 * 65536 + o % 64, contiguous in runs of 64) and a
+  concatenation (one clamped load per piece; at any point the live piece steps by 1)."""
+  rng, bound = random.Random(0), r.arg[0]
+  loads = [ld.src[1] for ld in _nodes([e], Ops.LOAD)]
+  rs = sorted({x for idx in loads for x in idx.toposort() if x.op is Ops.RANGE}, key=lambda u: u._id)
+  if bound < 2 or r not in rs:
+    return False
+  hits = 0
+  for _ in range(samples):
+    env = {x: rng.randrange(x.arg[0]) for x in rs}
+    env[r] = rng.randrange(bound - 1)
+    for idx in loads:
+      a, b = _eval_index(idx, env, {}), _eval_index(idx, {**env, r: env[r] + 1}, {})
+      if a is not None and b is not None and b - a == 1:
+        hits += 1
+        break
+  return hits * 4 >= samples * 3
+
+
 def expr_stmts(roots: list[UOp], params: list[BufferAlloc]) -> list:
   """Loads and computes, in dependency order, that evaluate `roots`."""
   allocs = {a.id: a for a in params}
@@ -277,6 +318,42 @@ def _two_stage(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
     m2[a] = UOp(Ops.ACC, a.dtype, (UOp(Ops.LOAD, a.dtype, (UOp(Ops.PARAM, a.dtype, (), (tmp.id, grid)), rg)), rg), a.arg)
   final = _Nest((), n.alloc, _subst(n.idx, m2), _subst(n.val, m2))
   launches.append(Launch(_build(k.name, k.params + temps, [], final), 1, _threads(max(t.size for t in temps))))
+  return GpuProgram(launches, temps)
+
+
+SPLIT_MIN_RED = 512         # split a reduction across blocks only when it is at least this long ...
+SPLIT_TARGET_BLOCKS = 528   # ... into enough slices for about 4 blocks per SM of an H100 (132 SMs)
+
+
+def _split(k: Kernel, n: _Nest, accs: list[UOp]) -> GpuProgram:
+  """Few outputs, long reductions that read along an output axis (column sums: bias and layernorm-weight gradients).
+  One thread per output, as in `map`, would leave most of the GPU idle: GPT-2's qkv bias gradient ran 9 blocks over
+  16384 rows each.  Cut every reduction into S slices: thread (s, o) sums slice s of output o into tmp[s, o]
+  (consecutive threads, consecutive outputs: the reads coalesce), then a map adds the S partials of each output in
+  order, which keeps the result deterministic, and applies the epilogue."""
+  outs = _bound(n.outs)
+  S = max(1, min(-(-SPLIT_TARGET_BLOCKS * BLOCK // outs), max(_bound(a.src[1:]) for a in accs) // 64))
+  strides = [math.prod(r.arg[0] for r in n.outs[i + 1:]) for i in range(len(n.outs))]
+  flat_out = simplify(functools.reduce(_add, (_mul(r, st) for r, st in zip(n.outs, strides)), _c(0)))
+  launches, temps, m2 = [], [], {}
+  for i, a in enumerate(accs):
+    total = _bound(a.src[1:])
+    chunk = -(-total // S)
+    init = UOp.const(a.dtype, _RED_INIT[(a.arg[0], a.dtype)])
+    rs, rc = _range(S, ExecScope.SERIAL), _range(chunk, ExecScope.SERIAL)
+    flat = _add(_mul(rs, chunk), rc)
+    inside = UOp(Ops.CMPLT, dtypes.bool, (flat, _c(total)))
+    m = _unravel(a.src[1:], simplify(UOp(Ops.MIN, dtypes.i32, (flat, _c(total - 1)))))
+    val = simplify(UOp(Ops.WHERE, a.dtype, (inside, _subst(a.src[0], m), init)))
+    tmp = BufferAlloc(-next(_tmp_ids), S * outs, a.dtype, device=n.alloc.device)
+    temps.append(tmp)
+    part = _Nest((rs, *n.outs), tmp, simplify(_add(_mul(rs, outs), flat_out)), UOp(Ops.ACC, a.dtype, (val, rc), a.arg))
+    launches += _map(Kernel(f"{k.name}_part{i}", k.params + [tmp], k.body), part).launches
+    rg = _range(S, ExecScope.SERIAL)
+    ld = UOp(Ops.LOAD, a.dtype, (UOp(Ops.PARAM, a.dtype, (), (tmp.id, tmp.size)), simplify(_add(_mul(rg, outs), flat_out))))
+    m2[a] = UOp(Ops.ACC, a.dtype, (ld, rg), a.arg)
+  final = _Nest(n.outs, n.alloc, n.idx, _subst(n.val, m2))
+  launches += _map(Kernel(k.name, k.params + temps, k.body), final).launches
   return GpuProgram(launches, temps)
 
 
@@ -421,6 +498,11 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
     legal["row"] = lambda: _row(k, n, row, accs)
     if outs == 1 and not nested:
       legal["two_stage"] = lambda: _two_stage(k, n, accs)
+  # column sums: reductions that read along the fastest output axis, too few outputs to fill the GPU
+  columns = (not nested and outs > 1 and red >= SPLIT_MIN_RED and outs < SPLIT_TARGET_BLOCKS * BLOCK
+             and all(_mostly_contiguous(a.src[0], n.outs[-1]) and not _mostly_contiguous(a.src[0], a.src[-1]) for a in accs))
+  if columns:
+    legal["split"] = lambda: _split(k, n, accs)
   gemm = match_gemm(k, n, accs, arch)
   if gemm is not None:
     legal["gemm"] = lambda: gemm
@@ -430,6 +512,8 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
 
   if gemm is not None:
     return replace(gemm, kind=f"gemm {gemm.launches[0].kernel.plan.half or 'f32'}")
+  if columns and (row is None or _bound(row) == outs):
+    return replace(_split(k, n, accs), kind="split")
   if row is None:
     return replace(_map(k, n), kind="map+reduce")
   if _bound(row) < outs:                                   # inner loops reuse the reductions: map would recompute them

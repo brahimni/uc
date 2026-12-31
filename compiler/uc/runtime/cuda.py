@@ -82,7 +82,10 @@ def _load(names: list[str], api: dict, what: str) -> ctypes.CDLL:
 # NVRTC
 # ---------------------------------------------------------------------------
 class Nvrtc:
-  """Compiles CUDA C to PTX.  Needs no GPU."""
+  """Compiles CUDA C to machine code (cubin) for the GPU's exact architecture, or to PTX.  Needs no GPU.
+
+  Cubin by default: a driver older than NVRTC cannot JIT NVRTC's PTX (CUDA_ERROR_UNSUPPORTED_PTX_VERSION), but it
+  loads cubin.  PTX when NVRTC lacks the GPU's architecture (PTX is forward compatible) or with UC_PTX=1."""
 
   def __init__(self, path: str | None = None):
     path = path or os.environ.get("UC_LIBNVRTC")
@@ -95,6 +98,10 @@ class Nvrtc:
     archs = (c_int * n.value)()
     self.lib.nvrtcGetSupportedArchs(archs)
     self.archs = sorted(archs)
+    self.has_cubin = hasattr(self.lib, "nvrtcGetCUBIN") and os.environ.get("UC_PTX") != "1"
+    if self.has_cubin:
+      for fn in ("nvrtcGetCUBINSize", "nvrtcGetCUBIN"):
+        getattr(self.lib, fn).argtypes, getattr(self.lib, fn).restype = [c_void_p, POINTER(c_size_t) if fn.endswith("Size") else c_char_p], c_int
 
   def target(self, arch: int) -> int:
     """The newest architecture NVRTC knows that is <= the GPU's: PTX is forward compatible."""
@@ -103,11 +110,16 @@ class Nvrtc:
       raise CudaError(f"NVRTC {self.version} supports {self.archs}, not this GPU's compute capability {arch / 10}")
     return ok[-1]
 
+  def cubin(self, arch: int) -> bool:
+    return self.has_cubin and arch in self.archs
+
   def compile(self, src: str, arch: int) -> bytes:
     prog = c_void_p()
     self.lib.nvrtcCreateProgram(byref(prog), src.encode(), b"k.cu", 0, None, None)
+    cubin = self.cubin(arch)
     try:
-      opts = [f"--gpu-architecture=compute_{self.target(arch)}".encode(), b"-default-device"]    # fast math stays off
+      gpu = f"sm_{arch}" if cubin else f"compute_{self.target(arch)}"
+      opts = [f"--gpu-architecture={gpu}".encode(), b"-default-device"]    # fast math stays off
       if self.lib.nvrtcCompileProgram(prog, len(opts), (c_char_p * len(opts))(*opts)) != 0:
         n = c_size_t()
         self.lib.nvrtcGetProgramLogSize(prog, byref(n))
@@ -115,6 +127,11 @@ class Nvrtc:
         self.lib.nvrtcGetProgramLog(prog, log)
         raise CompileError(f"NVRTC failed:\n{log.value.decode(errors='replace')}\n--- CUDA source ---\n{src}")
       n = c_size_t()
+      if cubin:
+        self.lib.nvrtcGetCUBINSize(prog, byref(n))
+        out = ctypes.create_string_buffer(n.value)
+        self.lib.nvrtcGetCUBIN(prog, out)
+        return out.raw
       self.lib.nvrtcGetPTXSize(prog, byref(n))
       ptx = ctypes.create_string_buffer(n.value + 1)
       self.lib.nvrtcGetPTX(prog, ptx)
@@ -123,8 +140,9 @@ class Nvrtc:
       self.lib.nvrtcDestroyProgram(byref(prog))
 
   def compile_cached(self, src: str, arch: int) -> bytes:
-    key = hashlib.sha256(f"{self.version} {self.target(arch)}\n{src}".encode()).hexdigest()[:24]
-    path = _cache_dir() / f"uc_{key}.ptx"
+    kind = f"sm_{arch}" if self.cubin(arch) else f"compute_{self.target(arch)}"
+    key = hashlib.sha256(f"{self.version} {kind}\n{src}".encode()).hexdigest()[:24]
+    path = _cache_dir() / f"uc_{key}.{'cubin' if self.cubin(arch) else 'ptx'}"
     if path.exists():
       return path.read_bytes()
     stats.compiles += 1
@@ -267,6 +285,7 @@ class CompiledKernel:
   temps: tuple[tuple[int, int, object], ...]   # (alloc id, size, numpy dtype)
   flops: int
   nbytes: int
+  kind: str = ""
 
 
 def alloc(size: int, np_dtype, device_name: str) -> CudaArray:
@@ -296,7 +315,41 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
   dev = device(device_name)
   prog = optimize_kernel_gpu(kernel, dev.arch)
   steps = tuple(_Step(dev.function(render_launch(l)), l.grid, l.block, tuple(p.id for p in l.kernel.params)) for l in prog.launches)
-  return CompiledKernel(kernel.name, dev, steps, tuple((t.id, t.size, t.dtype.np) for t in prog.temps), kernel.est_flops(), kernel.est_bytes())
+  flops = prog.launches[0].kernel.plan.flops if prog.kind.startswith(("gemm", "attention")) else kernel.est_flops()
+  name = kernel.name
+  if prog.kind.startswith("gemm"):        # for profiles: shape, which operand axis is contiguous, ops per operand load
+    from uc.uop import ALU1_OPS, ALU2_OPS
+    g = prog.launches[0].kernel.plan
+    ops = lambda e: sum(1 for u in e.toposort() if u.op in ALU1_OPS or u.op in ALU2_OPS)
+    name = (f"{kernel.name} B{g.B} M{g.M} N{g.N} K{g.K} a:{'k' if g.a_fast_k else 'm'}-fast b:{'k' if g.b_fast_k else 'n'}-fast"
+            f" ops a{ops(g.a)} b{ops(g.b)}")
+  return CompiledKernel(name, dev, steps, tuple((t.id, t.size, t.dtype.np) for t in prog.temps), flops,
+                        kernel.est_bytes(), prog.kind)
+
+
+# UC_PROFILE=1: wait for every kernel and time it; a table per kernel kind is printed at exit.  Serializes the GPU.
+PROFILE: dict[tuple[str, str], list] = {}
+_PROFILING = os.environ.get("UC_PROFILE") == "1"
+if _PROFILING:
+  import atexit, time as _time
+
+  def _report():
+    if not PROFILE:
+      return
+    rows = sorted(PROFILE.items(), key=lambda kv: -kv[1][1])
+    total = sum(v[1] for v in PROFILE.values())
+    by_kind: dict[str, list] = {}
+    for (kind, _), (n, t, f, b) in PROFILE.items():
+      acc = by_kind.setdefault(kind, [0, 0.0, 0, 0]); acc[0] += n; acc[1] += t; acc[2] += f; acc[3] += b
+    print(f"\n== UC_PROFILE: {total:.3f} s in kernels")
+    print(f"  {'kind':14s} {'launches':>9s} {'time s':>9s} {'share':>6s} {'TFLOP/s':>8s} {'GB/s':>8s}")
+    for kind, (n, t, f, b) in sorted(by_kind.items(), key=lambda kv: -kv[1][1]):
+      print(f"  {kind:14s} {n:9d} {t:9.3f} {t / total:6.1%} {f / t / 1e12:8.2f} {b / t / 1e9:8.1f}")
+    print(f"  top kernels:")
+    for (kind, name), (n, t, f, b) in rows[:25]:
+      print(f"  {kind:14s} {name[:80]:80s} {n:6d} {t:8.3f}s {t / total:6.1%} {f / t / 1e12:7.2f} TF/s {b / t / 1e9:8.1f} GB/s")
+  atexit.register(_report)
+
 
 
 def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
@@ -307,10 +360,17 @@ def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   if ck.temps:
     bufs = {**bufs, **{i: CudaArray(ck.dev, ck.dev.malloc(n * np.dtype(dt).itemsize), n, dt) for i, n, dt in ck.temps}}
   drv = ck.dev.activate()
+  if _PROFILING:
+    ck.dev.wait()
+    t0 = _time.perf_counter()
   for st in ck.steps:
     ptrs = [c_uint64(bufs[i].ptr) for i in st.params]
     params = (c_void_p * len(ptrs))(*(ctypes.addressof(p) for p in ptrs))
     drv("cuLaunchKernel", st.fn, st.grid, 1, 1, st.block, 1, 1, 0, ck.dev.stream, params, None)
+  if _PROFILING:
+    ck.dev.wait()
+    rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])
+    rec[0] += 1; rec[1] += _time.perf_counter() - t0; rec[2] += ck.flops; rec[3] += ck.nbytes
 
 
 def sync(device_name: str | None = None) -> None:

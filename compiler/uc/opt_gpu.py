@@ -13,7 +13,7 @@ the block together.  Everything maps to gridDim.x, because y and z stop at 65535
              so implicit-GEMM convolutions, padding and permutes need nothing special.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import itertools
 import math
 import os
@@ -76,6 +76,7 @@ class Launch:
 class GpuProgram:
   launches: list[Launch]
   temps: list[BufferAlloc]
+  kind: str = ""                     # which mapping produced it (map, row, two_stage, gemm, attention): for profiles
 
 
 @dataclass(frozen=True)
@@ -313,13 +314,13 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
   """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
-    return GpuProgram([Launch(k, p.G * -(-p.T // p.TQ), p.TQ // 16 * 32)], [])
+    return GpuProgram([Launch(k, p.G * -(-p.T // p.TQ), p.TQ // 16 * 32)], [], "attention")
   n = _nest(k)
   if n.scatter:
-    return _scatter(k, n)
+    return replace(_scatter(k, n), kind="scatter")
   accs = _nodes([n.val], Ops.ACC)
   if not accs or n.cond is not None or os.environ.get("UC_OPT") == "0":
-    return _map(k, n)
+    return replace(_map(k, n), kind="map" if not accs else "map+reduce")
 
   memo: dict = {}
   frees = {frozenset(r for r in free_ranges(a, memo) if r.arg[0] > 1) for a in accs}
@@ -335,16 +336,21 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80) -> GpuProgram:
   if gemm is not None:
     legal["gemm"] = lambda: gemm
   if (seed := os.environ.get("UC_OPT_FUZZ")) is not None:
-    return legal[random.Random(int(seed)).choice(sorted(legal))]()
+    choice = random.Random(int(seed)).choice(sorted(legal))
+    return replace(legal[choice](), kind=choice)
 
   if gemm is not None:
-    return gemm
+    return replace(gemm, kind=f"gemm {gemm.launches[0].kernel.plan.half or 'f32'}")
   if row is None:
-    return _map(k, n)
+    return replace(_map(k, n), kind="map+reduce")
   if _bound(row) < outs:                                   # inner loops reuse the reductions: map would recompute them
-    return _row(k, n, row, accs)
+    return replace(_row(k, n, row, accs), kind="row")
   if outs == 1:
-    return _two_stage(k, n, accs) if red >= TWO_STAGE_MIN and not nested else _row(k, n, row, accs)
+    if red >= TWO_STAGE_MIN and not nested:
+      return replace(_two_stage(k, n, accs), kind="two_stage")
+    return replace(_row(k, n, row, accs), kind="row")
   last = [a.src[-1] for a in accs]
   along = red >= 64 and any(_reads_contiguously(a.src[0], r) for a, r in zip(accs, last))
-  return _row(k, n, row, accs) if along or (outs < 2048 and red >= 64) else _map(k, n)
+  if along or (outs < 2048 and red >= 64):
+    return replace(_row(k, n, row, accs), kind="row")
+  return replace(_map(k, n), kind="map+reduce")

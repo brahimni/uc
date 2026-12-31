@@ -139,6 +139,30 @@ UC_FN void uc_cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory");
 template <int N> UC_FN void uc_cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
 #endif
 UC_FN unsigned uc_pack(unsigned short lo, unsigned short hi) { return (unsigned)lo | ((unsigned)hi << 16); }
+// two floats -> one register of two halves (lo in the low 16 bits), one cvt; NaN payloads are the hardware's.
+// The attention kernels pack P and dS fragments with these: values there are never NaN unless the inputs are.
+UC_FN unsigned uc_f32_to_bf16x2(float lo, float hi) {
+#ifndef UC_CUDA_EMU
+  unsigned r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r;
+#else
+  return uc_pack(uc_f32_to_bf16(lo), uc_f32_to_bf16(hi));
+#endif
+}
+UC_FN unsigned uc_f32_to_f16x2(float lo, float hi) {
+#ifndef UC_CUDA_EMU
+  unsigned r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r;
+#else
+  return uc_pack(uc_f32_to_f16(lo), uc_f32_to_f16(hi));
+#endif
+}
+// 2^x, the attention softmax's: ex2.approx (2 ulp, subnormal results flush to 0; 2^-inf = 0), as FlashAttention
+UC_FN float uc_ex2(float x) {
+#ifndef UC_CUDA_EMU
+  float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y;
+#else
+  return exp2f(x);
+#endif
+}
 // A tiles are [row][k], B tiles [col][k]: both load along k
 UC_FN void uc_load_a(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix4(r, s + ((lane & 7) + (lane & 8)) * pitch + (lane >> 4) * 8); }
 UC_FN void uc_load_b(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix2(r, s + (lane & 7) * pitch + (lane & 8)); }
@@ -776,6 +800,7 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
            if p.causal else f"const int gt = {p.T // p.TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {p.TQ};")
   sv = "" if lse else f"\n  unsigned short (*SV)[{KT * pe}] = (unsigned short (*)[{KT * pe}])&SK[2][0];"
   R, WM = p.R, 16 * p.R              # a warp owns WM query rows: R tiles of 16, each K and V fragment feeds R mmas
+  c2 = _const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)     # softmax scale x log2(e)
   pv = "" if lse else f"""\
     #pragma unroll
     for (int j = 0; j < {KT // 16}; j++) {{        // O += P V: two 16x8 C fragments of S are one 16x16 A fragment of P
@@ -783,7 +808,7 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       #pragma unroll
       for (int mt = 0; mt < {R}; mt++)
         #pragma unroll
-        for (int r = 0; r < 4; r++) a[mt][r] = uc_pack({to_half}(s[mt][2 * j + (r >> 1)][2 * (r & 1)]), {to_half}(s[mt][2 * j + (r >> 1)][2 * (r & 1) + 1]));
+        for (int r = 0; r < 4; r++) a[mt][r] = {to_half}x2(s[mt][2 * j + (r >> 1)][2 * (r & 1)], s[mt][2 * j + (r >> 1)][2 * (r & 1) + 1]);
       #pragma unroll
       for (int i = 0; i < {E // 8}; i++) {{
         uc_load_bt(b, SV[st] + j * 16 * {pe} + i * 8, {pe}, lane);
@@ -847,26 +872,33 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     #pragma unroll
     for (int mt = 0; mt < {R}; mt++) {{
       const int row0 = row0w + 16 * mt;
-      float mx[2] = {{mm[mt][0], mm[mt][1]}}, sum[2] = {{0.0f, 0.0f}};
+      // S stays unscaled: the max is taken on raw scores and P = 2^(s c - m c) is one fma and one ex2
+      float mx[2] = {{-INFINITY, -INFINITY}}, ms[2], sum[2] = {{0.0f, 0.0f}};
       // causal: mask only tiles whose last key lies past this tile's first query row (uniform within the warp)
       const bool diag = {f"s0 + {KT - 1} > t0 + warp * {WM} + 16 * mt" if p.causal else "false"};
-      #pragma unroll
-      for (int i = 0; i < {KT // 2}; i++) {{
-        const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
-        const bool keep = !diag || key <= row0 + 8 * r;
-        const float v = keep ? s[mt][i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)} : -INFINITY;
-        s[mt][i >> 2][i & 3] = v;
-        mx[r] = uc_fmaxf(mx[r], v);
+      if (diag) {{                                // the tile straddles the diagonal: mask keys past each row
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) {{
+          const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+          const float v = key <= row0 + 8 * r ? s[mt][i >> 2][i & 3] : -INFINITY;
+          s[mt][i >> 2][i & 3] = v;
+          mx[r] = uc_fmaxf(mx[r], v);
+        }}
+      }} else {{
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) mx[(i >> 1) & 1] = uc_fmaxf(mx[(i >> 1) & 1], s[mt][i >> 2][i & 3]);
       }}
       #pragma unroll
       for (int r = 0; r < 2; r++) {{              // a row of S is spread over the 4 lanes that share g
         mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 1));
         mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 2));
+        mx[r] = uc_fmaxf(mm[mt][r], mx[r] * {c2});   // the running max, in log2 units
+        ms[r] = mx[r] == -INFINITY ? 0.0f : mx[r];   // no key yet: 2^(-inf - 0) = 0, not 2^(-inf + inf)
       }}
       #pragma unroll
       for (int i = 0; i < {KT // 2}; i++) {{
         const int r = (i >> 1) & 1;
-        const float v = s[mt][i >> 2][i & 3] == -INFINITY ? 0.0f : exp2f(s[mt][i >> 2][i & 3] - mx[r]);
+        const float v = uc_ex2(fmaf(s[mt][i >> 2][i & 3], {c2}, -ms[r]));
         s[mt][i >> 2][i & 3] = v;
         sum[r] += v;
       }}
@@ -874,7 +906,7 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       for (int r = 0; r < 2; r++) {{
         sum[r] += uc_shfl(sum[r], 1);
         sum[r] += uc_shfl(sum[r], 2);
-        const float scale = mx[r] == mm[mt][r] ? 1.0f : exp2f(mm[mt][r] - mx[r]);
+        const float scale = mx[r] == mm[mt][r] ? 1.0f : uc_ex2(mm[mt][r] - mx[r]);
         lm[mt][r] = lm[mt][r] * scale + sum[r];
         mm[mt][r] = mx[r];
         {"" if lse else f"#pragma unroll" + chr(10) + f"        for (int i = 0; i < {E // 8}; i++) {{ Om[mt][i][2 * r] *= scale; Om[mt][i][2 * r + 1] *= scale; }}"}
@@ -972,7 +1004,7 @@ def _pv(p: AttentionPlan, E: int, ps: int, to_half: str) -> str:
     for (int j = 0; j < {p.KT // 16}; j++) {{      // O += P V: two 16x8 C fragments of S are one 16x16 A fragment of P
       unsigned a[4], b[2];
       #pragma unroll
-      for (int r = 0; r < 4; r++) a[r] = uc_pack({to_half}(s[2 * j + (r >> 1)][2 * (r & 1)]), {to_half}(s[2 * j + (r >> 1)][2 * (r & 1) + 1]));
+      for (int r = 0; r < 4; r++) a[r] = {to_half}x2(s[2 * j + (r >> 1)][2 * (r & 1)], s[2 * j + (r >> 1)][2 * (r & 1) + 1]);
       #pragma unroll
       for (int i = 0; i < {E // 8}; i++) {{
         uc_load_b(b, SV + i * 8 * {ps} + j * 16, {ps}, lane);
@@ -1018,8 +1050,9 @@ def _lse_epilogue(em: _Emitter, p: AttentionPlan, params, log2: bool = False, id
 """
 
 
-def _row_stats(em: _Emitter, p: AttentionPlan, params, ind: str, dst_l: str, dst_d: str, cond: str) -> str:
-  """dst_l = lse(vg, vt), dst_d = delta(vg, vt) where `cond`, else 0.  Each in its own scope: they share index math."""
+def _row_stats(em: _Emitter, p: AttentionPlan, params, ind: str, dst_l: str, dst_d: str, cond: str, lscale: str = "") -> str:
+  """dst_l = lse(vg, vt) [* lscale], dst_d = delta(vg, vt) where `cond`, else 0.  Each in its own scope: they share
+  index math."""
   return f"""\
 {ind}float x = 0.0f, y = 0.0f;
 {ind}if ({cond}) {{
@@ -1030,7 +1063,7 @@ def _row_stats(em: _Emitter, p: AttentionPlan, params, ind: str, dst_l: str, dst
 {em.value(p.delta, params, ind + "    ", "y")}
 {ind}  }}
 {ind}}}
-{ind}{dst_l} = x; {dst_d} = y;"""
+{ind}{dst_l} = x{lscale}; {dst_d} = y;"""
 
 
 def _mma_rows(acc: str, n: int, a_tile: str, a_pitch: int, b_tile: str, b_pitch: int, width: int, ind: str) -> str:
@@ -1058,7 +1091,7 @@ def _mma_frag(acc: str, n: int, src: str, k: int, b_tile: str, b_pitch: int, to_
 {ind}for (int j = 0; j < {k // 16}; j++) {{
 {ind}  unsigned a[4], b[2];
 {ind}  #pragma unroll
-{ind}  for (int r = 0; r < 4; r++) a[r] = uc_pack({to_half}({src}[2 * j + (r >> 1)][2 * (r & 1)]), {to_half}({src}[2 * j + (r >> 1)][2 * (r & 1) + 1]));
+{ind}  for (int r = 0; r < 4; r++) a[r] = {to_half}x2({src}[2 * j + (r >> 1)][2 * (r & 1)], {src}[2 * j + (r >> 1)][2 * (r & 1) + 1]);
 {ind}  #pragma unroll
 {ind}  for (int i = 0; i < {n}; i++) {{
 {ind}    uc_load_b(b, {b_tile} + i * 8 * {b_pitch} + j * 16, {b_pitch}, lane);
@@ -1143,7 +1176,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   stats = "" if dq else f"""
     for (int i = threadIdx.x; i < {KT}; i += {em.block}) {{
       const int vt = S0 + i;
-{_row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}")}
+{_row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e))}
     }}"""
   issue = lambda st, s0: "\n".join(copy(f"{n}[{st}]", pt, g, rs, KT, w, s0) for n, pt, g, rs, w in strm) + stats.replace("ST", st).replace("S0", s0)
   row_own = "t0" if dq else "k0"
@@ -1158,12 +1191,12 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   if dq:
     keep = f"key <= row0 + 8 * r" if p.causal else "true"
     col = "const int key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);"
-    pexpr = "exp2f(s[i >> 2][i & 3] * {sc2} - L2[r])"
+    pexpr = "uc_ex2(fmaf(s[i >> 2][i & 3], {sc2}, -L2[r]))"
     dsexpr = "pv * (dp[i >> 2][i & 3] - Dl[r])"
   else:
     keep = f"row0 + 8 * r <= qq" if p.causal else "true"
     col = "const int ql = (i >> 2) * 8 + 2 * t + (i & 1), qq = s0 + ql;"
-    pexpr = "exp2f(s[i >> 2][i & 3] * {sc2} - SL[st][ql] * " + _const(dtypes.f32, l2e) + ")"
+    pexpr = "uc_ex2(fmaf(s[i >> 2][i & 3], {sc2}, -SL[st][ql]))"      # SL: lse in log2 units, scaled when staged
     dsexpr = "pv * (dp[i >> 2][i & 3] - SD[st][ql])"
   pexpr = pexpr.replace("{sc2}", sc2)
   def frag_mma(acc, n, src, tile, pitch):           # acc[i] += F (KT wide, from C fragments) x tile[k][n] (ldmatrix.trans)
@@ -1172,7 +1205,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     for (int j = 0; j < {KT // 16}; j++) {{
       unsigned a[4], b[2];
       #pragma unroll
-      for (int r = 0; r < 4; r++) a[r] = uc_pack({h}({src}[2 * j + (r >> 1)][2 * (r & 1)]), {h}({src}[2 * j + (r >> 1)][2 * (r & 1) + 1]));
+      for (int r = 0; r < 4; r++) a[r] = {h}x2({src}[2 * j + (r >> 1)][2 * (r & 1)], {src}[2 * j + (r >> 1)][2 * (r & 1) + 1]);
       #pragma unroll
       for (int i = 0; i < {n}; i++) {{
         uc_load_bt(b, {tile} + j * 16 * {pitch} + i * 8, {pitch}, lane);
@@ -1226,13 +1259,24 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
 {_store_at(em, p, params, p.idx2, "    ")}
   }}"""
   # in dq, s <- dS; in dkv, s <- P^T and dp <- dS^T
-  softmax = f"""\
-    #pragma unroll
-    for (int i = 0; i < {KT // 2}; i++) {{
-      const int r = (i >> 1) & 1; {col}
-      const float pv = ({keep}) ? {pexpr} : 0.0f;
-      {"s[i >> 2][i & 3] = " + dsexpr + ";" if dq else "s[i >> 2][i & 3] = pv; dp[i >> 2][i & 3] = " + dsexpr + ";"}
+  def softmax_loop(keep: str, ind: str) -> str:
+    return f"""\
+{ind}#pragma unroll
+{ind}for (int i = 0; i < {KT // 2}; i++) {{
+{ind}  const int r = (i >> 1) & 1; {col}
+{ind}  const float pv = {f"({keep}) ? {pexpr} : 0.0f" if keep != "true" else pexpr};
+{ind}  {"s[i >> 2][i & 3] = " + dsexpr + ";" if dq else "s[i >> 2][i & 3] = pv; dp[i >> 2][i & 3] = " + dsexpr + ";"}
+{ind}}}"""
+  if p.causal:   # only tiles that straddle the diagonal need the mask: the others skip the per-score key compare
+    below = f"s0 + {KT - 1} <= {row_own} + warp * 16" if dq else f"{row_own} + warp * 16 + 15 <= s0"
+    softmax = f"""\
+    if ({below}) {{
+{softmax_loop("true", "      ")}
+    }} else {{
+{softmax_loop(keep, "      ")}
     }}"""
+  else:
+    softmax = softmax_loop("true", "    ")
   rows = "TQ"
   stat_decl = "" if dq else f"""
   float (*SL)[{KT}] = (float (*)[{KT}])&SY[2][0], (*SD)[{KT}] = SL + 2;"""

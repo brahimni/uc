@@ -282,9 +282,24 @@ def expr_stmts(roots: list[UOp], params: list[BufferAlloc]) -> list:
 # ---------------------------------------------------------------------------
 # Mappings
 # ---------------------------------------------------------------------------
+MAP_UNROLL = int(os.environ.get("UC_MAP_UNROLL", "4"))
+MAP_UNROLL_MIN = 1 << 20         # elements: below this a map is launch-bound, and fewer blocks would idle SMs
+
+
 def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
   total = _bound(n.outs)
   block = min(block, _threads(total))
+  u = MAP_UNROLL if MAP_UNROLL > 1 and total >= MAP_UNROLL_MIN and total % (block * MAP_UNROLL) == 0 else 1
+  if u > 1:
+    # Each thread handles u elements block-strided apart: every load stays coalesced, and u of them are in flight
+    # per thread instead of one (2-byte elements, one per thread, reached ~1.3 TB/s of the H100's ~3).
+    grid = total // (block * u)
+    rb, rt, rv = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X), _range(u, ExecScope.UNROLL)
+    flat = simplify(_add(_add(_mul(rb, block * u), _mul(rv, block)), rt))
+    m = _unravel(n.outs, flat)
+    mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(n.cond, m) if n.cond is not None else None,
+                   n.scatter)
+    return GpuProgram([Launch(_build(k.name, k.params, [rb, rt, rv], mapped), grid, block)], [])
   grid = -(-total // block)
   rb, rt = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X)
   flat, cond = _add(_mul(rb, block), rt), n.cond

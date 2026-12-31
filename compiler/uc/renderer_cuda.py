@@ -265,6 +265,8 @@ class _Emitter:
         elif st.scope is ExecScope.THREAD_X:
           out.append(f"{ind}for (int {r} = threadIdx.x; {r} < {st.bound}; {r} += {self.block}) {{")
         else:
+          if st.scope is ExecScope.UNROLL:
+            out.append(f"{ind}#pragma unroll")
           out.append(f"{ind}for (int {r} = 0; {r} < {st.bound}; {r}++) {{")
         out += self.emit(st.body, ind + "  ", set(declared), in_thread or st.scope is ExecScope.THREAD_X) + [f"{ind}}}"]
       else:

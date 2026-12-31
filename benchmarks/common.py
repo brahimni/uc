@@ -3,12 +3,14 @@ import glob, os, pathlib
 import numpy as np
 
 DATA = pathlib.Path(__file__).resolve().parent.parent / "data" / "fineweb"
+_env = lambda k, d: type(d)(float(os.environ.get(k.upper(), d)))   # every setting can be overridden: BATCH=8 EVAL_EVERY=20 ...
 HP = dict(
   seq_len=1024, batch=16, grad_accum=32,          # 16 * 32 * 1024 = 524k tokens per step (GPT-2 paper scale)
-  total_tokens=int(float(os.environ.get("TOTAL_TOKENS", 1e9))),
+  total_tokens=int(1e9),
   lr=6e-4, min_lr=6e-5, warmup_steps=200, weight_decay=0.1, betas=(0.9, 0.95), grad_clip=1.0,
   eval_every=100, eval_tokens=10 * 1024 * 1024, seed=1337,
 )
+HP = {k: (_env(k, v) if isinstance(v, (int, float)) else v) for k, v in HP.items()}
 PEAK_FLOPS = float(os.environ.get("PEAK_TFLOPS", 989)) * 1e12   # H100 SXM dense bf16. PCIe: ~756
 
 def load_shard(path):

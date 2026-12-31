@@ -25,18 +25,17 @@ opts = [optim.AdamW([p for p in params if p.ndim >= 2], lr=HP["lr"], betas=HP["b
 B, T, A = HP["batch"], HP["seq_len"], HP["grad_accum"]
 steps = HP["total_tokens"] // (B * T * A)
 
-def zero_grad_buffers():
-  # Pre-allocate zeroed grad buffers so micro-steps 0..A-1 all trace the exact same @jit graph
-  for p in params:
-    p.grad = Tensor.zeros(*p.shape, dtype=p.dtype, device=DEV).realize()
+# @jit replays kernels; state it writes must come back as return values.  The gradient accumulators go in as
+# arguments and come out as results, so every micro-step traces the same graph and replays it.
+def zero_grads():
+  return [Tensor.zeros(*p.shape, dtype=p.dtype, device=DEV).realize() for p in params]
 
 @jit
-def micro_step(x, y):
+def micro_step(x, y, *accs):
+  for p, g in zip(params, accs): p.grad = g          # backward accumulates into these
   loss = model(x).reshape(-1, cfg["vocab_size"]).cross_entropy(y.reshape(-1)) / A
   loss.backward()
-  for p in params:
-    if p.grad is not None: p.grad.realize()
-  return loss.realize()
+  return loss.realize(), [p.grad.realize() for p in params]
 
 @jit
 def eval_step(x, y):
@@ -66,8 +65,11 @@ with open(out / "uc.csv", "w", newline="") as f:
     if step == steps: break
     sync(DEV); t0 = time.perf_counter()
     for opt in opts: opt.lr = lr_at(step, steps)
-    zero_grad_buffers()
-    tl = sum(micro_step(*map(dev, train.next())).item() for _ in range(A))
+    accs, tl = zero_grads(), 0.0
+    for _ in range(A):
+      loss, accs = micro_step(*map(dev, train.next()), *accs)
+      tl += loss.item()
+    for p, g in zip(params, accs): p.grad = g
     clip_grad_norm(HP["grad_clip"])
     for opt in opts: opt.step()
     sync(DEV)

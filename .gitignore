@@ -9,3 +9,4 @@ benchmarks/out/
 docs/**/*.png
 REPORT.md
 *.egg-info/
+runs/

@@ -221,6 +221,55 @@ def _inline_row_reduces(mat_nodes: set[UOp], target_set: set[UOp], users_of: dic
         changed = True
 
 
+RECOMPUTE_MAX = int(os.environ.get("UC_RECOMPUTE_MAX", "24"))   # fused ALU ops a value may cost before it gets a buffer
+_FREE = (Ops.RESHAPE, Ops.PERMUTE, Ops.EXPAND, Ops.SHRINK, Ops.FLIP, Ops.PAD, Ops.CAST, Ops.CONTIGUOUS, Ops.DETACH)
+
+
+def _materialize_expensive_pointwise(targets: list[UOp], nodes: set[UOp], users_of: dict, mat_nodes: set[UOp]) -> None:
+  """Fusing an elementwise value into its consumers is free only if it is computed once.  It is recomputed once per
+  consumer, and inside a reduction once per reduction step of every output (a GEMM operand: once per output tile).
+  In a whole training step (one @jit graph) the residual stream x + a1 + m1 + a2 + ... then costs every layer again
+  in every later layer.  So: give an elementwise value its own buffer when its fused cost (ALU ops down to the
+  nearest buffer, counting shared subexpressions each time they are recomputed) exceeds RECOMPUTE_MAX and it is
+  read more than once or by a reduction.  Movement ops cost nothing.  UC_RECOMPUTE_MAX=0 turns this off."""
+  if RECOMPUTE_MAX <= 0:
+    return
+  order: list[UOp] = []
+  seen: set[UOp] = set()
+  for t in targets:
+    for u in t.toposort():
+      if u in nodes and u not in seen:
+        seen.add(u)
+        order.append(u)
+  def reaches_reduce(u: UOp) -> bool:   # through movement and elementwise ops, up to the first buffer
+    stack, vis = list(users_of.get(u, ())), set()
+    while stack:
+      x = stack.pop()
+      if x in vis:
+        continue
+      vis.add(x)
+      if x.op is Ops.REDUCE:
+        return True
+      if x not in mat_nodes and (x.op in _FREE or x.op in ALU1_OPS or x.op in ALU2_OPS or x.op is Ops.WHERE):
+        stack.extend(users_of.get(x, ()))
+    return False
+  cost: dict[UOp, int] = {}
+  biggest_in: dict[UOp, int] = {}       # largest buffer the fused value reads: a buffer bigger than that is a broadcast
+  numel = lambda u: math.prod(shape_of(u))
+  for u in order:
+    if u in mat_nodes or u.op is Ops.TENSOR or not u.src:
+      cost[u], biggest_in[u] = 0, numel(u) if u.dtype is not None else 0
+      continue
+    own = 1 if (u.op in ALU1_OPS or u.op in ALU2_OPS or u.op is Ops.WHERE) else 0
+    c = own + sum(cost.get(s, 0) for s in u.src)
+    big = max((biggest_in.get(s, 0) for s in u.src), default=0)
+    if (own and c > RECOMPUTE_MAX and numel(u) <= big
+        and (len(set(users_of.get(u, ()))) > 1 or reaches_reduce(u))):
+      mat_nodes.add(u)
+      c, big = 0, numel(u)
+    cost[u], biggest_in[u] = c, big
+
+
 def realize_uops(targets: list[UOp], device: str = "CPU:0") -> dict[UOp, Buffer]:
   """Compile and run a batch of Stage 1 tensor roots, returning realized Buffers."""
   if not targets:
@@ -313,6 +362,8 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       mat_nodes.add(n)
     elif n.op is Ops.REDUCE and len(n.arg[1]) > 0 and _needs_mat_reduce(n):
       mat_nodes.add(n)
+
+  _materialize_expensive_pointwise(targets, nodes, users_of, mat_nodes)
 
   if gpu and os.environ.get("UC_OPT") != "0":
     for n in nodes:                         # placeholders: the rule only looks at loop structure

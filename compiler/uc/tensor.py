@@ -381,8 +381,10 @@ class Tensor:
       raise ValueError(f"assign dtype mismatch: {self.dtype} vs {other_t.dtype}")
     other_t.realize()
     assert other_t._buf is not None
-    # Point self at the new Buffer; existing lazy tensors keep their strong ref to the old Buffer
+    # Point self at the new Buffer; existing lazy tensors keep their strong ref to the old Buffer.
+    # The device follows the Buffer: load_state_dict assigns CUDA weights into a model built on the CPU.
     self._buf = other_t._buf
+    self._device = other_t._device
     self._uop = make_leaf_uop(other_t._buf, self.shape)
     self._live_bufs = frozenset((other_t._buf,))
     self._parents = ()

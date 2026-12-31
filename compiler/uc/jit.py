@@ -5,11 +5,19 @@ schedules, optimizes, and compiles the kernels into a `ReplayPlan`.
 Subsequent calls bind the new input Buffer pointers directly into the captured plan
 and replay the compiled kernels with zero scheduling, zero rangeify, and
 `stats.compiles == 0`.
+
+Tensors the function reads without taking them as arguments (weights, optimizer state) are bound by *owner*: at
+capture, each such buffer remembers the Tensors that held it, and every replay reads those Tensors' current buffers.
+`assign` gives a Tensor a new buffer (the old one stays valid for lazy graphs), so a snapshot of the buffer would
+replay stale weights after every optimizer step.  A buffer no live Tensor holds is a true constant and stays captured.
+Writes the function makes without returning them (rebinding `p.grad`) are not replayed: return them instead.
 """
 from __future__ import annotations
 from dataclasses import dataclass
 import functools
+import gc
 import itertools
+import weakref
 import os
 import numpy as np
 from uc.ir import BufferAlloc, MemSpace
@@ -35,6 +43,7 @@ class _ReplayPlan:
   steps: list[_ReplayStep]
   input_bindings: list[tuple[int, int]]        # (alloc_id, input_slot_idx)
   const_bufs: dict[int, object]            # captured constant/weight arrays by alloc_id
+  owners: dict[int, list]                  # alloc_id -> weakrefs to the Tensors that held it at capture
   out_template: object                         # structure describing reconstructed return value
 
 
@@ -131,6 +140,15 @@ def jit(fn):
         if t._buf is None:
           t.realize()
       buf_map = dict(plan.const_bufs)
+      for aid, refs in plan.owners.items():
+        for r in refs:
+          t = r()
+          if t is None:
+            continue
+          if t._buf is None:
+            t.realize()
+          buf_map[aid] = t._buf.data
+          break
       for aid, slot in plan.input_bindings:
         buf_map[aid] = inputs[slot]._buf.data
       for step in plan.steps:
@@ -197,8 +215,14 @@ def jit(fn):
         else:
           const_bufs[aid] = buf.data
 
+    owners: dict[int, list] = {}
+    if const_bufs:
+      for o in gc.get_objects():
+        if type(o) is Tensor and o._buf is not None and o._buf.alloc.id in const_bufs:
+          owners.setdefault(o._buf.alloc.id, []).append(weakref.ref(o))
     out_tpl = _build_out_template(raw_out, input_id_to_slot, produced_ids)
-    cache[key] = _ReplayPlan(steps=steps, input_bindings=input_bindings, const_bufs=const_bufs, out_template=out_tpl)
+    cache[key] = _ReplayPlan(steps=steps, input_bindings=input_bindings, const_bufs=const_bufs, owners=owners,
+                             out_template=out_tpl)
     return raw_out
 
   wrapped.clear_cache = cache.clear  # type: ignore[attr-defined]

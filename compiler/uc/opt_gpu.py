@@ -248,6 +248,24 @@ def _mostly_contiguous(e: UOp, r: UOp, samples: int = 32) -> bool:
   return hits * 4 >= samples * 3
 
 
+def _contiguous_loads(e: UOp, r: UOp, samples: int = 16) -> int:
+  """Over random points, how many (point, load) pairs step by exactly 1 element when range r does.  Counted per
+  point, so a concatenation (one live piece per point) scores one per point, like a plain load."""
+  rng, bound = random.Random(0), r.arg[0]
+  loads = [ld.src[1] for ld in _nodes([e], Ops.LOAD)]
+  rs = sorted({x for idx in loads for x in idx.toposort() if x.op is Ops.RANGE}, key=lambda u: u._id)
+  if bound < 2 or r not in rs:
+    return 0
+  hits = 0
+  for _ in range(samples):
+    env = {x: rng.randrange(x.arg[0]) for x in rs}
+    env[r] = rng.randrange(bound - 1)
+    for idx in loads:
+      a, b = _eval_index(idx, env, {}), _eval_index(idx, {**env, r: env[r] + 1}, {})
+      hits += a is not None and b is not None and b - a == 1
+  return hits
+
+
 def expr_stmts(roots: list[UOp], params: list[BufferAlloc]) -> list:
   """Loads and computes, in dependency order, that evaluate `roots`."""
   allocs = {a.id: a for a in params}
@@ -652,7 +670,10 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
       legal["two_stage"] = lambda: _two_stage(k, n, accs)
   # column sums: reductions that read along the fastest output axis, too few outputs to fill the GPU
   columns = (not nested and outs > 1 and red >= SPLIT_MIN_RED and outs < SPLIT_TARGET_BLOCKS * BLOCK
-             and all(_mostly_contiguous(a.src[0], n.outs[-1]) and not _mostly_contiguous(a.src[0], a.src[-1]) for a in accs))
+             and all(_mostly_contiguous(a.src[0], n.outs[-1]) for a in accs)
+             # more loads walk the columns than the rows: a layernorm-weight gradient that also reads per-row
+             # statistics (mean, rstd: contiguous along the rows) is still a column sum
+             and all(_contiguous_loads(a.src[0], n.outs[-1]) > _contiguous_loads(a.src[0], a.src[-1]) for a in accs))
   if columns:
     legal["split"] = lambda: _split(k, n, accs)
   gemm = match_gemm(k, n, accs, arch, sms)

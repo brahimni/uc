@@ -33,7 +33,9 @@ def test_which_reductions_split(monkeypatch):
   assert kinds(monkeypatch, lambda: Tensor.cat(q, k, v, dim=-1).cast(dtypes.f32).sum(axis=(0, 1))) == ["split"]
   hs = h(4, 3, 256, 64)                                                                      # head-split (B, H, T, D) read as (B, T, H*D)
   assert kinds(monkeypatch, lambda: hs.permute(0, 2, 1, 3).reshape(4, 256, 192).cast(dtypes.f32).sum(axis=(0, 1))) == ["split"]
-  assert kinds(monkeypatch, lambda: x.sum(axis=-1)) == ["row"]                               # contiguous along the reduction
+  st, g = Tensor(f32(8, 256, 1)).realize(), Tensor(f32(8, 256, 192)).realize()               # per-row statistics:
+  assert kinds(monkeypatch, lambda: ((x - st) * g).sum(axis=(0, 1))) == ["split"]             # contiguous along rows,
+  assert kinds(monkeypatch, lambda: x.sum(axis=-1)) == ["row"]                               # but outvoted by x and g
   assert kinds(monkeypatch, lambda: Tensor(f32(8, 40)).sum(axis=0)) != ["split"]             # too short to be worth it
 
 

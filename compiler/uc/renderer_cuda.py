@@ -1258,6 +1258,12 @@ def render_launch(launch: Launch) -> str:
                    [f"const __grid_constant__ uc_tmap tm{i}" for i in range(len(launch.tmaps))])
   hopper = HOPPER_PREAMBLE if launch.tmaps else ""
   bounds_ = f" __launch_bounds__({launch.block}, 1)" if launch.tmaps else ""
+  if isinstance(k.plan, AttentionPlan) and k.plan.direct is not None:
+    # cap registers for more blocks per SM: measured on the H100, dq 126 -> 136 TF/s at 3 blocks, the forward +2% at
+    # 4; dkv is slower capped (248 registers uncapped).  UC_ATTN_MINB_<MODE>=n overrides.
+    minb = os.environ.get(f"UC_ATTN_MINB_{k.plan.mode.upper()}", {"dq": "3", "fwd": "4", "fwdlse": "4"}.get(k.plan.mode))
+    if minb:
+      bounds_ = f" __launch_bounds__({launch.block}, {int(minb)})"
   src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}{hopper}\nextern "C" __global__ void{bounds_} kernel({args}) {{\n{body}}}\n'
   if int(os.environ.get("DEBUG", "0")) >= 2:
     print(f"=== DEBUG=2 CUDA {k.name}: grid {launch.grid}, block {launch.block} ===\n{src}", file=sys.stderr)

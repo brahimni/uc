@@ -300,9 +300,63 @@ MAP_UNROLL = int(os.environ.get("UC_MAP_UNROLL", "4"))
 MAP_UNROLL_MIN = 1 << 20         # elements: below this a map is launch-bound, and fewer blocks would idle SMs
 
 
+MAP_VEC = os.environ.get("UC_MAP_VEC", "1") != "0"
+
+
+def vec_rest(idx: UOp, rv: UOp, V: int) -> UOp | None:
+  """idx == rest + rv with rest a multiple of V (every other term a multiple of V): rest.  Then V consecutive lanes
+  read or write one aligned V-element vector (allocations and arena offsets are 64-byte aligned).  Else None."""
+  rest, seen = [], 0
+  for t in _flatten_add(simplify(idx)):
+    if t is rv:
+      seen += 1
+    elif rv in free_ranges(t):
+      return None
+    elif t.op is Ops.CONST:
+      if int(t.arg) % V:
+        return None
+      rest.append(t)
+    elif t.op is Ops.MUL and t.src[1].op is Ops.CONST and int(t.src[1].arg) % V == 0:
+      rest.append(t)
+    else:
+      return None
+  return simplify(functools.reduce(_add, rest, _c(0))) if seen == 1 else None
+
+
+def _map_vec(k: Kernel, n: _Nest, block: int) -> GpuProgram | None:
+  """`map` with each thread on V consecutive elements of the innermost output axis (16 bytes of the output: 8
+  halves or 4 floats), which the renderer reads and writes as vectors: torch's elementwise kernels move 16 bytes a
+  thread, uc's moved 2 (GPT-2's GELU ran at 1.3 TB/s).  Only when the store is such a vector; loads that are
+  not stay scalar.  Threads then map over the outputs / V as in `map`."""
+  V = 16 // n.alloc.dtype.itemsize if n.alloc.dtype.itemsize in (2, 4) else 0
+  if not (MAP_VEC and V and n.outs and n.cond is None and not n.scatter and n.outs[-1].arg[0] % V == 0):
+    return None
+  if _nodes([n.val], Ops.ACC):    # a reduction per element (split's slices): lanes would run V serial loops, on a
+    return None                   # quarter of the threads, with scalar loads -- measured 2.8x slower
+  total = _bound(n.outs) // V
+  if total < 2048 or total % block:
+    return None
+  rl, rv = n.outs[-1], _range(V, ExecScope.SIMD)
+  rh = _range(rl.arg[0] // V, ExecScope.SERIAL)
+  probe = {rl: _add(_mul(rh, V), rv)}
+  if vec_rest(_subst(n.idx, probe), rv, V) is None:
+    return None
+  u = MAP_UNROLL if MAP_UNROLL > 1 and total * V >= MAP_UNROLL_MIN and total % (block * MAP_UNROLL) == 0 else 1
+  grid = total // (block * u)
+  rb, rt, ru = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X), _range(u, ExecScope.UNROLL)
+  flat = simplify(_add(_add(_mul(rb, block * u), _mul(ru, block)), rt))
+  m = _unravel(n.outs[:-1] + (rh,), flat)
+  m = {**{r: m[r] for r in n.outs[:-1]}, rl: _add(_mul(m[rh], V), rv)}
+  side = tuple((a, _subst(i, m), _subst(v, m), _subst(c, m) if c is not None else None) for a, i, v, c in n.side)
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), None, False, side)
+  return GpuProgram([Launch(_build(k.name, k.params, [rb, rt, ru, rv], mapped), grid, block)], [])
+
+
 def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
   total = _bound(n.outs)
   block = min(block, _threads(total))
+  if (vec := _map_vec(k, n, block)) is not None:
+    return vec
   u = MAP_UNROLL if MAP_UNROLL > 1 and total >= MAP_UNROLL_MIN and total % (block * MAP_UNROLL) == 0 else 1
   if u > 1:
     # Each thread handles u elements block-strided apart: every load stays coalesced, and u of them are in flight

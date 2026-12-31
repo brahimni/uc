@@ -10,6 +10,11 @@ pytestmark = [skip_if_shim]
 rng = np.random.default_rng(17)
 
 
+@pytest.fixture(autouse=True)
+def _scalar_maps(monkeypatch):            # vector maps (test_map_vec.py) take these shapes first
+  monkeypatch.setattr(opt_gpu, "MAP_VEC", False)
+
+
 def _launches(monkeypatch, shape):
   a = Tensor(rng.standard_normal(shape).astype(np.float32)).cast(dtypes.bf16).realize()
   b = Tensor(rng.standard_normal(shape[-1:]).astype(np.float32)).realize()

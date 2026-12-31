@@ -16,7 +16,7 @@ from uc.legalize import HALVES
 from uc.linearize import (
   AccumStmt, ComputeStmt, IfStmt, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt,
 )
-from uc.opt_gpu import AttentionPlan, GemmPlan, Launch, expr_stmts
+from uc.opt_gpu import AttentionPlan, GemmPlan, Launch, expr_stmts, vec_rest
 from uc.renderer_c import _c_const, _c_expr, _emit_accum
 from uc.symbolic import FULL_I32, bounds
 from uc.uop import Ops, UOp
@@ -215,6 +215,7 @@ class _Emitter:
     self.warp_rows = False        # inside a warp_row kernel: one lane per warp writes its row
     self.tmaps = launch.tmaps
     self.buf = {a.id: f"b{i}" for i, a in enumerate(launch.kernel.params)}
+    self.params = launch.kernel.params
     self.names: dict[UOp, str] = {}
     self.ctr = itertools.count()
 
@@ -278,6 +279,8 @@ class _Emitter:
         nm, v = self.name(st.acc), self.ref(st.val)
         wrap = {"add": "uc_iadd", "mul": "uc_imul"}.get(st.rop) if st.acc.dtype == dtypes.i32 else None
         out.append(f"{ind}{nm} = {wrap}({nm}, {v});" if wrap else f"{ind}{_emit_accum(nm, v, st.rop, st.acc.dtype)}")
+      elif isinstance(st, LoopStmt) and st.scope is ExecScope.SIMD:
+        out += self.simd(st, ind, declared, in_thread)
       elif isinstance(st, LoopStmt):
         r = self.name(st.range_uop)
         if st.scope is ExecScope.BLOCK_X:
@@ -305,6 +308,41 @@ class _Emitter:
       else:
         raise CompileError(f"cannot render {type(st).__name__} for CUDA")
     return out
+
+  def simd(self, st: LoopStmt, ind: str, declared: set[UOp], in_thread: bool) -> list[str]:
+    """A loop over V vector lanes (opt_gpu._map_vec).  A load or store of the loop's body at rest + lane, rest a
+    multiple of V, becomes 16-byte vector accesses into a register array outside the loop -- loads before it,
+    stores after it -- and the unrolled loop reads and writes the array's elements.  Other accesses stay scalar."""
+    V, r = st.bound, self.name(st.range_uop)
+    pre, post, inner, body = [], [], {}, []
+    for x in st.body:
+      rest = vec_rest(x.idx, st.range_uop, V) if isinstance(x, (LoadStmt, StoreStmt)) else None
+      dt = x.alloc.dtype if rest is not None else None
+      if rest is None or (V * dt.itemsize) % 16 or (isinstance(x, LoadStmt) and x.out in declared):
+        body.append(x)
+        continue
+      pre += self.emit(expr_stmts([rest], self.params), ind, declared, in_thread)
+      arr, ct, step = f"uc_vec{next(self.ctr)}", _ctype(dt), 16 // dt.itemsize
+      pre.append(f"{ind}__align__(16) {ct} {arr}[{V}];")
+      chunks = [(f"*(uint4 *)&{arr}[{c}]", f"*(uint4 *)&{self.buf[x.alloc.id]}[{self.ref(rest)} + {c}]") for c in range(0, V, step)]
+      if isinstance(x, LoadStmt):
+        pre += [f"{ind}{a} = {b};" for a, b in chunks]
+        inner[id(x)] = f"const {_ctype(x.out.dtype)} {self.name(x.out)} = {arr}[{r}];"
+      else:
+        inner[id(x)] = f"{arr}[{r}] = {{val}};"
+        post += [f"{ind}{b} = {a};" for a, b in chunks]
+      body.append(x)
+    lines = []
+    sub = set(declared)
+    for x in body:                      # (by id: statements that hold lists are not hashable)
+      if id(x) in inner and isinstance(x, LoadStmt):
+        sub.add(x.out)
+        lines.append(f"{ind}  {inner[id(x)]}")
+      elif id(x) in inner:
+        lines.append(f"{ind}  " + inner[id(x)].replace("{val}", self.ref(x.val)))
+      else:
+        lines += self.emit([x], ind + "  ", sub, in_thread)
+    return pre + [f"{ind}#pragma unroll", f"{ind}for (int {r} = 0; {r} < {V}; {r}++) {{"] + lines + [f"{ind}}}"] + post
 
   # -- pieces shared by the tiled kernels ------------------------------------------------------------------------
   def bind(self, **names: UOp) -> None:

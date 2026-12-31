@@ -946,14 +946,14 @@ class Tensor:
     if self._placement is not None or labels._placement is not None:
       from uc.multi import multi_cross_entropy
       return multi_cross_entropy(self, labels)
-    # logits: (N, C), labels: (N,)
+    # logits: (N, C), labels: (N,).  The target's log-probability is picked with a one-hot select, not a gather:
+    # its gradient is then elementwise and fuses into the softmax backward, where a gather's is a scatter-add into a
+    # zeroed (N, C) buffer (3.3 GB for GPT-2's logits, twice that as UC_DETERMINISTIC's int64 accumulator).
     lsm = self.log_softmax(axis=-1)
-    n = self.shape[0]
-    row_idx = Tensor.arange(n, dtype=dtypes.i32, device=self._device)
-    # Build (N,) gather by flattening (N, C) -> (N*C,) with index row*C + labels
-    C = self.shape[1]
-    flat_idx = row_idx * C + labels
-    picked = lsm.reshape(n * C).gather(flat_idx, axis=0)
+    n, C = self.shape
+    cols = Tensor.arange(C, dtype=dtypes.i32, device=self._device).reshape(1, C)
+    hit = cols == labels.cast(dtypes.i32).reshape(n, 1)
+    picked = hit.where(lsm, 0.0).sum(axis=-1)
     return -picked.mean()
 
   def _fused_attention_ok(self, k: Tensor, v: Tensor) -> bool:

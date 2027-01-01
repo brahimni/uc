@@ -206,6 +206,20 @@ UC_FN void uc_tma_store3(const uc_tmap *m, int c0, int c1, int c2, unsigned src)
 UC_FN void uc_tma3(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, unsigned bar) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(bar) : "memory"); }
+// two f32 -> one bf16x2 / f16x2 register (lo in the low half), rounding to nearest even.  A bf16 NaN becomes 0x7fc0
+// as in uc_f32_to_bf16: set.nan gives 0xffff in each NaN half, and one lop3 selects (3 instructions a pair; two
+// float compares and four selects before)
+UC_FN unsigned uc_cvt2_bf16(float lo, float hi) {
+  unsigned r, m;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  asm("set.nan.u32.bf16x2 %0, %1, %1;" : "=r"(m) : "r"(r));
+  return (r & ~m) | (0x7fc07fc0u & m);
+}
+UC_FN unsigned uc_cvt2_f16(float lo, float hi) { unsigned r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+// four 8x8 b16 matrices to shared memory: q[m] is this lane's mma-fragment pair of matrix m; lane l gives the
+// address of row l % 8 of matrix l / 8
+UC_FN void uc_stmatrix4(unsigned a, const unsigned *q) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};" :: "r"(a), "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]) : "memory"); }
 // tile t of one batch entry -> (m0, n0), in groups of 8 row tiles so consecutive blocks share operands in L2
 UC_FN void uc_tile(int t, int gm, int gn, int mt, int nt, int &m0, int &n0) {
   const int per = 8 * gn, first = t / per * 8, size = min(gm - first, 8), r = t % per;
@@ -646,7 +660,7 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
     {"" if p.promote else f"if (tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));"}
     {_PINGPONG_DONE if p.pingpong else ""}
     const int warp = tid >> 5, g = (tid & 31) >> 2, t = tid & 3;
-{_tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}
+{"" if os.environ.get("UC_GEMM_NO_EPI") == "1" else _tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}
   }}
 {"  if (tid == 0) asm volatile(\"cp.async.bulk.wait_group 0;\" ::: \"memory\");" if p.store_tma else ""}
 """
@@ -709,21 +723,63 @@ def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> 
     }}"""
 
 
+STMATRIX_EPILOGUE = os.environ.get("UC_GEMM_STMATRIX", "1") != "0"
+
+
 def _tma_epilogue(em: _Emitter, p: GemmPlan, params) -> str:
   """Each thread finishes its own accumulators in registers (the epilogue's loads hit L1/L2), rounds them to the
   output's half type and writes them into a 128-byte-swizzled staging tile, 64 x 64 per box; one thread then
-  issues TMA stores, which drain while the next tile's mainloop runs."""
+  issues TMA stores, which drain while the next tile's mainloop runs.
+
+  The consumer warpgroups' tensor cores sit idle during it, so it is short: for a value that ends in a cast from
+  f32 to a half type, pairs of values are rounded by one cvt and each warp writes a 16 x 16 block of its rows with
+  one stmatrix (about a third of the instructions of one 32-bit store per pair).  Either way the bits written are
+  those of uc_f32_to_bf16 / uc_f32_to_f16."""
   mo = "0" if p.pingpong else "(wg - 1) * 64"
-  stmts = em.emit(expr_stmts([p.val], params), "          ", set(), True)
-  body = "\n".join(stmts)
-  val = em.ref(p.val)
   batched = len(em.tmaps[2].dims) == 3
   store = (f"uc_tma_store3(&tm2, n0 + b * 64, m0 + {mo}, vb, src + b * 8192);" if batched else
            f"uc_tma_store2(&tm2, n0 + b * 64, m0 + {mo}, src + b * 8192);")
-  return f"""    unsigned char *ost = smem + {p.stages * (p.MT + p.NT) * p.KT * 2 + 1024} + (wg - 1) * {64 * p.NT * 2};
-    if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
-    asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+  # timing experiments only (results invalid): UC_GEMM_EPI_SKIP=rwait,stg,fence,store (any subset)
+  skip = set(os.environ.get("UC_GEMM_EPI_SKIP", "").split(","))
+  rwait = "" if "rwait" in skip else 'if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");'
+  fence = "" if "fence" in skip else 'asm volatile("fence.proxy.async.shared::cta;" ::: "memory");'
+  if "store" in skip:
+    store = ""
+  if "stg" in skip:
+    stage = ""
+  elif (STMATRIX_EPILOGUE and p.val.op is Ops.CAST and p.val.src[0].dtype == dtypes.f32
+        and p.val.dtype in (dtypes.bf16, dtypes.f16)):
+    inner = p.val.src[0]
+    body = "\n".join(em.emit(expr_stmts([inner], params), "            ", set(), True))
+    cvt = "uc_cvt2_bf16" if p.val.dtype == dtypes.bf16 else "uc_cvt2_f16"
+    stage = f"""    {{
+    const unsigned ost_s = (unsigned)__cvta_generic_to_shared(ost);
+    const int lane = tid & 31;
     #pragma unroll
+    for (int j = 0; j < {p.NT // 8}; j += 2) {{       // n8 blocks j, j + 1 of the warp's 16 rows: four 8 x 8 matrices
+      unsigned q[4];
+      #pragma unroll
+      for (int e = 0; e < 4; e++) {{               // matrix e: n8 block j + e / 2, rows 8 (e % 2) .. + 7
+        const int i = 4 * (j + (e >> 1)) + 2 * (e & 1);
+        const int c = (i >> 2) * 8 + 2 * t, r = warp * 16 + g + 8 * ((i >> 1) & 1);
+        float f[2];
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {{
+          const int vm = m0 + {mo} + r, vn = n0 + c + h;
+          const float acc = d[i + h];
+{body}
+          f[h] = {em.ref(inner)};
+        }}
+        q[e] = {cvt}(f[0], f[1]);
+      }}
+      // lane l: row l % 8 of matrix l / 8
+      const int mi = lane >> 3, rr = warp * 16 + 8 * (mi & 1) + (lane & 7), cc = (j + (mi >> 1)) * 8;
+      uc_stmatrix4(ost_s + (cc >> 6) * 8192 + rr * 128 + ((((cc & 63) >> 3) ^ (rr & 7)) << 4), q);
+    }}
+    }}"""
+  else:
+    body = "\n".join(em.emit(expr_stmts([p.val], params), "          ", set(), True))
+    stage = f"""    #pragma unroll
     for (int i = 0; i < {p.NT // 2}; i += 2) {{
       const int c = (i >> 2) * 8 + 2 * t, r = warp * 16 + g + 8 * ((i >> 1) & 1);
       unsigned short hv[2];
@@ -732,11 +788,15 @@ def _tma_epilogue(em: _Emitter, p: GemmPlan, params) -> str:
         const int vm = m0 + {mo} + r, vn = n0 + c + h;
         const float acc = d[i + h];
 {body}
-        hv[h] = {val};
+        hv[h] = {em.ref(p.val)};
       }}
       *(unsigned *)(ost + (c >> 6) * 8192 + r * 128 + ((((c & 63) >> 3) ^ (r & 7)) << 4) + (c & 7) * 2) = uc_pack(hv[0], hv[1]);
-    }}
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }}"""
+  return f"""    unsigned char *ost = smem + {p.stages * (p.MT + p.NT) * p.KT * 2 + 1024} + (wg - 1) * {64 * p.NT * 2};
+    {rwait}
+    asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+{stage}
+    {fence}
     asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
     if (tid == 0) {{
       const unsigned src = (unsigned)__cvta_generic_to_shared(ost);

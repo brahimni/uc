@@ -715,6 +715,8 @@ def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple, allow_spl
     k = Kernel(k.name, k.params + [tmp], k.body)
   out = _out_map(p) if GEMM_TMA_STORE else None
   stages = max(s for s in range(2, 9) if tma_smem(MT, NT, s, out is not None) <= TMA_SMEM_MAX)
+  if (force_s := os.environ.get("UC_GEMM_STAGES")):                    # experiments: fewer stages than fit
+    stages = min(stages, int(force_s))
   p = replace(p, stages=stages, store_tma=out is not None)
   units = p.B * (p.M // MT) * (p.N // NT) * S
   maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, MT), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())

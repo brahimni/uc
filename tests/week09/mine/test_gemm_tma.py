@@ -106,3 +106,70 @@ def test_split_k_exact(a_kfast, b_kfast):
   g = Tensor(g0, device="CUDA").realize()
   g.assign(g + (A @ B).cast(dtypes.f32).transpose(0, 1)).realize()
   np.testing.assert_array_equal(g.numpy(), g0 + bf16(a @ b).T)
+
+
+def _round_bits(x: np.ndarray, dtype) -> np.ndarray:
+  """The bits uc stores for f32 values x as `dtype`: round to nearest even; a bf16 NaN is 0x7fc0 (uc_f32_to_bf16)."""
+  if dtype == dtypes.f16:
+    return x.astype(np.float16).view(np.uint16)
+  u = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
+  return np.where(np.isnan(x), 0x7FC0, (u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+@needs_cuda
+@needs_sm90
+@pytest.mark.parametrize("dtype", [dtypes.bf16, dtypes.f16])
+@pytest.mark.parametrize("stmatrix", [True, False])
+def test_tma_store_bits(monkeypatch, dtype, stmatrix):
+  """The TMA-store epilogue rounds every f32 accumulator as the one-value conversion does, bit for bit: ties to
+  even, overflow to infinity, NaN and infinities.  Each output is the exact f32 sum of two products with 1 (A
+  selects two rows of B), so only the epilogue's rounding is under test; three rows of A carry NaN, inf and a huge
+  value."""
+  import uc.renderer_cuda as rc
+  monkeypatch.setattr(rc, "STMATRIX_EPILOGUE", stmatrix)
+  g = np.random.default_rng(7 + stmatrix)
+  M, K, N = 256, 128, 384
+  lo, hi = (-2, 14) if dtype == dtypes.f16 else (-100, 100)   # every input normal (e - 12 >= -14 in f16)
+  mant = 8 if dtype == dtypes.bf16 else 11                     # significand bits of the stored inputs
+
+  def grid(shape, exp):                                        # values exactly representable in `dtype`
+    frac = g.integers(1 << (mant - 1), 1 << mant, shape) / float(1 << (mant - 1))
+    return (g.choice([-1.0, 1.0], shape) * frac * np.exp2(exp)).astype(np.float32)
+
+  e = g.integers(lo, hi, (K // 2, N))
+  b = np.concatenate([grid((K // 2, N), e), grid((K // 2, N), e - g.integers(1, 13, (K // 2, N)))])
+  b[K // 2:K // 2 + 8] = np.sign(b[:8]) * np.exp2(e[:8] - mant).astype(np.float32)   # rows 0..7: exact ties
+  a = np.zeros((M, K), np.float32)
+  a[np.arange(M), np.arange(M) % (K // 2)] = 1
+  a[np.arange(M), K // 2 + np.arange(M) % (K // 2)] = 1
+  a[5, 5], a[6, 6], a[8, K // 2 + 8] = np.nan, np.inf, -np.inf
+  big = 2.0 ** 120 if dtype == dtypes.bf16 else 2.0 ** 14
+  a[7, 7] = big
+  b[7] = np.sign(b[7]) * (2.0 ** 10 if dtype == dtypes.bf16 else 8.0)                 # row 7: overflow
+  with np.errstate(all="ignore"):
+    want = _round_bits((a.astype(np.float64) @ b.astype(np.float64)).astype(np.float32), dtype)
+  A = Tensor(a, device="CUDA").cast(dtype).realize()
+  B = Tensor(b, device="CUDA").cast(dtype).realize()
+  got = (A @ B).realize()
+  raw = got._buf.host()[:M * N].reshape(M, N).view(np.uint16)
+  if dtype == dtypes.f16:                       # NaN payloads differ between numpy and cvt: compare NaN as NaN
+    nan = np.isnan(want.view(np.float16))
+    assert np.isnan(raw.view(np.float16)[nan]).all()
+    raw, want = np.where(nan, 0, raw), np.where(nan, 0, want)
+  assert np.isinf(want.view(np.float16) if dtype == dtypes.f16 else (want.astype(np.uint32) << 16).view(np.float32)).any()
+  np.testing.assert_array_equal(raw, want)
+
+
+@pytest.mark.parametrize("dtype", [dtypes.bf16, dtypes.f16])
+def test_tma_store_uses_stmatrix(monkeypatch, dtype):
+  """A half output takes the TMA store with the paired-conversion stmatrix staging; an f32 output does not."""
+  def make(out):
+    A = Tensor(ints(256, 128), device="CPU").cast(dtype).realize()
+    B = Tensor(ints(128, 256), device="CPU").cast(dtype).realize()
+    return (A @ B) if out is None else (A @ B).cast(out)
+  (l,) = _launches(monkeypatch, lambda: make(None))
+  src = render_launch(l)
+  assert l.kernel.plan.store_tma and "uc_stmatrix4(ost_s" in src
+  assert ("uc_cvt2_bf16(" if dtype == dtypes.bf16 else "uc_cvt2_f16(") in src
+  (l,) = _launches(monkeypatch, lambda: make(dtypes.f32))
+  assert "uc_stmatrix4(ost_s" not in render_launch(l)

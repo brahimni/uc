@@ -291,6 +291,59 @@ def _fused_attention_bwd(ki: int, dq: UOp, dkv: UOp, buf_allocs: dict, mat_nodes
   return ScheduleItem(dq, k, dq_alloc, inp, [(dkv, dkv_alloc)])
 
 
+# GPU: materialized elementwise values of one shape that are computed near each other in the schedule share one map
+# kernel with one store each -- AdamW's m, v and parameter (3 kernels per parameter re-reading g, m and v), and other
+# siblings.  UC_MAP_GROUP=0 turns it off.
+MAP_GROUP = os.environ.get("UC_MAP_GROUP", "1") != "0"
+MAP_GROUP_WINDOW = 8                   # how far ahead in the schedule to look for members
+
+
+def _map_frontier(n: UOp, mat_nodes: set[UOp], members: set[UOp]) -> tuple[set[UOp], bool]:
+  """The materialized values n's kernel reads (members are computed in the same kernel: looked through), and
+  whether lowering it would build a reduction (then it is not a map)."""
+  reads, reduces, seen = set(), False, set()
+  stack = list(n.src[:1] if n.op is Ops.CONTIGUOUS else n.src)
+  while stack:
+    x = stack.pop()
+    if x in seen:
+      continue
+    seen.add(x)
+    if x in mat_nodes and x not in members:
+      reads.add(x)
+      continue
+    if x.op is Ops.TENSOR:
+      continue
+    if x.op in (Ops.REDUCE, Ops.SCATTER_ADD, Ops.ATTENTION, Ops.GATHER):
+      reduces = True
+    stack.extend(x.src)
+  return reads, reduces
+
+
+def _map_group(ki: int, m: UOp, mat_order: list[UOp], pos: dict[UOp, int], mat_nodes: set[UOp],
+               skip) -> list[UOp]:
+  """m and the later materialized values that can join its map kernel: elementwise (no reduction), the same shape
+  and element size (so the vector map still applies), and ready at m's place -- every value one reads is computed
+  before m or is a member.  The kernel runs at m's place: what it reads is there, and its members' users come later
+  (the order is topological).  Members read each other in registers: each is lowered with the others inlined."""
+  shape, size = shape_of(m), m.dtype.itemsize
+  if not m.dtype.is_float or size not in (2, 4):
+    return [m]
+  members = {m}
+  reads, red = _map_frontier(m, mat_nodes, members)
+  if red:
+    return [m]
+  group = [m]
+  for n in mat_order[ki + 1: ki + 1 + MAP_GROUP_WINDOW]:
+    if skip(n) or not n.dtype.is_float or n.dtype.itemsize != size or shape_of(n) != shape:
+      continue
+    r, red = _map_frontier(n, mat_nodes, members | {n})
+    if red or any(pos[x] >= pos[m] for x in r):
+      continue
+    group.append(n)
+    members.add(n)
+  return group
+
+
 def _strip(u: UOp, ops) -> UOp:
   while u.op in ops:
     u = u.src[0]
@@ -753,6 +806,9 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
 
   # Build kernels for each non-empty materialized node
   schedule: list[ScheduleItem] = []
+  pos = {n: i for i, n in enumerate(mat_order)}
+  special = lambda n: (n in done or n in partner or n in attn_pairs or n in stats_pairs or
+                       n.op in (Ops.SCATTER_ADD, Ops.ATTENTION) or math.prod(shape_of(n)) == 0)
   for ki, m in enumerate(mat_order):
     shape = shape_of(m)
     if math.prod(shape) == 0 or m in done:
@@ -782,6 +838,23 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     elif m.op is Ops.ATTENTION:
       k = build_attention_kernel(f"s2_attn_{ki}", m, out_alloc, buf_allocs, other_mats)
     else:
+      group = ([m] if not (gpu and MAP_GROUP and os.environ.get("UC_OPT") != "0" and m.op is not Ops.CONTIGUOUS)
+               else _map_group(ki, m, mat_order, pos, mat_nodes, lambda n: special(n) or n.op is Ops.CONTIGUOUS))
+      if len(group) > 1:                   # one map kernel, one store per member (see _map_group)
+        ctx = _KernelCtx(buf_allocs=buf_allocs)
+        out_ranges = tuple(ctx.new_range(d) for d in shape)
+        inner = (mat_nodes - set(group)) | {n for n in nodes if n.op is Ops.TENSOR}
+        vals = [_lower_expr(g, out_ranges, ctx, inner) for g in group]
+        if not ctx.reduces:
+          flat_out = _flat_index(out_ranges, shape)
+          allocs = [buf_allocs[g] for g in group]
+          k = _build_kernel(f"s2_k_{ki}", out_ranges, vals + [flat_out], ctx,
+                            lambda: [StoreStmt(a, flat_out, v) for a, v in zip(allocs, vals)], extra_params=allocs)
+          done.update(group[1:])
+          ids = {a.id for a in allocs}
+          schedule.append(ScheduleItem(m, k, out_alloc, [p for p in k.params if p.id not in ids],
+                                       [(g, a) for g, a in zip(group[1:], allocs[1:])]))
+          continue
       ctx = _KernelCtx(buf_allocs=buf_allocs)
       out_ranges = tuple(ctx.new_range(d) for d in shape)
       src_node = m.src[0] if m.op is Ops.CONTIGUOUS else m

@@ -162,15 +162,20 @@ class _Nest:
   cond: UOp | None = None
   scatter: bool = False
   side: tuple = ()               # stores inside the nest's one reduction: (alloc, idx, val, cond or None), see Kernel.side
+  more: tuple = ()               # more stores beside the first, same loops and cond: (alloc, idx, val) (schedule._map_group)
 
 
 def _nest(k: Kernel) -> _Nest:
   outs, cond, body = [], None, k.body
   while True:
-    for st in body:
-      if isinstance(st, (StoreStmt, ScatterAddStmt)):
-        side = tuple((a, i, v, None) for a, i, v, _ in k.side)
-        return _Nest(tuple(outs), st.alloc, st.idx, st.val, cond, isinstance(st, ScatterAddStmt), side)
+    stores = [st for st in body if isinstance(st, (StoreStmt, ScatterAddStmt))]
+    if stores:
+      st = stores[0]
+      side = tuple((a, i, v, None) for a, i, v, _ in k.side)
+      if len(stores) > 1 and (any(isinstance(x, ScatterAddStmt) for x in stores) or side):
+        raise CompileError(f"kernel {k.name}: several stores are mapped only as plain maps")
+      more = tuple((x.alloc, x.idx, x.val) for x in stores[1:])
+      return _Nest(tuple(outs), st.alloc, st.idx, st.val, cond, isinstance(st, ScatterAddStmt), side, more)
     inner = next((st for st in body if isinstance(st, (LoopStmt, IfStmt))), None)
     if inner is None:
       raise CompileError(f"kernel {k.name} has no store to map onto the GPU")
@@ -211,9 +216,10 @@ def _subst(root: UOp, new: dict[UOp, UOp], acc_ranges: dict[UOp, tuple[UOp, ...]
 
 
 def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> Kernel:
-  roots = [n.val, n.idx] + ([n.cond] if n.cond is not None else [])
+  roots = [n.val, n.idx] + [x for _, i, v in n.more for x in (v, i)] + ([n.cond] if n.cond is not None else [])
   side_roots = [x for (_, i, v, c) in n.side for x in (i, v) + ((c,) if c is not None else ())]
-  used = {p.arg[0] for p in _nodes(roots + side_roots, Ops.PARAM)} | {n.alloc.id} | {a.id for a, *_ in n.side}
+  used = ({p.arg[0] for p in _nodes(roots + side_roots, Ops.PARAM)} | {n.alloc.id} | {a.id for a, *_ in n.side}
+          | {a.id for a, *_ in n.more})
   ctx = _KernelCtx(buf_allocs={})
   for a in params:
     if a.id in used:
@@ -224,8 +230,8 @@ def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> K
   for acc in accs:
     ctx.reduces.append(_ReduceInfo(acc, acc.arg[0], UOp.const(acc.dtype, _RED_INIT[(acc.arg[0], acc.dtype)]), acc.src[1:],
                                    acc.src[0], n.side))
-  store = (ScatterAddStmt if n.scatter else StoreStmt)(n.alloc, n.idx, n.val)
-  return _build_kernel(name, tuple(outs), roots, ctx, lambda: [store if n.cond is None else IfStmt(n.cond, [store])])
+  stores = [(ScatterAddStmt if n.scatter else StoreStmt)(n.alloc, n.idx, n.val)] + [StoreStmt(a, i, v) for a, i, v in n.more]
+  return _build_kernel(name, tuple(outs), roots, ctx, lambda: stores if n.cond is None else [IfStmt(n.cond, stores)])
 
 
 def _linear_coef(idx: UOp, r: UOp) -> int | None:
@@ -366,7 +372,8 @@ def _map_vec(k: Kernel, n: _Nest, block: int) -> GpuProgram | None:
   rl, rv = n.outs[-1], _range(V, ExecScope.SIMD)
   rh = _range(rl.arg[0] // V, ExecScope.SERIAL)
   probe = {rl: _add(_mul(rh, V), rv)}
-  if vec_rest(_subst(n.idx, probe), rv, V) is None:
+  if any(vec_rest(_subst(i, probe), rv, V) is None for i in (n.idx, *(i for _, i, _ in n.more))) or \
+     any(a.dtype.itemsize != n.alloc.dtype.itemsize for a, _, _ in n.more):
     return None
   u = MAP_UNROLL if MAP_UNROLL > 1 and total * V >= MAP_UNROLL_MIN and total % (block * MAP_UNROLL) == 0 else 1
   grid = total // (block * u)
@@ -375,7 +382,7 @@ def _map_vec(k: Kernel, n: _Nest, block: int) -> GpuProgram | None:
   m = _unravel(n.outs[:-1] + (rh,), flat)
   m = {**{r: m[r] for r in n.outs[:-1]}, rl: _add(_mul(m[rh], V), rv)}
   side = tuple((a, _subst(i, m), _subst(v, m), _subst(c, m) if c is not None else None) for a, i, v, c in n.side)
-  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), None, False, side)
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), None, False, side, _more(n, m))
   return GpuProgram([Launch(_build(k.name, k.params, [rb, rt, ru, rv], mapped), grid, block)], [])
 
 
@@ -394,7 +401,7 @@ def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
     m = _unravel(n.outs, flat)
     side = tuple((a, _subst(i, m), _subst(v, m), _subst(c, m) if c is not None else None) for a, i, v, c in n.side)
     mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(n.cond, m) if n.cond is not None else None,
-                   n.scatter, side)
+                   n.scatter, side, _more(n, m))
     return GpuProgram([Launch(_build(k.name, k.params, [rb, rt, rv], mapped), grid, block)], [])
   grid = -(-total // block)
   rb, rt = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X)
@@ -406,8 +413,12 @@ def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
   m = _unravel(n.outs, simplify(flat))
   side = tuple((a, _subst(i, m), _subst(v, m), _and(_subst(c, m) if c is not None else None, cond)) for a, i, v, c in n.side)
   mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(cond, m) if cond is not None else None, n.scatter,
-                 side)
+                 side, _more(n, m))
   return GpuProgram([Launch(_build(k.name, k.params, [rb, rt], mapped), grid, block)], [])
+
+
+def _more(n: _Nest, m: dict) -> tuple:
+  return tuple((a, _subst(i, m), _subst(v, m)) for a, i, v in n.more)
 
 
 def _and(a: UOp | None, b: UOp | None) -> UOp | None:
@@ -1060,7 +1071,7 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   if n.scatter:
     return replace(_scatter(k, n), kind="scatter")
   accs = _nodes([n.val], Ops.ACC)
-  if not accs or n.cond is not None or os.environ.get("UC_OPT") == "0":
+  if not accs or n.cond is not None or n.more or os.environ.get("UC_OPT") == "0":
     return replace(_map(k, n), kind="map" if not accs else "map+reduce")
 
   memo: dict = {}

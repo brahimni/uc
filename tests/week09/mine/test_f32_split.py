@@ -16,6 +16,18 @@ def f32(*s):
   return rng.standard_normal(s).astype(np.float32)
 
 
+def _sm90():
+  try:
+    from uc.runtime.cuda import device
+    return device("CUDA").arch >= 90
+  except Exception:
+    return False
+
+
+# the value tests hold the split path to numpy's accuracy; before sm_90 the GEMM is the plain f32 one (serial sums)
+needs_sm90 = pytest.mark.skipif(not _sm90(), reason="the bf16x6 split runs on sm_90 only")
+
+
 def test_bf16_terms_rebuild_f32_exactly():
   """h + m + l == x for f32 values above 2^-110 (numpy model of the split: three roundings to bf16, exact
   subtractions).  Nearer f32's smallest normal the last remainder is subnormal and bf16 keeps 7 of its bits: an
@@ -56,6 +68,7 @@ def _rel_err(got, a, b):
 @needs_cuda
 @pytest.mark.parametrize("M,N,K,ta,tb", [(1024, 512, 768, False, False), (768, 3072, 4096, True, False),
                                          (2048, 768, 2304, False, True), (512, 512, 50304 // 4, True, True)])
+@needs_sm90
 def test_values_f32_class(M, N, K, ta, tb):
   """As accurate as numpy's own f32 matmul (within 4x of its error against float64), for every operand layout."""
   a, b = f32(M, K), f32(K, N)
@@ -66,6 +79,7 @@ def test_values_f32_class(M, N, K, ta, tb):
 
 
 @needs_cuda
+@needs_sm90
 def test_epilogue_and_batches():
   a, b, bias = f32(4, 256, 384), f32(4, 384, 256), f32(256)
   got = ((Tensor(a, device="CUDA") @ Tensor(b, device="CUDA")) + Tensor(bias, device="CUDA")).relu().numpy()
@@ -74,6 +88,7 @@ def test_epilogue_and_batches():
 
 
 @needs_cuda
+@needs_sm90
 def test_wide_dynamic_range():
   """Rows scaled across 2^-60 .. 2^60: the split's terms scale with each value, as f32 does."""
   a, b = f32(256, 512) * np.exp2(rng.integers(-60, 60, (256, 1))).astype(np.float32), f32(512, 256)
@@ -93,6 +108,7 @@ def test_huge_gemms_run_in_k_chunks(monkeypatch):
 
 
 @needs_cuda
+@needs_sm90
 def test_chunked_values(monkeypatch):
   monkeypatch.setattr(opt_gpu, "F32_SPLIT_MAX", 6 * 1024 * 1024 + 1)
   a, b, bias = f32(1024, 4096), f32(4096, 512), f32(512)
@@ -109,6 +125,7 @@ def test_narrow_gemms_stay_simt(monkeypatch):
 
 @needs_cuda
 @pytest.mark.parametrize("ta,tb", [(False, False), (False, True), (True, False), (True, True)])
+@needs_sm90
 def test_mixed_layouts_pair_the_same_terms(ta, tb):
   """A k-fast and an x-fast operand split in different layouts must still order K' alike (a regression: they once
   did not, and the GEMM paired the wrong terms)."""

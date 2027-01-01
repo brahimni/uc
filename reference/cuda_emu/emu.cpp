@@ -106,8 +106,10 @@ uc_fiber_boot:
   ud2
 )");
 static void *fiber_stack(char *top, void (*fn)(uc_thread *), uc_thread *t) {
-  void **sp = (void **)(top - 64);       // 6 registers, return address, padding: rsp is 16-aligned at the call
-  memset(sp, 0, 64);
+  // 6 registers and the return address: after the ret, rsp = top, 16-aligned at uc_fiber_boot's call, so the
+  // callee starts at rsp = 8 (mod 16) as the ABI says (clang keeps 16-byte vector spills there with movaps)
+  void **sp = (void **)(top - 56);
+  memset(sp, 0, 56);
   sp[2] = (void *)fn; sp[3] = t; sp[6] = (void *)uc_fiber_boot;
   return sp;
 }

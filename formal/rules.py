@@ -157,6 +157,10 @@ CODE: dict[int, list] = {
        for k, m in ((3, 5), (65536, 65536), (I32_MIN, -1), (-7, I32_MAX))],
   50: [lambda k=k: alu(Ops.MUL, i32, alu(Ops.ADD, i32, I(), I()), c(k)) for k in (3, -1, 1 << 20, I32_MIN)],
   51: [lambda: (lambda b, a: alu(Ops.MUL, i32, a, b))(I(), I())],     # a built second: a._id > b._id, so the rule swaps
+  # the common-factor path of _div_const (lemma 59c for every constant); GPT-2's flattened logits row first
+  59: [lambda: alu(Ops.DIV, i32, alu(Ops.ADD, i32, alu(Ops.MUL, i32, v(0, 16383), c(50304)), v(0, 50303)), c(1024 * 50304)),
+       lambda: alu(Ops.DIV, i32, alu(Ops.ADD, i32, alu(Ops.MUL, i32, v(0, 999), c(12)), alu(Ops.MUL, i32, v(0, 1), c(4))), c(24)),
+       lambda: alu(Ops.DIV, i32, alu(Ops.ADD, i32, alu(Ops.MUL, i32, v(0, 99), c(64)), v(0, 63)), c(64))],
 }
 
 
@@ -247,6 +251,9 @@ def int_lemmas() -> list[tuple[str, object, list, list]]:
   return [
     ("D1 nested division: (x/c)/d == x/(c*d)", nested(x, c, d), [c > 0, d > 0], []),
     ("59b (q*c + b) / c == q + b/c   (q*c+b >= 0, b >= 0)", split(q, b, c), [c > 0, q * c + b >= 0, b >= 0], []),
+    # 59c: x = Q1*m + R with 0 <= R < m, so x*g + r = Q1*(g*m) + (R*g + r) and 0 <= R*g + r < g*m
+    ("59c (x*g + b) / (g*m) == x/m   (x >= 0, 0 <= b < g, m > 0)",
+     tdiv(x * k + b, k * m) == tdiv(x, m), [k > 0, m > 0, x >= 0, b >= 0, b < k], []),
     ("60c (q*c + b) % c == b % c   (by 59b)", rem_split(q, b, c), [c > 0, q * c + b >= 0, b >= 0],
      [("59b", split(q, b, c))]),
     # 52d: with Q1 = x/c, x%c = x - Q1*c, so (x/c)*(c*k) + (x%c)*k = Q1*c*k + (x - Q1*c)*k = x*k

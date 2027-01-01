@@ -218,6 +218,9 @@ class Kernel:
   par_reduce: ParReducePlan | None = None
   reg_tile: RegTilePlan | None = None
   plan: object | None = None              # GPU GemmPlan / AttentionPlan (uc.opt_gpu): replaces `body`
+  # GPU: a second output written inside the kernel's one reduction, (alloc, idx, val, ranges): idx and val are over
+  # the output ranges and the reduction's ranges; `ranges` lists them in the stored value's axis order (for a map).
+  side: tuple = ()
 
   def has_parallel_loop(self) -> bool:
     if self.reg_tile is not None or self.par_reduce is not None:

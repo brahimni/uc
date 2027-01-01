@@ -265,6 +265,12 @@ class Tensor:
     return cls(np.arange(start, stop, step, dtype=_value_dtype(dtype)), dtype=dtype, device=device)
 
   @classmethod
+  def iota(cls, shape: tuple, axis: int, device: str | None = None) -> Tensor:
+    """i32 tensor whose value is the index along `axis`: arange without a buffer (it lowers to the loop index)."""
+    from uc.schedule import normalize_device
+    return cls._from_uop(UOp(Ops.IOTA, dtypes.i32, (), (tuple(shape), axis % len(shape))), (), normalize_device(device))
+
+  @classmethod
   def eye(cls, n: int, dtype: DType = dtypes.f32, device: str | None = None) -> Tensor:
     return cls(np.eye(n, dtype=_value_dtype(dtype)), dtype=dtype, device=device)
 
@@ -609,17 +615,19 @@ class Tensor:
     big = Tensor.full(self.shape, d, dtype=dtypes.i32, device=self._device)
     return is_max.where(idxs, big).min(axis=a)
 
+  # The max only keeps exp() in range: these functions do not depend on it, so it is detached.  Differentiating
+  # through it adds a term that is zero in exact arithmetic and costs passes over the input (the argmax one-hot).
   def logsumexp(self, axis: int = -1) -> Tensor:
-    m = self.max(axis=axis, keepdim=True)
+    m = self.max(axis=axis, keepdim=True).detach()
     return m.squeeze(axis) + (self - m).exp().sum(axis=axis).log()
 
   def softmax(self, axis: int = -1) -> Tensor:
-    m = self.max(axis=axis, keepdim=True)
+    m = self.max(axis=axis, keepdim=True).detach()
     e = (self - m).exp()
     return e * e.sum(axis=axis, keepdim=True).reciprocal()
 
   def log_softmax(self, axis: int = -1) -> Tensor:
-    m = self.max(axis=axis, keepdim=True)
+    m = self.max(axis=axis, keepdim=True).detach()
     shifted = self - m
     return shifted - shifted.exp().sum(axis=axis, keepdim=True).log()
 
@@ -946,22 +954,30 @@ class Tensor:
     if self._placement is not None or labels._placement is not None:
       from uc.multi import multi_cross_entropy
       return multi_cross_entropy(self, labels)
-    # logits: (N, C), labels: (N,)
+    # logits: (N, C), labels: (N,).  The target's log-probability is picked with a one-hot select, not a gather:
+    # its gradient is then elementwise and fuses into the softmax backward, where a gather's is a scatter-add into a
+    # zeroed (N, C) buffer (3.3 GB for GPT-2's logits, twice that as UC_DETERMINISTIC's int64 accumulator).
     lsm = self.log_softmax(axis=-1)
-    n = self.shape[0]
-    row_idx = Tensor.arange(n, dtype=dtypes.i32, device=self._device)
-    # Build (N,) gather by flattening (N, C) -> (N*C,) with index row*C + labels
-    C = self.shape[1]
-    flat_idx = row_idx * C + labels
-    picked = lsm.reshape(n * C).gather(flat_idx, axis=0)
+    n, C = self.shape
+    cols = Tensor.iota((1, C), 1, device=self._device)          # an index, not a buffer
+    hit = cols == labels.cast(dtypes.i32).reshape(n, 1)
+    picked = hit.where(lsm, 0.0).sum(axis=-1)
     return -picked.mean()
 
   def _fused_attention_ok(self, k: Tensor, v: Tensor) -> bool:
     """Week 9: one tensor-core kernel with online softmax.  With gradients, autodiff adds three more (uc.autodiff:
-    _attention_vjp), which stage more tiles: heads up to ATTENTION_BWD_MAX_DIM wide.  UC_FUSED_ATTN=0 turns it off."""
-    from uc.opt_gpu import ATTENTION_BWD_MAX_DIM, ATTENTION_MAX_DIM
+    _attention_vjp), which stage more tiles: heads up to ATTENTION_BWD_MAX_DIM wide.  UC_FUSED_ATTN=0 turns it off.
+    f32 runs the same kernels on the f32 cores (heads a multiple of 16, up to 64; UC_FUSED_ATTN_F32=0 turns it off)."""
+    from uc.opt_gpu import ATTENTION_BWD_MAX_DIM, ATTENTION_MAX_DIM, attention_f32_ok
     ts = (self, k, v)
-    if any(t._placement is not None or t.dtype != self.dtype for t in ts) or self.dtype not in (dtypes.bf16, dtypes.f16):
+    if any(t._placement is not None or t.dtype != self.dtype for t in ts):
+      return False
+    if self.dtype == dtypes.f32:            # f32: the same algorithm on the f32 cores (renderer_cuda._attention_f32)
+      dev = normalize_device(self._device)
+      return (dev.startswith("CUDA") and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_FUSED_ATTN") != "0"
+              and os.environ.get("UC_FUSED_ATTN_F32") != "0" and all(t.numel() for t in ts)
+              and attention_f32_ok(self.shape[3], v.shape[3]))
+    if self.dtype not in (dtypes.bf16, dtypes.f16):
       return False
     width = max(self.shape[3], v.shape[3])
     if Tensor._grad_enabled and any(t.requires_grad for t in ts) and width > ATTENTION_BWD_MAX_DIM:
@@ -976,6 +992,12 @@ class Tensor:
     B, H, T, D = self.shape
     Hk = k.shape[1]
     if self._fused_attention_ok(k, v):
+      if Tensor._grad_enabled and any(t.requires_grad for t in (self, k, v)) and os.environ.get("UC_ATTN_FWDLSE") != "0":
+        # Training: one kernel writes [O | logsumexp] in f32, so the backward does not recompute the statistic.
+        E = v.shape[3]
+        both = Tensor._from_uop(UOp(Ops.ATTENTION, dtypes.f32, (self._uop, k._uop, v._uop), (bool(is_causal), "fwdlse")),
+                                (self, k, v), self._device)
+        return both.shrink(((0, B), (0, H), (0, T), (0, E))).cast(self.dtype)
       return Tensor._from_uop(UOp(Ops.ATTENTION, self.dtype, (self._uop, k._uop, v._uop), (bool(is_causal),)), (self, k, v), self._device)
     if Hk != H:
       rep = H // Hk

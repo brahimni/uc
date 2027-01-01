@@ -14,6 +14,41 @@ Targets for week 11 (scale `TOTAL_TOKENS`, `HBM_GBPS`, `PEAK_TFLOPS` to your GPU
 * **Inference:** batch-1 decode ≥ 25% of `bandwidth / bytes_of_weights` tokens/s for v1 (50% stretch on H100).
 * **Training:** at equal tokens, your validation loss matches `train_gpt2_torch.py` within 1%; MFU ≥ 25% of PyTorch eager for v1 (50% stretch with bf16 + FlashAttention backward).
 
+## Results (H100 80GB, GPT-2 124M, B=16 x 1024, accum 2, 30 steps; CSVs in `results/`)
+
+Mean tok/s over steps 5-29.
+
+| run | tok/s | MFU | val loss @ 30 |
+|---|---|---|---|
+| uc f32 (f32 GEMMs as bf16x6 on tensor cores) | 32k | 2.7% | 7.8110 |
+| PyTorch eager f32 (TF32 off) | 53k | 4.6% | 7.8113 |
+| uc bf16 (`BF16=1`), 5 runs | 320k (sd 0.4k) | 27.6% | 7.8046-7.8161 |
+| PyTorch eager bf16 | 223k | 19.3% | 7.8162 |
+| `torch.compile` of the forward only, default mode | 314k | 27.1% | 7.8017 |
+| **`torch.compile` of the whole loss, `max-autotune-no-cudagraphs`**, 5 runs | **411k** (sd 0.9k) | **35.5%** | 7.8133-7.8162 |
+
+**uc is 22% behind a well-configured `torch.compile`** (`benchmarks/compare.sh`, job 331361). That script
+picks the strongest of four compile configurations, then alternates 5 rounds of uc and that configuration on one
+GPU; uc was behind in every round (-21.9% to -22.4%).
+
+An earlier version of this table compared uc with `torch.compile` of the model's forward alone, which leaves the
+50k-wide cross-entropy eager. uc's 318k beat that baseline's 313k, but the comparison was unfair to PyTorch.
+Compiling the loss too gives 404k, and `max-autotune` 413k. The CUDA-graphs mode (`max-autotune`) failed on this
+script (parameters reused across graph replays) and was not measured, so PyTorch may go higher still.
+
+uc's bf16 losses track PyTorch's to about 1e-3. uc's f32 losses match PyTorch f32 to 1e-4 at every evaluation.
+
+Where uc's bf16 GPU time goes (`UC_PROFILE=1`, job 331283):
+- tensor-core GEMMs: 39%, averaging 555 TFLOP/s;
+- fused attention: 16% (forward 131 TF/s, dq 180, dkv 158);
+- layernorm/softmax/elementwise kernels: 45%, vectorized, at 2-2.4 TB/s.
+
+Per-kernel profiling adds event overhead, so use the profile for proportions and tok/s as the verdict.
+
+f32 GEMMs alone (`runs/f32_bench.py`): 67-86 TF/s at GPT-2's shapes, against cuBLAS SGEMM's 48-50. They are
+1.3-1.8x faster, with f32-class error (see `_gemm_f32_split` in `opt_gpu.py`). The f32 gap to PyTorch is
+elsewhere: attention in f32 still runs as SIMT GEMMs plus separate softmax kernels.
+
 ## Running a fair comparison
 
 Every setting in `common.py` can be overridden from the environment (`BATCH`, `GRAD_ACCUM`, `TOTAL_TOKENS`,

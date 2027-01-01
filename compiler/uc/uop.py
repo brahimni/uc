@@ -65,6 +65,7 @@ class Ops(Enum):
 
   # Tensor / movement / multi (Weeks 4–10)
   TENSOR = auto()
+  IOTA = auto()          # arg (shape, axis): the index along `axis`, i32; lowers to the loop variable, no buffer
   EXPAND = auto()
   REDUCE = auto()
   INDEX = auto()

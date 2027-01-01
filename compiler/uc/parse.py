@@ -55,7 +55,7 @@ BUFFER_OPS = frozenset({Ops.BUFFER, Ops.STORE, Ops.END, Ops.COPY, Ops.PARAM, Ops
 TENSOR_OPS = frozenset({
   Ops.TENSOR, Ops.EXPAND, Ops.REDUCE, Ops.INDEX, Ops.CONTIGUOUS,
   Ops.RESHAPE, Ops.PERMUTE, Ops.PAD, Ops.SHRINK, Ops.FLIP,
-  Ops.GATHER, Ops.SCATTER_ADD, Ops.DETACH,
+  Ops.GATHER, Ops.SCATTER_ADD, Ops.DETACH, Ops.IOTA,
 })
 MOVEMENT_OPS = frozenset({Ops.EXPAND, Ops.RESHAPE, Ops.PERMUTE, Ops.PAD, Ops.SHRINK, Ops.FLIP})
 
@@ -111,7 +111,7 @@ def shape_of(u: UOp) -> tuple[int, ...]:
       else:
         _shape_cache[node] = tuple(node.arg[0])
       continue
-    if op is Ops.SCATTER_ADD:
+    if op is Ops.SCATTER_ADD or op is Ops.IOTA:
       _shape_cache[node] = tuple(node.arg[0])
       continue
     if op is Ops.ATTENTION:
@@ -121,7 +121,8 @@ def shape_of(u: UOp) -> tuple[int, ...]:
         continue
       (B, H, T, D), S, E = _shape_cache[node.src[0]], _shape_cache[node.src[1]][2], _shape_cache[node.src[2]][3]
       mode = node.arg[1] if len(node.arg) > 1 else "fwd"      # see uc.opt_gpu.AttentionPlan
-      _shape_cache[node] = {"fwd": (B, H, T, E), "lse": (B, H, T), "dq": (B, H, T, D), "dkv": (B, H, S, D + E)}[mode]
+      _shape_cache[node] = {"fwd": (B, H, T, E), "lse": (B, H, T), "fwdlse": (B, H, T, E + 1), "dq": (B, H, T, D),
+                            "dkv": (B, H, S, D + E)}[mode]
       continue
     if op is Ops.GATHER:
       if not expanded:

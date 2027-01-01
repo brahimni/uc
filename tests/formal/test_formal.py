@@ -43,3 +43,24 @@ def test_loop_optimizations_preserve_meaning_on_a_matmul():
     for s in range(6):
       st, why = tv_kernels.check_pair(k, opt._apply_fuzz(k, s))
       assert st in ("exact", "real", "skip"), f"{st}: {why}"
+
+
+def test_gpu_backend_number_formats_softmax_and_tiling():
+  import gpu
+  res = gpu.run("ACE")
+  bad = [r for r in res if r[1] != "PROVED"]
+  assert not bad, bad
+
+
+def test_gpu_backend_split_layout_and_vector_mappings():
+  import gpu
+  res = gpu.run("BD")
+  bad = [r for r in res if r[1] != "PROVED"]
+  assert not bad, bad
+
+
+def test_gpu_backend_row_stats_and_f32_attention():
+  import gpu
+  res = gpu.run("F")
+  bad = [r for r in res if r[1] != "PROVED"]
+  assert not bad, bad

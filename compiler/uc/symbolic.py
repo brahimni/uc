@@ -5,6 +5,7 @@ Every rewrite rule in `symbolic_pm` has a one-line comment explaining why it is 
 the reference interpreter (Week 2), and fuzz tests.
 """
 from __future__ import annotations
+import math
 import weakref
 import numpy as np
 from uc.dtype import DType, dtypes
@@ -562,6 +563,32 @@ def _bounds_min(a: UOp, b: UOp) -> UOp | None:
   return None
 
 
+def _div_common_factor(a: UOp, cv: int) -> UOp | None:
+  """(x*g + r) / (g*m) == x / m when 0 <= r < g and x*g >= 0 (so C's truncation is floor).  With x = q*m + s,
+  0 <= s < m: x*g + r = q*g*m + (s*g + r) and 0 <= s*g + r <= (m-1)*g + g-1 < g*m.  This folds the row index of a
+  flattened view back out: (row*50304 + k) / (1024*50304) == row / 1024 for 0 <= k < 50304."""
+  terms = _flatten_add(a)
+  coef = lambda t: t.src[1].arg if t.op is Ops.MUL and t.src[1].op is Ops.CONST else t.arg if t.op is Ops.CONST else None
+  for g in sorted({math.gcd(cv, m) for t in terms if (m := coef(t)) is not None and m > 0}, reverse=True):
+    if g <= 1:
+      break
+    big, small = [], []
+    for t in terms:
+      m = coef(t)
+      if m is not None and m % g == 0 and (t.op is Ops.CONST or m > 0):
+        big.append(_const_i32(m // g) if t.op is Ops.CONST else t.src[0] if m == g else UOp(Ops.MUL, dtypes.i32, (t.src[0], _const_i32(m // g))))
+      else:
+        small.append(t)
+    if not big or not small:
+      continue                                      # nothing to drop, or nothing to keep: the other rules handle it
+    rlo, rhi = bounds(_build_sum(small))
+    x = _build_sum(big)
+    xlo, _ = bounds(x)
+    if 0 <= rlo and rhi < g and xlo >= 0:
+      return x if cv == g else UOp(Ops.DIV, dtypes.i32, (x, _const_i32(cv // g)))
+  return None
+
+
 def _div_const(a: UOp, c: UOp) -> UOp | None:
   # (q*c + b) / c == q + b/c when e >= 0, b >= 0, c > 0, and none overflow i32.
   cv = c.arg
@@ -569,6 +596,8 @@ def _div_const(a: UOp, c: UOp) -> UOp | None:
     return a  # x / 1 == x for all i32.
   if cv <= 0:
     return None
+  if (folded := _div_common_factor(a, cv)) is not None:
+    return folded
   split = _split_linear_divmod(a, cv)
   if split is None:
     return None

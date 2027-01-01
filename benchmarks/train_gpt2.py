@@ -60,7 +60,7 @@ train, val = Loader("train", B, T), Loader("val", B, T)
 out = pathlib.Path(__file__).parent / "out"; out.mkdir(exist_ok=True)
 def dev(a): return Tensor(a, device=DEV)
 
-with open(out / ("uc_bf16.csv" if BF16 else "uc.csv"), "w", newline="") as f:
+with open(out / (os.environ.get("CSV_NAME") or ("uc_bf16.csv" if BF16 else "uc.csv")), "w", newline="") as f:
   log = csv.writer(f); log.writerow(["step", "tokens", "train_loss", "val_loss", "tok_per_s", "mfu"])
   for step in range(steps + 1):
     vl = ""

@@ -8,7 +8,8 @@ pip install z3-solver
 python formal/rules.py          # 1. every simplifier rule, for all inputs and all constants      (~45 s)
 python formal/tv.py             # 2. every rule firing while the week 1-5 tests run, + random exprs (~1 min)
 python formal/tv_kernels.py     # 3. the loop optimizations, kernel by kernel                      (~2 min)
-pytest tests/formal             # a fast subset of all three
+python formal/gpu.py            # 4. the GPU backend's number formats, softmax, mappings, tiling, f32 attention (~3 min)
+pytest tests/formal             # a fast subset of all four
 ```
 
 ## The semantics (`semantics.py`)
@@ -59,9 +60,53 @@ is a fresh symbol, loops are unrolled, and indices are evaluated exactly. Z3 pro
 `PARALLEL`/`SIMD` loops are also checked for races (two iterations writing one element, or one iteration reading
 another's write). In the last run: 221 optimized kernels proved exact, 0 counterexamples, 0 races. Kernels too
 large to unroll are skipped (802), as are the renderer-level plans (`reg_tile`, `parallel_reduce`), which never
-appear in the loop IR. The GPU mapping (`opt_gpu.py`) is not covered yet.
+appear in the loop IR. The GPU backend is level 4.
 
-## Findings
+## 4. The GPU backend (`gpu.py`)
+
+The CUDA paths added for GPT-2 training speed. 103 checks, all proved, in 2-4 minutes (the bf16-split proofs take most of it). Each group is proved against the
+code where it can be: the real `opt_gpu` functions, or the renderer's emitted conditions, which the checks pin by
+their source text so they fail if the kernel changes.
+
+| | what is proved | how |
+|---|---|---|
+| **A** bf16 rounding | The emulator's integer rounding `(u + 0x7fff + ((u >> 16) & 1)) >> 16` is IEEE round-to-nearest-even to bf16, for every non-NaN f32, subnormals and infinities included. So the emulator and `cvt.rn.bf16.f32` round identically. | bit-vectors, all 2^32 inputs |
+| **B** f32 GEMM as bf16x6 | `x = h + m + l` exactly, for 2^-110 ≤ \|x\| < 3.3961e38 or x = 0 (each subtraction exact; nothing left after three terms). `bf16 × bf16` is exact in f32. The three dropped products are below 3·2^-24 of the leading one. Both operand layouts of `_split_layout` (the real function) store term t of element k where the GEMM reads position `(k/8·6 + t)·8 + k%8`, and the store is injective. | An operation is exact iff rounding up and down agree, which keeps Z3 in bit-vectors. B4 runs on `_split_layout`'s own index expressions. |
+| **C** attention softmax | The online-softmax update keeps its invariant (m = running max, l and O rescaled). Taking the max of raw scores and scaling once equals the max of scaled scores in f32 (multiplication by c > 0 is monotone). The `ex2` argument `fma(s, c, -ms)` is never NaN, a masked score gives P = 0, and the `mx == -inf ? 0 : mx` guard is necessary. Skipping the causal mask on tiles that don't straddle the diagonal skips no score that needed it (forward for R = 1, 2, 4; dq; dkv). | C1 over the reals with `exp2` uninterpreted but multiplicative; C2 via monotone f64 → f32 rounding (IEEE's correctly rounded product, trusted); C4 with symbolic tile origins. |
+| **D** vectorized mappings | In vector maps, row kernels and column-sum slices, every lane access the renderer turns into a 16-byte chunk is `rest + lane` with `rest % V == 0`. Each launch's output store is injective over every enclosing loop (grid, block, lanes, serial), so no element is written twice, and it stays inside the buffer. | Z3 on the launches `optimize_kernel_gpu` produces for GPT-2-shaped kernels |
+| **E** GEMM tiling | For every GEMM shape of GPT-2 124M training (bf16 and f32x6) and the tile shape `_tma_shape` picks: the persistent blocks visit every (tile, split) unit once, `uc_tile` maps tiles onto every (m0, n0) once, and the split-K ranges partition the k-steps. | exhaustive (finite), on a transcription of `uc_tile` pinned to the CUDA source |
+| **F** row statistics, f32 attention | Merging two partial row statistics (max, sum 2^((x − max) c)), as cross-entropy's `RowStatsPlan` kernel does across lanes and warps, gives the statistics of the union, empty sides included; its exp2 arguments are never NaN, and the `m == -inf` guard is necessary. In the f32 attention kernels: the forward's rescale is never NaN; thread `(tid >> 4, tid & 15)` owning rows `4 ty + r` and columns `tx + 16 c` is a bijection onto the 64 × 64 tile (so every score, output and fused-dq atomic has exactly one owner); the xor-1..8 shuffles stay within a row group and leave every lane with its sum and max; every shared-memory access of fwd, dq and dkv is inside its region, regions fit `attention_f32_smem`, and float4 accesses are 16-byte aligned, for every head width 16-64; the causal loop bounds skip only masked pairs. | F1 over the reals as C1; F1b/F1d in f32; F2/F3 bit-vectors; F4 integers with symbolic head widths (D = 16 dm); the rendered code is pinned by source text (F0) |
+
+**Trusted base.**
+- PTX instruction semantics: `cvt.rn.*` is IEEE round-to-nearest-even; `ex2.approx(-inf) = +0`, and `ex2` of a non-NaN is not NaN.
+- IEEE multiplication is the exact product, correctly rounded (C2).
+- Buffers are 16-byte aligned (D): the arena aligns every allocation to 64 bytes.
+
+**Checks on the checks.** Every proof first confirms that its assumptions can hold together (otherwise it would be
+vacuously true), and reports `VACUOUS` if not. Mutation tests confirm the checks can fail:
+- B4 fails, with a counterexample, when one layout's load order is changed.
+- D fails when a store's index is halved (two threads writing one element).
+- F4 fails when a shared region is made smaller than the float4 writes into it, or when a region's offset loses its
+  16-byte alignment.
+
+**Not covered.**
+- C1 is proved for a 2-score prefix and a 2-score tile. The general case is the same algebra, but Z3 cannot state
+  sums of arbitrary length.
+- C4 covers the mask conditions, not the whole kernel.
+- The TMA/wgmma GEMM and the tensor-core attention kernels' data movement (shared-memory swizzles, fragment layouts,
+  mbarrier protocol) are not proved. They are tested against numpy and PyTorch.
+- F proves the f32 attention kernels' layout and index arithmetic, not their barrier placement: that a tile is
+  written before it is read is tested (the emulator reorders threads between barriers, so a missing
+  `__syncthreads()` gives wrong results there), not proved.
+
+**Findings.**
+- The bf16x6 split is exact only for 2^-110 ≤ |x| < 3.3961e38 (B1e, B1f). Above that range `bf16(x)` is inf. Below it,
+  a remainder smaller than 2^-126 can be lost. Both are far outside the range of activations and gradients, but the
+  f32 GEMM is not exact f32 there.
+- Attention's `P = ex2(fma(s, c, -fl(c·mx)))` can exceed 1 by about 2^-24, because the fma's exact product and the
+  rounded max can differ. It is harmless: l sums the same P values.
+
+## Findings (levels 1-3)
 
 * **±0 in f32 max/min.** Constant folding (numpy) returns the second operand when `a == b`, so `max(0.0, -0.0)`
   folds to `-0.0`. The generated C/CUDA calls `fmaxf`, which may return either zero. Folding and runtime can

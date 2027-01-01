@@ -22,6 +22,7 @@ static uc_wait_fn uc_wait_ptr;
 static inline void uc_wait(int op, int arg) { uc_thread *me = uc_self; me->op = op; me->arg = arg; uc_wait_ptr(me); uc_self = me; }
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __forceinline__ inline __attribute__((always_inline))
 #define __shared__ static thread_local   /* an OS thread runs one block at a time */
@@ -33,6 +34,8 @@ static inline void uc_wait(int op, int arg) { uc_thread *me = uc_self; me->op = 
 #define __syncthreads() uc_wait(UC_OP_BARRIER, 0)
 
 struct alignas(16) float4 { float x, y, z, w; };
+struct uint4 { unsigned x, y, z, w; };    // no alignas: the emulator's shared arrays need not be 16-byte aligned
+struct uint2 { unsigned x, y; };
 static inline float __int_as_float(int i) { float f; memcpy(&f, &i, 4); return f; }
 static inline int __float_as_int(float f) { int i; memcpy(&i, &f, 4); return i; }
 template <class T> static inline T __shfl_xor_sync(unsigned mask, T v, int o) {
@@ -55,6 +58,12 @@ static inline unsigned short uc_f32_to_f16(float f) { _Float16 x = (_Float16)f; 
 static inline void uc_ld(unsigned *r, const unsigned short *p, int n) { uc_self->in0 = p; uc_self->out = r; uc_wait(UC_OP_LDMATRIX, n); }
 static inline void uc_ldmatrix4(unsigned *r, const unsigned short *p) { uc_ld(r, p, 4); }
 static inline void uc_ldmatrix2(unsigned *r, const unsigned short *p) { uc_ld(r, p, 2); }
+static inline void uc_ldmatrix4t(unsigned *r, const unsigned short *p) { uc_ld(r, p, 4 + 8); }   // .trans: arg + 8
+static inline void uc_ldmatrix2t(unsigned *r, const unsigned short *p) { uc_ld(r, p, 2 + 8); }
+// cp.async: copies at once (the pipeline's waits order nothing more on the emulator)
+static inline void uc_cp16(void *s, const void *g) { memcpy(s, g, 16); }
+static inline void uc_cp_commit() {}
+template <int N> static inline void uc_cp_wait() {}
 static inline void uc_mma(int op, float *c, const unsigned *a, const unsigned *b) { uc_self->in0 = a; uc_self->in1 = b; uc_self->out = c; uc_wait(op, 0); }
 static inline void uc_mma_bf16(float *c, const unsigned *a, const unsigned *b) { uc_mma(UC_OP_MMA_BF16, c, a, b); }
 static inline void uc_mma_f16(float *c, const unsigned *a, const unsigned *b) { uc_mma(UC_OP_MMA_F16, c, a, b); }

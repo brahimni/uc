@@ -18,7 +18,13 @@ no_decay = [v for k, v in sd.items() if v.ndim < 2]
 opt = torch.optim.AdamW([{"params": decay, "weight_decay": HP["weight_decay"]}, {"params": no_decay, "weight_decay": 0.0}],
                         lr=HP["lr"], betas=HP["betas"], fused=True)
 fwd = gpt2_torch.forward
-if os.environ.get("COMPILE") == "1": fwd = torch.compile(fwd)
+# COMPILE=1 compiles the model's forward (and, through AOTAutograd, its backward).  COMPILE_LOSS=1 compiles the
+# whole loss instead -- forward, the f32 logits and cross-entropy -- so inductor fuses the 50k-wide softmax too.
+# COMPILE_MODE: default, max-autotune, max-autotune-no-cudagraphs, reduce-overhead (CUDA graphs).
+COMPILE = os.environ.get("COMPILE") == "1"
+COMPILE_LOSS = COMPILE and os.environ.get("COMPILE_LOSS") == "1"
+MODE = os.environ.get("COMPILE_MODE") or None
+if COMPILE and not COMPILE_LOSS: fwd = torch.compile(fwd, mode=MODE)
 
 B, T, A = HP["batch"], HP["seq_len"], HP["grad_accum"]
 steps = HP["total_tokens"] // (B * T * A)
@@ -26,12 +32,13 @@ train, val = Loader("train", B, T), Loader("val", B, T)
 out = pathlib.Path(__file__).parent / "out"; out.mkdir(exist_ok=True)
 AMP = os.environ.get("AMP", "1") == "1"
 torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
-csv_name = ("torch_compile" if os.environ.get("COMPILE") == "1" else "torch") + ("" if AMP else "_f32") + ".csv"
+csv_name = os.environ.get("CSV_NAME") or (("torch_compile" if COMPILE else "torch") + ("" if AMP else "_f32") + ".csv")
 
 def loss_fn(x, y):
   with torch.autocast("cuda", dtype=torch.bfloat16, enabled=AMP):
     logits = fwd(sd, x, cfg)
   return torch.nn.functional.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1))
+if COMPILE_LOSS: loss_fn = torch.compile(loss_fn, mode=MODE)
 
 with open(out / csv_name, "w", newline="") as f:
   log = csv.writer(f); log.writerow(["step", "tokens", "train_loss", "val_loss", "tok_per_s", "mfu"])
@@ -48,9 +55,10 @@ with open(out / csv_name, "w", newline="") as f:
     for g in opt.param_groups: g["lr"] = lr_at(step, steps)
     opt.zero_grad(set_to_none=True)
     tl = 0.0
-    for _ in range(A):
+    for _ in range(A):            # the loss is read once per step, after the last micro-batch (no sync inside)
       x, y = (torch.from_numpy(a).cuda().long() for a in train.next())
-      loss = loss_fn(x, y) / A; loss.backward(); tl += loss.item()
+      loss = loss_fn(x, y) / A; loss.backward(); tl = tl + loss.detach()
+    tl = float(tl)
     torch.nn.utils.clip_grad_norm_(list(sd.values()), HP["grad_clip"])
     opt.step(); torch.cuda.synchronize()
     dt = time.perf_counter() - t0

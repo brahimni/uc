@@ -106,8 +106,10 @@ uc_fiber_boot:
   ud2
 )");
 static void *fiber_stack(char *top, void (*fn)(uc_thread *), uc_thread *t) {
-  void **sp = (void **)(top - 64);       // 6 registers, return address, padding: rsp is 16-aligned at the call
-  memset(sp, 0, 64);
+  // 6 registers and the return address: after the ret, rsp = top, 16-aligned at uc_fiber_boot's call, so the
+  // callee starts at rsp = 8 (mod 16) as the ABI says (clang keeps 16-byte vector spills there with movaps)
+  void **sp = (void **)(top - 56);
+  memset(sp, 0, 56);
   sp[2] = (void *)fn; sp[3] = t; sp[6] = (void *)uc_fiber_boot;
   return sp;
 }
@@ -139,14 +141,21 @@ static const char *warp_op(uc_thread *w) {
     for (int l = 0; l < 32; l++) w[l].val = v[l];
   } else if (op == UC_OP_LDMATRIX) {
     // PTX ISA, ldmatrix .m8n8.xN.b16: lanes 8i..8i+7 point at the rows of tile i; a group of four lanes receives a row
+    // .trans (arg + 8): the same tiles, transposed: a group of four lanes receives a column
+    const bool trans = arg & 8;
+    const int n = arg & 7;
     unsigned short tile[4][8][8];
-    for (int i = 0; i < arg; i++)
+    for (int i = 0; i < n; i++)
       for (int r = 0; r < 8; r++) {
         if ((uintptr_t)w[8 * i + r].in0 % 16) return "ldmatrix row address is not 16-byte aligned";
         memcpy(tile[i][r], w[8 * i + r].in0, 16);
       }
     for (int l = 0; l < 32; l++)
-      for (int i = 0; i < arg; i++) memcpy((unsigned *)w[l].out + i, &tile[i][l / 4][l % 4 * 2], 4);
+      for (int i = 0; i < n; i++) {
+        unsigned short pair[2] = {tile[i][l / 4][l % 4 * 2], tile[i][l / 4][l % 4 * 2 + 1]};
+        if (trans) { pair[0] = tile[i][l % 4 * 2][l / 4]; pair[1] = tile[i][l % 4 * 2 + 1][l / 4]; }
+        memcpy((unsigned *)w[l].out + i, pair, 4);
+      }
   } else {
     // PTX ISA, "Matrix Fragments for mma.m16n8k16 with floating point type" (Figures 82, 84, 86)
     float A[16][16], B[16][8], C[16][8];
@@ -280,6 +289,7 @@ API int cuMemFree_v2(uint64_t p) {
   return OK;
 }
 API int cuMemcpyHtoD_v2(uint64_t d, const void *s, size_t n) { if (!in_bounds(d, n)) return INVALID_VALUE; memcpy((void *)d, s, n); return OK; }
+API int cuMemcpyHtoDAsync_v2(uint64_t d, const void *s, size_t n, void *) { return cuMemcpyHtoD_v2(d, s, n); }   // the emulator runs everything at once
 API int cuMemcpyDtoH_v2(void *d, uint64_t s, size_t n) { if (!in_bounds(s, n)) return INVALID_VALUE; if (!canaries_ok()) return LAUNCH_FAILED; memcpy(d, (void *)s, n); return OK; }
 
 API int cuModuleLoadData(void **m, const char *image) {
@@ -294,6 +304,12 @@ API int cuModuleGetFunction(void **f, void *m, const char *name) {
   *f = new Module{(void (*)(uc_thread *, void **))dlsym(m, "uc_emu_run")};
   return OK;
 }
+API int cuFuncSetAttribute(void *, int, int) { return OK; }
+// Events: kernels run synchronously here, so there is nothing to time on a stream; every interval reads as 0 ms.
+API int cuEventCreate(void **ev, unsigned) { *ev = (void *)1; return OK; }
+API int cuEventRecord(void *, void *) { return OK; }
+API int cuEventSynchronize(void *) { return OK; }
+API int cuEventElapsedTime(float *ms, void *, void *) { *ms = 0.0f; return OK; }      // shared-memory opt-in: no limit to lift
 API int cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned, void *, void **params, void **) {
   if (!gx || !gy || !gz || !bx || !by || !bz || gy > 65535 || gz > 65535 || (uint64_t)bx * by * bz > 1024 || gx > 2147483647u) return INVALID_VALUE;
   if (gy * gz * by * bz != 1) { fprintf(stderr, "cuda_emu: only 1-D grids and blocks\n"); return INVALID_VALUE; }
@@ -338,7 +354,14 @@ API int nvrtcCompileProgram(void *p_, int, const char **) {
   const std::string tmp = base + "." + std::to_string(getpid()) + "." + std::to_string(n++);
   FILE *f = fopen((tmp + ".cpp").c_str(), "w");
   if (!f) { p->log = "cannot write " + tmp; return 6; }
-  fprintf(f, "%s\nUC_EMU_EXPORTS\n", p->src.c_str());
+  // dynamic shared memory (extern __shared__ x[]): a fixed per-block array as large as an H100's shared memory
+  std::string src = p->src;
+  for (size_t at; (at = src.find("extern __shared__")) != std::string::npos;) {
+    src.replace(at, 17, "__shared__");
+    const size_t open = src.find("[]", at);
+    if (open != std::string::npos) src.replace(open, 2, "[233472]");
+  }
+  fprintf(f, "%s\nUC_EMU_EXPORTS\n", src.c_str());
   fclose(f);
   const std::string cmd = "clang++ -std=c++17 -O2 -ffp-contract=fast -fno-strict-aliasing -shared -fPIC -Wno-everything -Werror=uninitialized -DUC_CUDA_EMU -include '" UC_EMU_SHIM "' '" + tmp + ".cpp' -o '" + tmp + ".so' 2>&1";
   FILE *q = popen(cmd.c_str(), "r");

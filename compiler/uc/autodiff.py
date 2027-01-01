@@ -58,7 +58,7 @@ def _vjp_uop(u: UOp, g: UOp) -> tuple[UOp | None, ...]:
   dt = u.dtype
   s = shape_of(u)
 
-  if op is Ops.CONST or op is Ops.TENSOR or op is Ops.DETACH:
+  if op is Ops.CONST or op is Ops.TENSOR or op is Ops.DETACH or op is Ops.IOTA:
     return (None,) * len(u.src)
 
   if op is Ops.CONTIGUOUS:
@@ -213,8 +213,21 @@ def _attention_vjp(u: UOp, g: UOp) -> tuple[UOp, UOp, UOp]:
   causal = u.arg[0]
   q, k, v = u.src
   (B, H, T, D), (_, Hk, S, _), E = shape_of(q), shape_of(k), shape_of(v)[3]
-  f32 = lambda x: UOp(Ops.CAST, dtypes.f32, (x,))
-  lse = UOp(Ops.ATTENTION, dtypes.f32, (q, k, v), (causal, "lse"))
+  f32 = lambda x: x if x.dtype == dtypes.f32 else UOp(Ops.CAST, dtypes.f32, (x,))
+  if len(u.arg) > 1 and u.arg[1] == "fwdlse":
+    # u = [O | L] (f32): L is read from the forward's output; only O's gradient reaches it (L has no users).
+    col = lambda lo, hi: UOp(Ops.SHRINK, dtypes.f32, (u,), ((0, B), (0, H), (0, T), (lo, hi)))
+    o, lse = col(0, E), UOp(Ops.RESHAPE, dtypes.f32, (col(E, E + 1),), (B, H, T))
+    if g.op is Ops.PAD and g.arg == ((0, 0), (0, 0), (0, 0), (0, 1)):
+      g = g.src[0]                                                     # pad(dO, one zero column) from the shrink
+    else:
+      g = UOp(Ops.SHRINK, g.dtype, (g,), ((0, B), (0, H), (0, T), (0, E)))
+    if g.op is Ops.CAST and g.src[0].dtype == q.dtype:
+      g = g.src[0]                                                     # dO arrived in the inputs' half type
+    g = g if g.dtype == q.dtype else UOp(Ops.CAST, q.dtype, (g,))
+    u = o
+  else:
+    lse = UOp(Ops.ATTENTION, dtypes.f32, (q, k, v), (causal, "lse"))
   delta = UOp(Ops.REDUCE, dtypes.f32, (UOp(Ops.MUL, dtypes.f32, (f32(g), f32(u))),), ("add", (3,)))
   ins = (q, k, v, g, lse, delta)
   dq = UOp(Ops.ATTENTION, q.dtype, ins, (causal, "dq"))
@@ -304,8 +317,15 @@ def backward(loss) -> None:
 
   # Temporarily hold strong refs to all referenced buffers during realization
   _keep = list(leaf_bufs)
-  realized = realize_uops(grad_uops, device=loss.device)
+  # The gradients compute the whole forward pass.  Realize the loss in the same batch and keep its buffer: a later
+  # loss.realize() / .item() would otherwise run the forward a second time (a third of a GPT-2 training step).
+  with_loss = loss._buf is None
+  realized = realize_uops(grad_uops + ([loss._uop] if with_loss else []), device=loss.device)
   for leaf, gu in zip(leaves, grad_uops):
     buf = realized[gu]
     leaf.grad = Tensor._from_buf(buf, leaf.shape, leaf.device, requires_grad=False)
+  if with_loss:
+    from uc.schedule import make_leaf_uop
+    buf = realized[loss._uop]
+    loss._uop, loss._buf, loss._live_bufs = make_leaf_uop(buf, loss.shape), buf, frozenset((buf,))
   del _keep

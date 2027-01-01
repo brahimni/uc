@@ -8,11 +8,13 @@
 """
 from __future__ import annotations
 import ctypes
-from ctypes import POINTER, byref, c_char_p, c_int, c_size_t, c_uint, c_uint64, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_float, c_int, c_size_t, c_uint, c_uint64, c_void_p
 from dataclasses import dataclass
 import glob
+import re
+import time as _time
 import hashlib
-import os
+import os, re
 import sys
 import numpy as np
 from uc import stats
@@ -23,7 +25,8 @@ from uc.renderer_cuda import render_launch
 from uc.runtime.cpu import _cache_dir
 
 _OUT_OF_MEMORY = 2
-_ATTR_CC_MAJOR, _ATTR_CC_MINOR = 75, 76
+_ATTR_CC_MAJOR, _ATTR_CC_MINOR, _ATTR_SM_COUNT = 75, 76, 16
+_ATTR_MAX_DYNAMIC_SHARED = 8
 
 # name: argument types.  Every call returns a CUresult int.  _v2: the 64-bit versions (cuda.h #defines the plain names to them).
 _CUDA_API = {
@@ -40,9 +43,15 @@ _CUDA_API = {
   "cuMemFree_v2": [c_uint64],
   "cuMemcpyHtoD_v2": [c_uint64, c_void_p, c_size_t],
   "cuMemcpyDtoH_v2": [c_void_p, c_uint64, c_size_t],
+  "cuMemcpyHtoDAsync_v2": [c_uint64, c_void_p, c_size_t, c_void_p],
   "cuModuleLoadData": [POINTER(c_void_p), c_char_p],
   "cuModuleGetFunction": [POINTER(c_void_p), c_void_p, c_char_p],
   "cuLaunchKernel": [c_void_p] + [c_uint] * 7 + [c_void_p, POINTER(c_void_p), POINTER(c_void_p)],
+  "cuFuncSetAttribute": [c_void_p, c_int, c_int],
+  "cuEventCreate": [POINTER(c_void_p), c_uint],
+  "cuEventRecord": [c_void_p, c_void_p],
+  "cuEventSynchronize": [c_void_p],
+  "cuEventElapsedTime": [POINTER(c_float), c_void_p, c_void_p],
   "cuGetErrorName": [c_int, POINTER(c_char_p)],
   "cuGetErrorString": [c_int, POINTER(c_char_p)],
 }
@@ -81,6 +90,9 @@ def _load(names: list[str], api: dict, what: str) -> ctypes.CDLL:
 # ---------------------------------------------------------------------------
 # NVRTC
 # ---------------------------------------------------------------------------
+SM90A_MARK = "// uc: sm_90a"
+
+
 class Nvrtc:
   """Compiles CUDA C to machine code (cubin) for the GPU's exact architecture, or to PTX.  Needs no GPU.
 
@@ -119,6 +131,8 @@ class Nvrtc:
     cubin = self.cubin(arch)
     try:
       gpu = f"sm_{arch}" if cubin else f"compute_{self.target(arch)}"
+      if SM90A_MARK in src:               # wgmma, setmaxnreg: the arch-specific feature set, not forward compatible
+        gpu = "sm_90a" if cubin else "compute_90a"
       opts = [f"--gpu-architecture={gpu}".encode(), b"-default-device"]    # fast math stays off
       if self.lib.nvrtcCompileProgram(prog, len(opts), (c_char_p * len(opts))(*opts)) != 0:
         n = c_size_t()
@@ -140,7 +154,7 @@ class Nvrtc:
       self.lib.nvrtcDestroyProgram(byref(prog))
 
   def compile_cached(self, src: str, arch: int) -> bytes:
-    kind = f"sm_{arch}" if self.cubin(arch) else f"compute_{self.target(arch)}"
+    kind = (f"sm_{arch}" if self.cubin(arch) else f"compute_{self.target(arch)}") + ("a" if SM90A_MARK in src else "")
     key = hashlib.sha256(f"{self.version} {kind}\n{src}".encode()).hexdigest()[:24]
     path = _cache_dir() / f"uc_{key}.{'cubin' if self.cubin(arch) else 'ptx'}"
     if path.exists():
@@ -198,13 +212,18 @@ class _Device:
       raise CudaError(f"no device CUDA:{index}: {drv.count} GPU(s), UC_VIRTUAL_GPUS={virtual}")
     self.drv, self.ordinal = drv, 0 if virtual else index
     self.ctx, self.arch = drv.context(self.ordinal)
+    self._set_ctx = drv.lib.cuCtxSetCurrent
     self.pool: dict[int, list[int]] = {}
     self.functions: dict[str, c_void_p] = {}
     self.stream = c_void_p()
     self.activate()("cuStreamCreate", byref(self.stream), 0)
 
   def activate(self) -> _Driver:
-    self.drv("cuCtxSetCurrent", self.ctx)      # every time: it is per OS thread, and PyTorch changes it too
+    # every time: it is per OS thread, and PyTorch changes it too.  Called before every launch, so the driver
+    # function is looked up once and called directly.
+    rc = self._set_ctx(self.ctx)
+    if rc != 0:
+      raise CudaError(f"cuCtxSetCurrent: {self.drv.describe(rc)}")
     return self.drv
 
   def malloc(self, nbytes: int) -> int:
@@ -226,14 +245,30 @@ class _Device:
   def wait(self) -> None:
     self.activate()("cuStreamSynchronize", self.stream)
 
-  def function(self, src: str) -> c_void_p:
+  def function(self, src: str, smem: int = 0) -> c_void_p:
     if src not in self.functions:
+      name = "kernel"
+      if _KERNEL_NAMES:                   # UC_KERNEL_NAMES=1: uc_<hash of the source>, for external profilers (CUPTI)
+        import hashlib
+        name = "uc_" + hashlib.sha1(src.encode()).hexdigest()[:8]
+        src = re.sub(r"(__global__ void.*?) kernel\(", rf"\1 {name}(", src, count=1)    # also __launch_bounds__
       ptx, drv = self.drv.nvrtc.compile_cached(src, self.arch), self.activate()
       mod, fn = c_void_p(), c_void_p()
       drv("cuModuleLoadData", byref(mod), ptx)
-      drv("cuModuleGetFunction", byref(fn), mod, b"kernel")
+      drv("cuModuleGetFunction", byref(fn), mod, name.encode())
+      if smem > 48 * 1024:                # past 48 KB, dynamic shared memory must be opted into per function
+        drv("cuFuncSetAttribute", fn, _ATTR_MAX_DYNAMIC_SHARED, smem)
       self.functions[src] = fn
     return self.functions[src]
+
+  @property
+  def sms(self) -> int:
+    if not hasattr(self, "_sms"):
+      n, dev = c_int(), c_int()
+      self.drv("cuDeviceGet", byref(dev), self.ordinal)
+      ok = self.drv.lib.cuDeviceGetAttribute(byref(n), _ATTR_SM_COUNT, dev) == 0      # the emulator has no SMs
+      self._sms = n.value if ok and n.value > 0 else 1
+    return self._sms
 
 
 class CudaArray:
@@ -275,6 +310,35 @@ class _Step:
   grid: int
   block: int
   params: tuple[int, ...]
+  smem: int = 0
+  tmaps: tuple = ()          # opt_gpu.TensorMap: kernel arguments after the buffers, encoded per launch
+
+
+class _TMap(ctypes.Structure):
+  """CUtensorMap: 128 opaque bytes, 64-byte aligned, passed to the kernel by value (__grid_constant__)."""
+  _fields_ = [("d", c_uint64 * 16)]
+  _align_ = 64
+
+
+_tmaps: dict = {}
+
+
+def _tensor_map(drv: _Driver, ptr: int, tm) -> _TMap:
+  """Encode the TMA descriptor of a half tensor at ptr + tm.offset halves: dims innermost first, strides in bytes."""
+  key = (ptr, tm)
+  m = _tmaps.get(key)
+  if m is None:
+    if len(_tmaps) > 4096:
+      _tmaps.clear()
+    m, r = _TMap(), len(tm.dims)
+    f = drv.lib.cuTensorMapEncodeTiled
+    f.argtypes = [c_void_p, c_int, c_uint, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int, c_int, c_int, c_int]
+    rc = f(byref(m), 1, r, c_void_p(ptr + 2 * tm.offset), (c_uint64 * r)(*tm.dims), (c_uint64 * (r - 1))(*tm.strides),
+           (ctypes.c_uint32 * r)(*tm.box), (ctypes.c_uint32 * r)(*([1] * r)), 0, tm.swizzle, 2, 0)
+    if rc != 0:
+      raise CudaError(f"cuTensorMapEncodeTiled {tm}: {drv.describe(rc)}")
+    _tmaps[key] = m
+  return m
 
 
 @dataclass(frozen=True)
@@ -295,8 +359,10 @@ def alloc(size: int, np_dtype, device_name: str) -> CudaArray:
 
 def upload(arr: np.ndarray, device_name: str) -> CudaArray:
   out, arr = alloc(arr.size, arr.dtype, device_name), np.ascontiguousarray(arr)
-  out.dev.wait()      # `out` may be pooled memory that a queued kernel still uses
-  out.dev.activate()("cuMemcpyHtoD_v2", out.ptr, arr.ctypes.data, arr.nbytes)
+  # On uc's stream, in order: after any queued kernel that still uses `out` (pooled memory), before the kernels that
+  # read it.  From pageable memory the call returns once the driver has staged `arr`, without waiting for the
+  # device; the synchronous cuMemcpyHtoD waited for every queued kernel first, a whole micro-step of training.
+  out.dev.activate()("cuMemcpyHtoDAsync_v2", out.ptr, arr.ctypes.data, arr.nbytes, out.dev.stream)
   return out
 
 
@@ -313,27 +379,74 @@ def view(arena: CudaArray, np_dtype, size: int, byte_offset: int) -> CudaArray:
 
 def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
   dev = device(device_name)
-  prog = optimize_kernel_gpu(kernel, dev.arch)
-  steps = tuple(_Step(dev.function(render_launch(l)), l.grid, l.block, tuple(p.id for p in l.kernel.params)) for l in prog.launches)
-  flops = prog.launches[0].kernel.plan.flops if prog.kind.startswith(("gemm", "attention")) else kernel.est_flops()
+  prog = optimize_kernel_gpu(kernel, dev.arch, dev.sms)
+  steps = tuple(_Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem, l.tmaps)
+                for l in prog.launches)
+  from uc.opt_gpu import gemm_plan
+  flops = (gemm_plan(prog).flops if prog.kind.startswith("gemm") else kernel.plan.flops
+           if prog.kind.startswith("attention") else kernel.est_flops())
   name = kernel.name
   if prog.kind.startswith("gemm"):        # for profiles: shape, which operand axis is contiguous, ops per operand load
     from uc.uop import ALU1_OPS, ALU2_OPS
-    g = prog.launches[0].kernel.plan
+    g = gemm_plan(prog)
     ops = lambda e: sum(1 for u in e.toposort() if u.op in ALU1_OPS or u.op in ALU2_OPS)
     name = (f"{kernel.name} B{g.B} M{g.M} N{g.N} K{g.K} a:{'k' if g.a_fast_k else 'm'}-fast b:{'k' if g.b_fast_k else 'n'}-fast"
             f" ops a{ops(g.a)} b{ops(g.b)}")
+  if _PROFILE_SRC:                        # UC_PROFILE_SRC=dir: each kernel's CUDA source, named in the profile by hash
+    import hashlib
+    src = "\n\n".join(render_launch(l) for l in prog.launches)
+    h = hashlib.sha1(src.encode()).hexdigest()[:8]
+    os.makedirs(_PROFILE_SRC, exist_ok=True)
+    with open(os.path.join(_PROFILE_SRC, f"{h}.cu"), "w") as f:
+      f.write(f"// {name} {prog.kind} grid {[l.grid for l in prog.launches]} block {[l.block for l in prog.launches]}\n{src}")
+    name = f"{name} #{h}"
+    if _KERNEL_NAMES:                     # which uc_<hash> launch belongs to which program, for external profiles
+      with open(os.path.join(_PROFILE_SRC, "launches.tsv"), "a") as f:
+        for l in prog.launches:
+          f.write(f"uc_{hashlib.sha1(render_launch(l).encode()).hexdigest()[:8]}\t{prog.kind}\t{name}\n")
   return CompiledKernel(name, dev, steps, tuple((t.id, t.size, t.dtype.np) for t in prog.temps), flops,
                         kernel.est_bytes(), prog.kind)
 
 
-# UC_PROFILE=1: wait for every kernel and time it; a table per kernel kind is printed at exit.  Serializes the GPU.
+# UC_PROFILE=1: time every kernel; a table per kernel kind is printed at exit.  CUDA events recorded on the stream
+# around each kernel's launches give its GPU time without stopping the host (resolved in batches), so short kernels
+# are not charged the launch and synchronization latency.  UC_PROFILE_SYNC=1: the old way -- wait for every kernel
+# and time it on the host (includes launch latency; serializes host and GPU).
 PROFILE: dict[tuple[str, str], list] = {}
 _PROFILING = os.environ.get("UC_PROFILE") == "1"
+_KERNEL_NAMES = os.environ.get("UC_KERNEL_NAMES") == "1"
+_LAUNCH_TIMING = os.environ.get("UC_LAUNCH_TIMING") == "1"
+_PROFILE_SYNC = os.environ.get("UC_PROFILE_SYNC") == "1"
+_EV_FREE: list = []
+_EV_PENDING: list = []            # (record, event before, event after, device)
+
+
+def _event(dev) -> c_void_p:
+  if _EV_FREE:
+    return _EV_FREE.pop()
+  ev = c_void_p()
+  dev.activate()("cuEventCreate", byref(ev), 0)
+  return ev
+
+
+def _resolve_events() -> None:
+  """Add every pending kernel's GPU time to PROFILE (waits for the newest event: all older ones are done)."""
+  if not _EV_PENDING:
+    return
+  _EV_PENDING[-1][3].activate()("cuEventSynchronize", _EV_PENDING[-1][2])
+  ms = c_float()
+  for rec, e0, e1, dev in _EV_PENDING:
+    dev.drv("cuEventElapsedTime", byref(ms), e0, e1)
+    rec[1] += ms.value / 1e3
+    _EV_FREE.extend((e0, e1))
+  _EV_PENDING.clear()
+_PROFILE_SRC = os.environ.get("UC_PROFILE_SRC", "")      # dir: save every kernel's source, tag profile rows by hash
+_PROFILE_CSV = os.environ.get("UC_PROFILE_CSV", "")      # path: every kernel's row (kind,name,launches,s,flops,bytes)
 if _PROFILING:
   import atexit, time as _time
 
   def _report():
+    _resolve_events()
     if not PROFILE:
       return
     rows = sorted(PROFILE.items(), key=lambda kv: -kv[1][1])
@@ -348,29 +461,82 @@ if _PROFILING:
     print(f"  top kernels:")
     for (kind, name), (n, t, f, b) in rows[:25]:
       print(f"  {kind:14s} {name[:80]:80s} {n:6d} {t:8.3f}s {t / total:6.1%} {f / t / 1e12:7.2f} TF/s {b / t / 1e9:8.1f} GB/s")
+    if _PROFILE_CSV:
+      import csv
+      with open(_PROFILE_CSV, "w", newline="") as fh:
+        w = csv.writer(fh); w.writerow(["kind", "name", "launches", "seconds", "flops", "bytes"])
+        for (kind, name), (n, t, f, b) in rows:
+          w.writerow([kind, name, n, f"{t:.6f}", f, b])
   atexit.register(_report)
 
 
 
+_ARGS: dict = {}          # id(step) -> [argument values, argument pointers, their addresses, tensor maps, step]
+
+
+LAUNCH_TIME = [0.0, 0, 0, 0]  # UC_LAUNCH_TIMING=1: host seconds in exec_kernel, its calls; launches, argument-cache misses
+
+
 def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   """Queue the kernel's launches.  A kernel mapped to several launches (two-stage sum) still counts once in stats."""
+  if _LAUNCH_TIMING:
+    t0 = _time.perf_counter()
+    _exec_kernel(ck, bufs)
+    LAUNCH_TIME[0] += _time.perf_counter() - t0
+    LAUNCH_TIME[1] += 1
+  else:
+    _exec_kernel(ck, bufs)
+
+
+def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   stats.kernels += 1
   stats.flops += ck.flops
   stats.bytes += ck.nbytes
   if ck.temps:
     bufs = {**bufs, **{i: CudaArray(ck.dev, ck.dev.malloc(n * np.dtype(dt).itemsize), n, dt) for i, n, dt in ck.temps}}
   drv = ck.dev.activate()
-  if _PROFILING:
+  if _PROFILING and _PROFILE_SYNC:
     ck.dev.wait()
     t0 = _time.perf_counter()
+  elif _PROFILING:
+    e0 = _event(ck.dev)
+    drv("cuEventRecord", e0, ck.dev.stream)
+  launch, stream = drv.lib.cuLaunchKernel, ck.dev.stream
   for st in ck.steps:
-    ptrs = [c_uint64(bufs[i].ptr) for i in st.params]
-    params = (c_void_p * len(ptrs))(*(ctypes.addressof(p) for p in ptrs))
-    drv("cuLaunchKernel", st.fn, st.grid, 1, 1, st.block, 1, 1, 0, ck.dev.stream, params, None)
+    # one kernel-argument block per step, rewritten only when a buffer address changes: cuLaunchKernel copies the
+    # values at the call, so the block is reused at once.  Replays mostly pass the same buffers.
+    blk = _ARGS.get(id(st))
+    if blk is None:
+      n = len(st.params)
+      vals = (c_uint64 * max(n, 1))()
+      argv = (c_void_p * (n + len(st.tmaps)))(*(ctypes.addressof(vals) + 8 * j for j in range(n)), *([None] * len(st.tmaps)))
+      blk = _ARGS[id(st)] = [vals, argv, None, [None] * len(st.tmaps), st]      # st: its id is not reused meanwhile
+    ptrs = [bufs[i].ptr for i in st.params]
+    if ptrs != blk[2]:
+      LAUNCH_TIME[3] += 1
+      if ptrs:
+        blk[0][:len(ptrs)] = ptrs
+      for j, t in enumerate(st.tmaps):
+        m = blk[3][j] = _tensor_map(drv, bufs[t.param].ptr, t)       # held here: _tmaps may drop it
+        blk[1][len(ptrs) + j] = ctypes.addressof(m)
+      blk[2] = ptrs
+    args = blk[1]
+    LAUNCH_TIME[2] += 1
+    rc = launch(st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, stream, args, None)
+    if rc != 0:
+      raise CudaError(f"cuLaunchKernel: {drv.describe(rc)}")
   if _PROFILING:
-    ck.dev.wait()
     rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])
-    rec[0] += 1; rec[1] += _time.perf_counter() - t0; rec[2] += ck.flops; rec[3] += ck.nbytes
+    rec[0] += 1; rec[2] += ck.flops; rec[3] += ck.nbytes
+    if _PROFILE_SYNC:
+      ck.dev.wait()
+      rec[1] += _time.perf_counter() - t0
+    else:
+      e1 = _event(ck.dev)
+      drv("cuEventRecord", e1, ck.dev.stream)
+      _EV_PENDING.append((rec, e0, e1, ck.dev))
+      if len(_EV_PENDING) >= 4096:
+        _resolve_events()
 
 
 def sync(device_name: str | None = None) -> None:

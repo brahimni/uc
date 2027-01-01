@@ -34,6 +34,23 @@ def _wide(n: UOp, wide: dict[UOp, UOp]) -> UOp | None:
   return None
 
 
+def _cast_under_views(dt, x: UOp) -> UOp | None:
+  """cast(permute/reshape(x)) as permute/reshape(cast(x)), when the views include a PERMUTE.  They commute (the cast
+  is elementwise), and a stored cast -- autocast's bf16 copy of an f32 weight read transposed, like GPT-2's tied
+  lm_head, x @ wte.T -- is then laid out like its source: read and written coalesced, not one element per 1536-byte
+  row, and the forward's and the backward's GEMMs share one copy."""
+  views = []
+  while x.op in (Ops.PERMUTE, Ops.RESHAPE):
+    views.append(x)
+    x = x.src[0]
+  if not any(v.op is Ops.PERMUTE for v in views):
+    return None
+  out = UOp(Ops.CAST, dt, (x,))
+  for v in reversed(views):
+    out = UOp(v.op, dt, (out,), v.arg)
+  return out
+
+
 def legalize_halves(targets: list[UOp]) -> list[UOp]:
   """Rewrite `targets` so that no ALU op, REDUCE or SCATTER_ADD has a half-precision operand."""
   new: dict[UOp, UOp] = {}
@@ -59,6 +76,8 @@ def legalize_halves(targets: list[UOp]) -> list[UOp]:
       out = UOp(Ops.CAST, n.dtype, (UOp(Ops.REDUCE, dtypes.f32, (x,), n.arg),))
     elif n.op is Ops.SCATTER_ADD and n.dtype in HALVES:
       out = UOp(Ops.CAST, n.dtype, (UOp(Ops.SCATTER_ADD, dtypes.f32, (src[0], _f32(src[1])), n.arg),))
+    elif n.op is Ops.CAST and n.dtype in HALVES and (moved := _cast_under_views(n.dtype, src[0])) is not None:
+      out = moved
     else:
       out = n if all(a is b for a, b in zip(src, n.src)) else UOp(n.op, n.dtype, src, n.arg)
     new[n] = out

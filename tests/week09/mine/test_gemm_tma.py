@@ -100,6 +100,47 @@ def test_staged_epilogue_moves_16_bytes(monkeypatch):
   assert "uc_a[ul]" not in src
 
 
+@pytest.mark.parametrize("a_kfast,b_kfast", LAYOUTS)
+def test_cluster_pairs_share_an_operand(monkeypatch, a_kfast, b_kfast):
+  """A long k-loop (K >= 2048) over many tiles: pairs of blocks (a cluster of 2) share the larger tile's operand, each
+  copying half of it into both blocks with TMA multicast.  (Small operands: the rule's "many tiles" is lowered.)"""
+  monkeypatch.setattr(opt_gpu, "_gemm_share", lambda p, s, sms, f=opt_gpu._gemm_share: f(p, s, 1))
+  def make():
+    A, B, _, _ = operands(512, 2048, 768, a_kfast, b_kfast, "CPU")
+    return A @ B
+  (l,) = _launches(monkeypatch, make)
+  p = l.kernel.plan
+  share = "b" if p.NT >= p.MT else "a"
+  assert l.cluster == 2 and p.cluster == 2 and p.share == share and l.grid % 2 == 0
+  src = render_launch(l)
+  assert "_mc(sb + " in src and "uc_mb_arrive_peer(EMPTY" in src and "uc_cluster_sync();" in src
+  i = "ab".index(share)
+  if (a_kfast, b_kfast)[i]:            # a shared operand contiguous along k: its box is half the tile's rows
+    assert l.tmaps[i].box == (64, (p.MT, p.NT)[i] // 2)
+  monkeypatch.setattr(opt_gpu, "GEMM_CLUSTER", "0")
+  (l,) = _launches(monkeypatch, make)
+  assert l.cluster == 1 and "_mc(sb + " not in render_launch(l)
+
+
+@needs_cuda
+@needs_sm90
+@pytest.mark.parametrize("a_kfast,b_kfast", LAYOUTS)
+@pytest.mark.parametrize("M,K,N", [(1024, 256, 768), (512, 128, 2048), (2048, 192, 384)])
+def test_cluster_exact(monkeypatch, a_kfast, b_kfast, M, K, N):
+  """Every legal pairing (UC_GEMM_CLUSTER=all), both shared operands (B when the tile is wider, A otherwise), bf16
+  and accumulated f32 outputs: bit-exact."""
+  monkeypatch.setattr(opt_gpu, "GEMM_CLUSTER", "all")
+  monkeypatch.setattr(opt_gpu, "_gemm_share", lambda p, s, sms, f=opt_gpu._gemm_share: f(p, s, 1))
+  A, B, a, b = operands(M, K, N, a_kfast, b_kfast)
+  np.testing.assert_array_equal((A @ B).cast(dtypes.f32).numpy(), bf16(a @ b))
+  g0 = ints(M, N)
+  g = Tensor(g0, device="CUDA").realize()
+  g.assign(g + (A @ B).cast(dtypes.f32)).realize()
+  np.testing.assert_array_equal(g.numpy(), g0 + bf16(a @ b))
+  A, B, a, b = operands(256, 128, 512, a_kfast, b_kfast, batch=3)
+  np.testing.assert_array_equal((A @ B).cast(dtypes.f32).numpy(), bf16(a @ b))
+
+
 def test_split_k_is_planned_for_few_tiles(monkeypatch):
   def make():                      # a weight gradient: 2 x 3 tiles of 128 x 256, K = 4096: split K
     A, B, _, _ = operands(256, 4096, 768, False, False, "CPU")

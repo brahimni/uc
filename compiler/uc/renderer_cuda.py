@@ -203,6 +203,22 @@ UC_FN void uc_tma_store2(const uc_tmap *m, int c0, int c1, unsigned src) {
   asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];" :: "l"(m), "r"(c0), "r"(c1), "r"(src) : "memory"); }
 UC_FN void uc_tma_store3(const uc_tmap *m, int c0, int c1, int c2, unsigned src) {
   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%1, %2, %3}], [%4];" :: "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(src) : "memory"); }
+// TMA multicast: the box lands at the same offset in the shared memory of every block of the cluster in mask, and
+// signals the mbarrier at the same offset in each
+UC_FN void uc_tma2_mc(unsigned dst, const uc_tmap *m, int c0, int c1, unsigned bar, unsigned short mask) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%2, %3}], [%4], %5;"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(bar), "h"(mask) : "memory"); }
+UC_FN void uc_tma3_mc(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, unsigned bar, unsigned short mask) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%2, %3, %4}], [%5], %6;"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(bar), "h"(mask) : "memory"); }
+// arrive on the mbarrier at offset b in block `rank` of this cluster (release at CTA scope, as CUTLASS's
+// ClusterBarrier::arrive: .release.cluster added ~0.5 us to every k-step of the GEMM)
+UC_FN void uc_mb_arrive_peer(unsigned b, unsigned rank) {
+  asm volatile("{\n.reg .b32 ra;\nmapa.shared::cluster.u32 ra, %0, %1;\nmbarrier.arrive.shared::cluster.b64 _, [ra];\n}"
+               :: "r"(b), "r"(rank) : "memory"); }
+UC_FN unsigned uc_cluster_rank() { unsigned r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
+UC_FN void uc_cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 UC_FN void uc_tma3(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, unsigned bar) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(bar) : "memory"); }
@@ -590,13 +606,32 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   half = "bf16" if p.half == dtypes.bf16 else "f16"
   batched = [len(t.dims) == 3 for t in em.tmaps]
 
+  cl = p.cluster > 1
+
   def loads(i, name, kfast, X, x0):
     base = f"sb + {0 if i == 0 else S * asz} + s * {X * KT * 2}"
     vb = ", vb" if batched[i] else ""
     tma = "uc_tma3" if batched[i] else "uc_tma2"
+    if cl and p.share == "ab"[i]:     # shared by the pair: this block copies half of the tile into both blocks
+      if kfast:                       # rows x0 + rank X/2 .. of 128 bytes (the map's box is X/2 rows)
+        return f"{tma}_mc({base} + rank * {X // 2 * 128}, &tm{i}, kt * {KT}, {x0} + rank * {X // 2}{vb}, full, 3);"
+      blk = [f"{tma}_mc({base} + {a * KT * 128}, &tm{i}, {x0} + {a * 64}, kt * {KT}{vb}, full, 3);" for a in range(X // 64)]
+      return f"if (rank == 0) {{ {' '.join(blk[0::2])} }} else {{ {' '.join(blk[1::2])} }}"
     if kfast:
       return f"{tma}({base}, &tm{i}, kt * {KT}, {x0}{vb}, full);"
     return " ".join(f"{tma}({base} + {a * KT * 128}, &tm{i}, {x0} + {a * 64}, kt * {KT}{vb}, full);" for a in range(X // 64))
+
+  # units: tiles, or with a cluster pairs of tiles (the pair's first tile, then the block's own by its rank)
+  if cl and p.share == "b":
+    tgrid, tile_of = "gm / 2 * gn", f"uc_tile(tile % (gm / 2 * gn), gm / 2, gn, {2 * MT}, {NT}, m0, n0); m0 += rank * {MT};"
+  elif cl:
+    tgrid, tile_of = "gm * (gn / 2)", f"uc_tile(tile % (gm * (gn / 2)), gm, gn / 2, {MT}, {2 * NT}, m0, n0); n0 += rank * {NT};"
+  else:
+    tgrid, tile_of = "gm * gn", f"uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);"
+  first, step = ("blockIdx.x >> 1", "(gridDim.x >> 1)") if cl else ("blockIdx.x", "gridDim.x")
+  # a consumer warpgroup frees a stage: lane 0 of warp 0 in this block, of warp 1 in the other (off warp 0's path)
+  free = lambda st: (f"if (tid == 0) uc_mb_arrive({st}); else if (tid == 32) uc_mb_arrive_peer({st}, rank ^ 1);" if cl
+                     else f"if (tid == 0) uc_mb_arrive({st});")
 
   def desc(kfast, off):           # k-major: rows of 128 bytes, 8-row groups 1024 apart; k16 = +32 bytes
     return (f"uc_wdesc({off}, 16, 1024)", 32) if kfast else (f"uc_wdesc({off}, {KT * 128}, 1024)", 2048)
@@ -615,20 +650,21 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
   const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
   const unsigned FULL = sb + {bars}, EMPTY = FULL + {8 * S};
-  const int gm = {p.M // MT}, gn = {p.N // NT}, nunits = {p.B} * gm * gn * {p.splits}, nk = {p.K // KT};
+  const int gm = {p.M // MT}, gn = {p.N // NT}, nunits = {p.B} * {tgrid} * {p.splits}, nk = {p.K // KT};
   const int wg = threadIdx.x >> 7, tid = threadIdx.x & 127;
+  {"const unsigned rank = uc_cluster_rank();       // this block's half of the pair" if cl else ""}
   if (threadIdx.x == 0) {{
-    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, {1 if p.pingpong else groups}); }}
+    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, {1 if p.pingpong else groups * p.cluster}); }}
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }}
-  __syncthreads();
+  {"uc_cluster_sync();                             // both blocks' mbarriers are ready" if cl else "__syncthreads();"}
   if (wg == 0) {{                                // producer
     asm volatile("setmaxnreg.dec.sync.aligned.u32 {preg};");
     if (tid == 0) {{
       int it = 0;
-      for (int u = blockIdx.x; u < nunits; u += gridDim.x) {{
-        const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / (gm * gn); int m0, n0;
-        uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
+      for (int u = {first}; u < nunits; u += {step}) {{
+        const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / ({tgrid}); int m0, n0;
+        {tile_of}
         for (int kt = vs * nk / {p.splits}; kt < (vs + 1) * nk / {p.splits}; kt++, it++) {{
           const int s = it % {S};
           if (it >= {S}) uc_mb_wait(EMPTY + 8 * s, (it / {S} - 1) & 1);
@@ -638,18 +674,19 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
           {loads(1, "B", bk, NT, "n0")}
         }}
       }}
+      {f"// the pair's consumers arrive on these stages' empty barriers from both blocks: exit only after the last arrivals{chr(10)}      for (int j = it; j < it + {S}; j++) if (j >= {S}) uc_mb_wait(EMPTY + 8 * (j % {S}), (j / {S} - 1) & 1);" if cl else ""}
     }}
     return;
   }}
   asm volatile("setmaxnreg.inc.sync.aligned.u32 {creg};");
   float *stg = (float *)(smem + {stg} + (wg - 1) * {64 * 72 * 4});
   int it = 0, j = 0;
-  for (int u = blockIdx.x; u < nunits; u += gridDim.x, j++) {{
-    const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / (gm * gn); int m0, n0;
+  for (int u = {first}; u < nunits; u += {step}, j++) {{
+    const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / ({tgrid}); int m0, n0;
     const int kb = vs * nk / {p.splits}, ke = (vs + 1) * nk / {p.splits};
     {"if ((j & 1) != wg - 1) { it += ke - kb; continue; }   // ping-pong: the other group's unit" if p.pingpong else ""}
     {_PINGPONG_WAIT if p.pingpong else ""}
-    uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
+    {tile_of}
     float d[{NT // 2}];
     #pragma unroll
     for (int i = 0; i < {NT // 2}; i++) d[i] = 0.0f;
@@ -665,10 +702,10 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
       }}
       asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");
-      if (kt > kb && tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));
+      if (kt > kb) {{ {free(f"EMPTY + 8 * ((it - 1) % {S})")} }}
     }}
     {"" if p.promote else 'asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");'}
-    {"" if p.promote else f"if (tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));"}
+    {"" if p.promote else free(f"EMPTY + 8 * ((it - 1) % {S})")}
     {_PINGPONG_DONE if p.pingpong else ""}
     const int warp = tid >> 5, g = (tid & 31) >> 2, t = tid & 3;
 {"" if os.environ.get("UC_GEMM_NO_EPI") == "1" else _tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}

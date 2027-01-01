@@ -61,6 +61,11 @@ class GemmPlan:
                                 # other's mainloop (cooperative: both share each 128 x NT tile, 64 rows each)
   f32_terms: int = 1            # an f32 GEMM as bf16 terms (_gemm_f32_split): K counts them, the work does not
   promote: bool = False         # TMA: two-level accumulation, each k-tile's MMAs summed into registers by FADDs
+  # TMA: pairs of blocks (a cluster of 2) take pairs of tiles that share one operand's tile -- "b": tiles (m0, n0)
+  # and (m0 + MT, n0); "a": (m0, n0) and (m0, n0 + NT) -- and each copies half of it into both blocks' shared memory
+  # (TMA multicast): that operand crosses from L2 once per pair
+  cluster: int = 1
+  share: str = ""
 
   @property
   def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K // self.f32_terms
@@ -147,6 +152,7 @@ class Launch:
   block: int
   smem: int = 0                 # dynamic shared memory, bytes
   tmaps: tuple = ()             # TensorMaps, passed after the buffers
+  cluster: int = 1              # blocks per thread block cluster (the Hopper GEMM's pairs: GemmPlan.cluster)
 
 
 @dataclass(frozen=True)
@@ -594,6 +600,7 @@ GEMM_TMA = os.environ.get("UC_GEMM_TMA", "1") != "0"
 GEMM_TMA_STORE = os.environ.get("UC_GEMM_TMA_STORE", "1") != "0"
 GEMM_SPLIT_K = os.environ.get("UC_GEMM_SPLIT_K", "1") != "0"
 GEMM_PINGPONG = os.environ.get("UC_GEMM_PINGPONG", "0") != "0"
+GEMM_CLUSTER = os.environ.get("UC_GEMM_CLUSTER", "1")        # 0: off; 1: by the rule in _gemm_tma; all: every legal one
 TMA_SMEM_MAX = 227 * 1024   # sm_90 opt-in limit per block
 TMA_STAGING = 2 * 64 * 72 * 4  # the epilogue's f32 staging: 64 rows x 64 columns (+8 pad) per consumer warpgroup
 GEMM_PIPE_KT = 32           # two stages of 128 x (32 + 8) halves per operand: 40 KB, under the 48 KB of static shared
@@ -731,10 +738,28 @@ def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple, allow_spl
     stages = min(stages, int(force_s))
   p = replace(p, stages=stages, store_tma=out is not None)
   units = p.B * (p.M // MT) * (p.N // NT) * S
-  maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, MT), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())
+  share = _gemm_share(p, S, sms)
+  if share:
+    p = replace(p, cluster=2, share=share)
+  # a shared operand contiguous along k arrives in two copies of half its rows, one from each block of the pair
+  xt = [MT // 2 if share == "a" and p.direct[0][4] == 1 else MT, NT // 2 if share == "b" and p.direct[1][4] == 1 else NT]
+  maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, xt[0]), _tma_maps(p.direct[1], p.N, p.K, p.B, xt[1])) + ((out,) if out else ())
   block = 128 * (1 + (2 if pingpong else MT // 64))            # a producer warpgroup + a consumer per 64 rows
-  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), min(units, sms), block,
-                            tma_smem(MT, NT, stages, out is not None), maps)] + final, temps)
+  grid = max(p.cluster, min(units, sms) // p.cluster * p.cluster)
+  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), grid, block,
+                            tma_smem(MT, NT, stages, out is not None), maps, p.cluster)] + final, temps)
+
+
+def _gemm_share(p: GemmPlan, splits: int, sms: int) -> str:
+  """Which operand a pair of blocks shares (GemmPlan.share), or "": the one with the larger tile, B when the tile is
+  wider than tall, if the tiles pair up evenly along the other axis.  Pairs only pay when the operands' traffic
+  from L2 limits the GEMM: rule 1 takes them when a tile's k-loop is long (K >= 2048)."""
+  if GEMM_CLUSTER == "0" or splits > 1 or p.pingpong or p.promote or p.B * (p.M // p.MT) * (p.N // p.NT) < 2 * sms:
+    return ""
+  share = "b" if p.NT >= p.MT else "a"
+  if (p.M // p.MT) % 2 if share == "b" else (p.N // p.NT) % 2:
+    return ""
+  return share if GEMM_CLUSTER == "all" or p.K >= 2048 else ""
 
 
 def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int, sms: int = 1) -> GpuProgram | None:

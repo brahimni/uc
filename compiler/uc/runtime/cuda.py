@@ -9,7 +9,7 @@
 from __future__ import annotations
 import ctypes
 from ctypes import POINTER, byref, c_char_p, c_float, c_int, c_size_t, c_uint, c_uint64, c_void_p
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import glob
 import re
 import time as _time
@@ -78,10 +78,23 @@ class CudaError(RuntimeError):
 # griddepcontrol.wait before it touches memory (renderer_cuda.PDL_PROLOGUE), so only the launch overlaps.
 _PDL = os.environ.get("UC_PDL", "1") != "0"
 _ATTR_PROGRAMMATIC_STREAM_SERIALIZATION = 6
+_ATTR_CLUSTER_DIMENSION = 4
 
 
 class _LaunchAttr(ctypes.Structure):
-  _fields_ = [("id", c_uint), ("pad", ctypes.c_char * 4), ("value", c_int), ("rest", ctypes.c_char * 60)]
+  _fields_ = [("id", c_uint), ("pad", ctypes.c_char * 4), ("val", c_uint * 16)]      # CUlaunchAttributeValue: 64 bytes
+
+
+def _launch_config(st, stream, pdl: bool):
+  """CUlaunchConfig for cuLaunchKernelEx, with its attributes (kept alive with it): programmatic stream
+  serialization (PDL), a thread block cluster of st.cluster blocks along x."""
+  attrs = []
+  if pdl:
+    a = _LaunchAttr(id=_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION); a.val[0] = 1; attrs.append(a)
+  if st.cluster > 1:
+    a = _LaunchAttr(id=_ATTR_CLUSTER_DIMENSION); a.val[0], a.val[1], a.val[2] = st.cluster, 1, 1; attrs.append(a)
+  arr = (_LaunchAttr * max(1, len(attrs)))(*attrs)
+  return _LaunchConfig(st.grid, 1, 1, st.block, 1, 1, st.smem, stream, ctypes.cast(arr, POINTER(_LaunchAttr)), len(attrs)), arr
 
 
 class _LaunchConfig(ctypes.Structure):
@@ -194,6 +207,9 @@ class _Driver:
     if self.has_launch_ex:
       self.lib.cuLaunchKernelEx.argtypes = [POINTER(_LaunchConfig), c_void_p, POINTER(c_void_p), POINTER(c_void_p)]
       self.lib.cuLaunchKernelEx.restype = c_int
+    if hasattr(self.lib, "cuOccupancyMaxActiveClusters"):
+      self.lib.cuOccupancyMaxActiveClusters.argtypes = [POINTER(c_int), c_void_p, POINTER(_LaunchConfig)]
+      self.lib.cuOccupancyMaxActiveClusters.restype = c_int
     self("cuInit", 0)
     n = c_int()
     self("cuDeviceGetCount", byref(n))
@@ -265,6 +281,13 @@ class _Device:
   def wait(self) -> None:
     self.activate()("cuStreamSynchronize", self.stream)
 
+  def max_clusters(self, fn: c_void_p, st) -> int:
+    """How many clusters of st's shape can run at once (a persistent grid must not ask for more)."""
+    cfg, _keep = _launch_config(st, self.stream, False)
+    n = c_int()
+    self.drv("cuOccupancyMaxActiveClusters", byref(n), fn, byref(cfg))
+    return n.value
+
   def function(self, src: str, smem: int = 0) -> c_void_p:
     if src not in self.functions:
       name = "kernel"
@@ -332,6 +355,7 @@ class _Step:
   params: tuple[int, ...]
   smem: int = 0
   tmaps: tuple = ()          # opt_gpu.TensorMap: kernel arguments after the buffers, encoded per launch
+  cluster: int = 1           # blocks per thread block cluster (along x)
 
 
 class _TMap(ctypes.Structure):
@@ -400,8 +424,17 @@ def view(arena: CudaArray, np_dtype, size: int, byte_offset: int) -> CudaArray:
 def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
   dev = device(device_name)
   prog = optimize_kernel_gpu(kernel, dev.arch, dev.sms)
-  steps = tuple(_Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem, l.tmaps)
-                for l in prog.launches)
+  steps = []
+  for l in prog.launches:
+    st = _Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem,
+               l.tmaps, l.cluster)
+    if l.cluster > 1:                     # a persistent grid of clusters: only as many as fit at once
+      fit = dev.max_clusters(st.fn, st)
+      if fit < 1:
+        raise CudaError(f"{kernel.name}: no cluster of {l.cluster} blocks with {l.smem} bytes of shared memory fits")
+      st = replace(st, grid=min(l.grid, l.cluster * fit))
+    steps.append(st)
+  steps = tuple(steps)
   from uc.opt_gpu import gemm_plan
   flops = (gemm_plan(prog).flops if prog.kind.startswith("gemm") else kernel.plan.flops
            if prog.kind.startswith("attention") else kernel.est_flops())
@@ -532,9 +565,8 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
       vals = (c_uint64 * max(n, 1))()
       argv = (c_void_p * (n + len(st.tmaps)))(*(ctypes.addressof(vals) + 8 * j for j in range(n)), *([None] * len(st.tmaps)))
       blk = _ARGS[id(st)] = [vals, argv, None, [None] * len(st.tmaps), st, None]  # st: its id is not reused meanwhile
-      if pdl:
-        attr = _LaunchAttr(id=_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION, value=1)
-        blk[5] = (_LaunchConfig(st.grid, 1, 1, st.block, 1, 1, st.smem, stream, ctypes.pointer(attr), 1), attr)
+      if pdl or st.cluster > 1:
+        blk[5] = _launch_config(st, stream, pdl)
     ptrs = [bufs[i].ptr for i in st.params]
     if ptrs != blk[2]:
       LAUNCH_TIME[3] += 1
@@ -546,12 +578,12 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
       blk[2] = ptrs
     args = blk[1]
     LAUNCH_TIME[2] += 1
-    if pdl:
+    if blk[5] is not None:
       rc = drv.lib.cuLaunchKernelEx(byref(blk[5][0]), st.fn, args, None)
     else:
       rc = launch(st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, stream, args, None)
     if rc != 0:
-      raise CudaError(f"cuLaunchKernel{'Ex' if pdl else ''}: {drv.describe(rc)}")
+      raise CudaError(f"cuLaunchKernel{'Ex' if blk[5] is not None else ''}: {drv.describe(rc)}")
   if _PROFILING:
     rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])
     rec[0] += 1; rec[2] += ck.flops; rec[3] += ck.nbytes

@@ -189,6 +189,13 @@ def _column_sum_source(s: UOp) -> tuple[UOp, int] | None:
   """(Y, k) when S (through reshapes) = sum of Y over Y's first k axes, the rest kept in order -- Y possibly seen
   through one permute (the bias gradient sums dpre^T over its last axis).  Otherwise None."""
   r = _peel_reshape(s)
+  if r.op is Ops.ADD:                  # acc + sum(Y): a gradient accumulated over micro-batches (no other reduce)
+    red = [x for x in map(_peel_reshape, r.src) if x.op is Ops.REDUCE]
+    rest = [x for x in r.src if _peel_reshape(x).op is not Ops.REDUCE]
+    if len(red) != 1 or len(rest) != 1 or any(u.op in (Ops.REDUCE, Ops.SCATTER_ADD, Ops.ATTENTION)
+                                              for u in rest[0].toposort()):
+      return None
+    r = red[0]
   if r.op is not Ops.REDUCE or r.arg[0] != "add" or not r.arg[1]:
     return None
   y, axes = r.src[0], tuple(sorted(r.arg[1]))

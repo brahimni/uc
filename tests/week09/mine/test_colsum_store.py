@@ -71,3 +71,23 @@ def test_mlp_bias_gradient_unchanged(monkeypatch):
     plain = grads()
   for f, p in zip(fused, plain):
     close(f, p, atol=1e-3, rtol=1e-3)
+
+
+def test_accumulated_sum_pairs_too(monkeypatch):
+  """acc + sum(Y) (a bias gradient added to the previous micro-batches') pairs with half(Y) like a bare sum."""
+  R, C = 4096, 256
+  g = np.random.default_rng(3)
+  a, b, acc = g.standard_normal((R, C)).astype(np.float32), g.standard_normal((R, C)).astype(np.float32), g.standard_normal(C).astype(np.float32)
+  A, B, ACC = Tensor(a, device="CUDA"), Tensor(b, device="CUDA"), Tensor(acc, device="CUDA").realize()
+  y = (A * B).tanh() * A + B
+  total = ACC + y.transpose(0, 1).sum(axis=1)
+  half = y.cast(dtypes.bf16)
+  launches = []
+  orig = rt.compile_kernel
+  with monkeypatch.context() as m:
+    m.setattr(rt, "compile_kernel", lambda k, d: (launches.append(k), orig(k, d))[1])
+    res = realize_uops([total._uop, half._uop], device="CUDA")
+  assert len(launches) == 1
+  ref = np.tanh(a * b) * a + b
+  close(res[total._uop].host()[:C], acc + ref.astype(np.float64).sum(0), atol=1e-2, rtol=1e-4)
+  np.testing.assert_array_less(np.abs(bf16_to_f32(res[half._uop].host()[:R * C]).reshape(R, C) - ref), np.abs(ref) * 2.0 ** -7 + 1e-6)

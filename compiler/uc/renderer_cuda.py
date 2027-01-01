@@ -2206,6 +2206,48 @@ def attention_bwd_smem_base(p: AttentionPlan) -> int:
     2 * p.TQ * (p.KT + 8) + attention_dq_stage_pad(p)
 
 
+def _dkv_rows_epilogue(em: _Emitter, p: AttentionPlan, pd: int, pe: int, KT: int) -> str:
+  """dkv's epilogue when [dK | dV] rows are contiguous f32 (AttentionPlan.rows_out): the block's TQ rows of D + E
+  floats are one run in memory.  Each thread writes its values into shared memory in that layout (over the loop's
+  dead tiles), then one thread copies the run out with one bulk copy.  The per-element stores it replaces wrote
+  512-byte rows 4 bytes at a time (57 of the kernel's 450 us on GPT-2's shape).  Same values as the stores."""
+  TQ, D, E = p.TQ, p.D, p.E
+  W, dt = D + E, p.alloc.dtype
+  c0, cg = p.rows_out
+  es, ty = dt.itemsize, ("float" if dt == dtypes.f32 else "unsigned short")
+  cv = (lambda x: x) if dt == dtypes.f32 else (lambda x: f"{_FROM_F32[dt]}({x})")   # the stores' own cast
+  assert TQ * W * es <= 2 * (TQ * pd + TQ * pe + 2 * KT * pd + 2 * KT * pe) and (TQ * W * es) % 16 == 0
+  return f"""  {{
+    {ty} *stg = ({ty} *)uc_smem_raw;   // [TQ keys][D + E] over the loop's tiles (all reads done)
+    __syncthreads();
+    const int lr = warp * 16 + g;                // the thread's first row in the block
+    #pragma unroll
+    for (int i = 0; i < {D // 8 * 4}; i++) {{
+      const int r = (i >> 1) & 1, c = (i >> 2) * 8 + 2 * t + (i & 1);
+      stg[(lr + 8 * r) * {W} + c] = {cv(f"acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)}")};
+    }}
+    #pragma unroll
+    for (int i = 0; i < {E // 8 * 4}; i++) {{
+      const int r = (i >> 1) & 1, c = (i >> 2) * 8 + 2 * t + (i & 1);
+      stg[(lr + 8 * r) * {W} + {D} + c] = {cv("acc2[i >> 2][i & 3]")};
+    }}
+    {ty} *dst = ({ty} *){em.buf[p.alloc.id]} + ({c0}ll + {cg}ll * vg + (long long)k0 * {W});
+#ifdef UC_CUDA_EMU
+    __syncthreads();
+    for (int i = threadIdx.x; i < {TQ * W}; i += blockDim.x) dst[i] = stg[i];
+#else
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // generic-proxy writes -> the bulk copy's reads
+    __syncthreads();
+    if (threadIdx.x == 0) {{
+      asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" :: "l"(dst), "r"((unsigned)__cvta_generic_to_shared(stg)), "r"({TQ * W * es}) : "memory");
+      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");   // shared memory stays until it is read
+    }}
+#endif
+  }}
+"""
+
+
 def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   """dq / dkv with q, k, v, dO read straight from half buffers (AttentionPlan.direct).  The block's own rows (Q and
   dO for dq; K and V for dkv) are copied once and kept as A fragments in registers; the streamed side comes in
@@ -2406,6 +2448,8 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     const float acc = acc2[i >> 2][i & 3];
 {_store_at(em, p, params, p.idx2, "    ")}
   }}"""
+    if p.rows_out:
+      epi = _dkv_rows_epilogue(em, p, pd, pe, KT)
   # in dq, s <- dS; in dkv, s <- P^T and dp <- dS^T
   def softmax_loop(keep: str, ind: str) -> str:
     return f"""\

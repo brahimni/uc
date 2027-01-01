@@ -132,8 +132,10 @@ class AttentionPlan:
   stages: int = 0
   tcoords: tuple = ()
   overlap: bool = False                       # ws: FlashAttention-3's intra-warpgroup overlap (S_j beside P_(j-1) V)
-  # ws, fwdlse: (c0, cg) when [O | L] goes to f32 rows alloc[c0 + cg vg + (E + 1) vt + (ve or E)] -- a warpgroup's 64
-  # rows are one contiguous run, staged in shared memory and written by one bulk copy (_attention_ws_rows)
+  # (c0, cg) when the output goes to rows alloc[c0 + cg vg + W row + col] one after another: fwdlse's f32 [O | L]
+  # (W = E + 1, row vt, col ve or E; the ws forward) or dkv's [dK | dV], f32 or cast to the buffer's half type (W =
+  # D + E, row vs, col vd or D + ve; the mma backward).  A block's rows are then one contiguous run, staged in shared
+  # memory and written by one bulk copy.
   rows_out: tuple | None = None
 
   @property
@@ -1055,6 +1057,7 @@ ATTN_WS_KT = int(os.environ.get("UC_ATTN_WS_KT", "128"))       # keys per tile
 ATTN_WS_STAGES = int(os.environ.get("UC_ATTN_WS_STAGES", "3"))
 ATTN_WS_OVERLAP = os.environ.get("UC_ATTN_WS_OVERLAP", "1") != "0"
 ATTN_WS_ROWS = os.environ.get("UC_ATTN_WS_ROWS", "1") != "0"
+ATTN_BWD_ROWS = os.environ.get("UC_ATTN_BWD_ROWS", "1") != "0"    # the mma dkv kernel's staged [dK | dV] rows
 
 
 def _attention_tmap(d: tuple, vg: UOp, G: int, rows: int, box_rows: int) -> tuple | None:
@@ -1111,17 +1114,25 @@ def _affine_terms(e: UOp, vars_: tuple) -> tuple[int, dict] | None:
 
 
 def _attention_rows_out(p: "AttentionPlan") -> tuple | None:
-  """AttentionPlan.rows_out for a fwdlse plan, or None."""
-  if p.mode != "fwdlse" or p.alloc.dtype != dtypes.f32 or p.val is not p.acc or p.idx2 is None:
+  """AttentionPlan.rows_out for a fwdlse or dkv plan, or None."""
+  cast = p.val.op is Ops.CAST and p.val.src[0] is p.acc and p.val.dtype == p.alloc.dtype and p.alloc.dtype in HALVES
+  if p.mode not in ("fwdlse", "dkv") or p.idx2 is None or not (
+      (p.val is p.acc and p.alloc.dtype == dtypes.f32) or (p.mode == "dkv" and cast)):
     return None
-  a, b = _affine_terms(p.idx, (p.vg, p.vt, p.ve)), _affine_terms(p.idx2, (p.vg, p.vt))
+  # fwdlse: idx = [row vt, col ve], idx2 = [vt, E]; dkv: idx = [vs, vd], idx2 = [vs, D + ve]
+  row, c1, c2v, w, off = (p.vt, p.ve, None, p.E + 1, p.E) if p.mode == "fwdlse" else (p.vs, p.vd, p.ve, p.D + p.E, p.D)
+  a, b = _affine_terms(p.idx, (p.vg, row, c1)), _affine_terms(p.idx2, (p.vg, row) + ((c2v,) if c2v is not None else ()))
   if a is None or b is None:
     return None
   (c0, t1), (c2, t2) = a, b
   cg = t1.get(p.vg, 0)
-  if t1.get(p.vt) != p.E + 1 or t1.get(p.ve) != 1 or t2 != {k: v for k, v in t1.items() if k is not p.ve} or c2 != c0 + p.E:
+  want2 = {k: v for k, v in t1.items() if k is not c1}
+  if c2v is not None:
+    want2[c2v] = 1
+  if t1.get(row) != w or t1.get(c1) != 1 or t2 != want2 or c2 != c0 + off:
     return None
-  if c0 * 4 % 16 or cg * 4 % 16 or p.alloc.byte_offset % 16:
+  es = p.alloc.dtype.itemsize
+  if c0 * es % 16 or cg * es % 16 or p.alloc.byte_offset % 16:
     return None
   return c0, cg
 
@@ -1280,7 +1291,8 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan, arch: int = 80) -> GpuProgram:
   r = _range(p.G * p.T * p.D, ExecScope.SERIAL)
   zero = _map(Kernel(f"{k.name}_dq0", [acc], []), _Nest((r,), acc, r, UOp.const(dtypes.f32, 0.0))).launches
   bulk = attention_dq_bulk_ok(p, arch)         # both the mma.sync and the wgmma backward (64-key blocks)
-  kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc, dq_bulk=bulk))
+  rows = _attention_rows_out(p) if ATTN_BWD_ROWS and arch >= 90 and p.half != dtypes.f32 else None   # bulk copy: sm_90
+  kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc, dq_bulk=bulk, rows_out=rows))
   if (wp := attention_wgmma_bwd_plan(kd.plan, arch)) is not None:
     main = Launch(replace(kd, plan=wp), p.G * (p.S // wp.TQ), 2 * wp.TQ, attention_wgmma_bwd_smem(wp))
   elif p.half == dtypes.f32:

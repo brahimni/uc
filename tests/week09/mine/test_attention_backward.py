@@ -185,3 +185,50 @@ def test_dq_bulk_matches_atomics(monkeypatch, causal, B, H, T, keys):
   for name, a, b in zip(("dq", "dk", "dv"), got, ref):
     err = np.abs(a - b).max() / (np.abs(b).max() + 1e-6)
     assert err < (1e-2 if name == "dq" else 1e-6), f"{name}: max difference {err:.3g} of max |grad|"
+
+
+def _rows_grads(monkeypatch, rows, q, k, v, w, causal, force_arch=None, keys=64):
+  import uc.opt_gpu as opt_gpu
+  monkeypatch.setattr(opt_gpu, "ATTN_BWD_ROWS", rows)
+  return _dq_bulk_grads(monkeypatch, True, q, k, v, w, causal, force_arch=force_arch, keys=keys)
+
+
+_ROWS_COPY = "[TQ keys][D + E] over the loop's tiles"     # the staged dkv epilogue (the ws forward also bulk-copies)
+
+
+@skip_if_shim
+@pytest.mark.skipif("os.environ.get('UC_CUDA_EMU') != '1'", reason="forces sm_90 plans: the emulator only")
+@pytest.mark.parametrize("keys", [64, 128])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("B,H,T", [(1, 2, 128), (2, 3, 256)])
+def test_dkv_rows_emulated(monkeypatch, causal, B, H, T, keys):
+  """The sm_90 dkv kernel stages its block's [dK | dV] rows in shared memory and writes them with one bulk copy
+  (AttentionPlan.rows_out; the emulator copies them with a loop): the same bf16 values at the same places."""
+  q, k, v, w = _dq_bulk_inputs(B, H, T, T + causal)
+  ref, srcs0 = _rows_grads(monkeypatch, False, q, k, v, w, causal, force_arch=90, keys=keys)
+  assert not any(_ROWS_COPY in s for s in srcs0)       # before the next run's hook also appends here
+  got, srcs = _rows_grads(monkeypatch, True, q + 0.0, k, v, w, causal, force_arch=90, keys=keys)
+  assert any(_ROWS_COPY in s for s in srcs)
+  np.testing.assert_array_equal(got[1], ref[1], err_msg="dk")
+  np.testing.assert_array_equal(got[2], ref[2], err_msg="dv")
+  err = np.abs(got[0] - ref[0]).max() / (np.abs(ref[0]).max() + 1e-6)
+  assert err < 1e-2, f"dq: max difference {err:.3g} of max |grad|"
+
+
+@skip_if_shim
+@pytest.mark.skipif(not _sm90(), reason="needs an sm_90 GPU (cp.async.bulk)")
+@pytest.mark.parametrize("keys", [64, 128])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("B,H,T", [(2, 4, 64), (2, 4, 256), (1, 12, 1024), (2, 3, 192)])
+def test_dkv_rows_matches_stores(monkeypatch, causal, B, H, T, keys):
+  """The staged [dK | dV] rows and one bulk copy per block: dk and dv exactly the per-element stores' values (dq's
+  addends arrive in another order)."""
+  q, k, v, w = _dq_bulk_inputs(B, H, T, T + causal)
+  ref, srcs0 = _rows_grads(monkeypatch, False, q, k, v, w, causal, keys=keys)
+  assert not any(_ROWS_COPY in s for s in srcs0)       # before the next run's hook also appends here
+  got, srcs = _rows_grads(monkeypatch, True, q + 0.0, k, v, w, causal, keys=keys)
+  assert any(_ROWS_COPY in s for s in srcs)
+  np.testing.assert_array_equal(got[1], ref[1], err_msg="dk")
+  np.testing.assert_array_equal(got[2], ref[2], err_msg="dv")
+  err = np.abs(got[0] - ref[0]).max() / (np.abs(ref[0]).max() + 1e-6)
+  assert err < 1e-2, f"dq: max difference {err:.3g} of max |grad|"

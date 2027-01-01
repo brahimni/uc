@@ -360,8 +360,9 @@ def _invariant_accs(acc: UOp) -> list[UOp]:
 
 
 def _build_kernel(name: str, out_ranges: tuple[UOp, ...], roots: list[UOp],
-                  ctx: _KernelCtx, emit_tail, extra_params: list[BufferAlloc] = ()) -> Kernel:
-  """Build a structured LoopStmt kernel with LICM and register-space ReduceStmts."""
+                  ctx: _KernelCtx, emit_tail, extra_params: list[BufferAlloc] = (), level_tails: dict | None = None) -> Kernel:
+  """Build a structured LoopStmt kernel with LICM and register-space ReduceStmts.  level_tails: {depth: () -> stmts}
+  placed after the loops nested inside out_ranges[depth] (once per iteration of that range, not of the inner ones)."""
   for p in extra_params:
     ctx.param_for(p)
   alloc_by_param = {ctx.param_for(a): a for a in ctx.params}
@@ -483,6 +484,8 @@ def _build_kernel(name: str, out_ranges: tuple[UOp, ...], roots: list[UOp],
         stmts.extend(build_level(d + 1, inner_em))
       else:
         stmts.extend(tail_fn())
+      if level_tails and tail_fn is emit_tail and d in level_tails:
+        stmts.extend(level_tails[d]())
       return [LoopStmt(r, r.arg[0], r.arg[2], stmts)]
 
     if scope_ranges:

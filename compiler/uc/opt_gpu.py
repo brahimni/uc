@@ -219,11 +219,13 @@ def _subst(root: UOp, new: dict[UOp, UOp], acc_ranges: dict[UOp, tuple[UOp, ...]
   return simplify(out[root])
 
 
-def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> Kernel:
-  roots = [n.val, n.idx] + [x for _, i, v in n.more for x in (v, i)] + ([n.cond] if n.cond is not None else [])
+def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest, row_side: tuple = ()) -> Kernel:
+  """row_side: (alloc, idx, val) stored after the loops inside outs[0] (a `row` kernel's block: once per row)."""
+  roots = ([n.val, n.idx] + [x for _, i, v in n.more for x in (v, i)] + ([n.cond] if n.cond is not None else [])
+           + [x for _, i, v in row_side for x in (v, i)])
   side_roots = [x for (_, i, v, c) in n.side for x in (i, v) + ((c,) if c is not None else ())]
   used = ({p.arg[0] for p in _nodes(roots + side_roots, Ops.PARAM)} | {n.alloc.id} | {a.id for a, *_ in n.side}
-          | {a.id for a, *_ in n.more})
+          | {a.id for a, *_ in n.more} | {a.id for a, *_ in row_side})
   ctx = _KernelCtx(buf_allocs={})
   for a in params:
     if a.id in used:
@@ -235,7 +237,9 @@ def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> K
     ctx.reduces.append(_ReduceInfo(acc, acc.arg[0], UOp.const(acc.dtype, _RED_INIT[(acc.arg[0], acc.dtype)]), acc.src[1:],
                                    acc.src[0], n.side))
   stores = [(ScatterAddStmt if n.scatter else StoreStmt)(n.alloc, n.idx, n.val)] + [StoreStmt(a, i, v) for a, i, v in n.more]
-  return _build_kernel(name, tuple(outs), roots, ctx, lambda: stores if n.cond is None else [IfStmt(n.cond, stores)])
+  tails = {0: lambda: [StoreStmt(a, i, v) for a, i, v in row_side]} if row_side else None
+  return _build_kernel(name, tuple(outs), roots, ctx, lambda: stores if n.cond is None else [IfStmt(n.cond, stores)],
+                       level_tails=tails)
 
 
 def _linear_coef(idx: UOp, r: UOp) -> int | None:
@@ -492,8 +496,11 @@ def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgra
     acc_ranges[a], flat = flat_loop(a.src[1:])
     m.update(_unravel(a.src[1:], flat))
   mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges))
+  # row statistics stored once per row, after the block's loops: every thread holds the reduced value, and all of
+  # them store the same word (uc.schedule._row_side_reduces)
+  row_side = tuple((a, _subst(i, m), _subst(v, m, acc_ranges)) for a, i, v in k.row_side)
   block = _threads(max(lens) // V)
-  return GpuProgram([Launch(_build(k.name, k.params, outs, mapped), grid, block)], [])
+  return GpuProgram([Launch(_build(k.name, k.params, outs, mapped, row_side), grid, block)], [])
 
 
 ROW_STATS_BLOCK = 256          # threads per row of RowStatsPlan
@@ -1185,6 +1192,9 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   memo: dict = {}
   frees = {frozenset(r for r in free_ranges(a, memo) if r.arg[0] > 1) for a in accs}
   row = next(iter(frees)) if len(frees) == 1 and next(iter(frees)) <= set(n.outs) else None
+  if k.row_side:                 # the scheduler checked the reductions share one row; only `row` stores row values
+    assert row is not None and not n.side, k.name
+    return replace(_row(k, n, row, accs), kind="row")
   outs, red = _bound(n.outs), max(_bound(a.src[1:]) for a in accs)
   nested = any(_nodes([a.src[0]], Ops.ACC) for a in accs)
   legal = {"map": lambda: _map(k, n)}

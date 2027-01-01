@@ -105,3 +105,14 @@ def test_narrow_gemms_stay_simt(monkeypatch):
   """A 64-wide side (attention's P V): splitting the 1024-wide operand would cost ~5x the GEMM."""
   ls = gpu_launches(monkeypatch, lambda: Tensor(f32(8, 1024, 1024)) @ Tensor(f32(8, 1024, 64)), 90)
   assert [l.kernel.plan.half for l in ls if isinstance(l.kernel.plan, GemmPlan)] == [None]
+
+
+@needs_cuda
+@pytest.mark.parametrize("ta,tb", [(False, False), (False, True), (True, False), (True, True)])
+def test_mixed_layouts_pair_the_same_terms(ta, tb):
+  """A k-fast and an x-fast operand split in different layouts must still order K' alike (a regression: they once
+  did not, and the GEMM paired the wrong terms)."""
+  a, b = f32(512, 1024), f32(1024, 384)
+  A = Tensor(np.ascontiguousarray(a.T), device="CUDA").transpose() if ta else Tensor(a, device="CUDA")
+  B = Tensor(np.ascontiguousarray(b.T), device="CUDA").transpose() if tb else Tensor(b, device="CUDA")
+  assert _rel_err((A @ B).numpy(), a, b) <= 4 * max(_rel_err(a @ b, a, b), 2**-24)

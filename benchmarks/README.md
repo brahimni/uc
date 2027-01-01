@@ -16,17 +16,30 @@ Targets for week 11 (scale `TOTAL_TOKENS`, `HBM_GBPS`, `PEAK_TFLOPS` to your GPU
 
 ## Results (H100 80GB, GPT-2 124M, B=16 x 1024, accum 2, 30 steps; CSVs in `results/`)
 
+Throughput at step 20 (steady state); all runs on the same GPU, one after another (`runs/final3.sh`).
+
 | run | tok/s | MFU | val loss @ 30 |
 |---|---|---|---|
-| uc f32 | 8k | 0.7% | 7.8106 |
+| uc f32 (f32 GEMMs as bf16x6 on tensor cores) | 30k | 2.6% | 7.8110 |
 | PyTorch eager f32 (TF32 off) | 53k | 4.6% | 7.8113 |
-| uc bf16 (`BF16=1 UC_DETERMINISTIC=1`) | 39k | 3.3% | 7.8147 |
-| PyTorch eager bf16 | 224k | 19.4% | 7.8148 |
-| PyTorch `torch.compile` bf16 | 315k | 27.2% | 7.7960 |
+| **uc bf16** (`BF16=1`) | **318k** | **27.5%** | 7.8160 |
+| uc bf16, bit-reproducible (`BF16=1 UC_DETERMINISTIC=1`) | 317k | 27.4% | 7.8144 |
+| PyTorch eager bf16 | 223k | 19.3% | 7.8162 |
+| PyTorch `torch.compile` bf16 | 313k | 27.1% | 7.8017 |
 
-Train losses agree to about 1e-4 at every logged step. Where uc's bf16 GPU time goes (`UC_PROFILE=1`):
-tensor-core GEMMs 32% at 116 TFLOP/s average (lm_head 145-203), layernorm/softmax/elementwise kernels about 42%
-at 1-2 TFLOP/s, fused attention 26% at 13-20 TFLOP/s.
+uc's bf16 losses track PyTorch eager's (val@30 7.8160 against 7.8162); `torch.compile` fuses its arithmetic
+differently and lands at 7.8017. uc's f32 losses match PyTorch f32 to 1e-4 at every evaluation.
+
+Where uc's bf16 GPU time goes (`UC_PROFILE=1`, job 331283):
+- tensor-core GEMMs: 39%, averaging 555 TFLOP/s;
+- fused attention: 16% (forward 131 TF/s, dq 180, dkv 158);
+- layernorm/softmax/elementwise kernels: 45%, vectorized, at 2-2.4 TB/s.
+
+Per-kernel profiling adds event overhead, so use the profile for proportions and tok/s as the verdict.
+
+f32 GEMMs alone (`runs/f32_bench.py`): 60-82 TF/s at GPT-2's shapes, against cuBLAS SGEMM's 47-50. They are
+1.2-1.7x faster, with f32-class error (see `_gemm_f32_split` in `opt_gpu.py`). The f32 gap to PyTorch is
+elsewhere: attention in f32 still runs as SIMT GEMMs plus separate softmax kernels.
 
 ## Running a fair comparison
 

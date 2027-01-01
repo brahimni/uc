@@ -777,21 +777,29 @@ def _bf16_terms(x: UOp) -> tuple[UOp, UOp, UOp]:
 def _split_operand(k: Kernel, e: UOp, vb: UOp, vx: UOp, vk: UOp, B: int, X: int, K: int, terms: tuple, device: str,
                    buf: BufferAlloc | None = None):
   """A map writing the bf16 terms of operand e(vb, vx, vk) to a new buffer, in e's own contiguous order (k-fast:
-  [b][x][k][t]; else [b][k][t][x], so a weight gradient's x^T reads and writes coalesce).  Returns (launches, the
-  buffer, the operand as a load of it in (vb, vx, vk2), vk2 the GEMM's range over K' = 6 K)."""
+  [b][x][k/8][t][8], so each thread reads 8 consecutive k as vectors and writes 8 terms as one; else
+  [b][k/8][t][8][x], so a weight gradient's x^T reads and writes coalesce).  The GEMM sums every position of a row's
+  6 K, so only A' and B' agreeing on the order matters.  Returns (launches, the buffer, the operand as a load of it
+  in (vb, vx, vk2), vk2 the GEMM's range over K' = 6 K)."""
   T = F32_TERMS
   buf = buf or BufferAlloc(-next(_tmp_ids), B * X * K * T, dtypes.bf16, device=device)
-  rb, rx, rk, rt = (_range(d, ExecScope.SERIAL) for d in (B, X, K, T))
   kfast = _reads_contiguously(e, vk) or not _reads_contiguously(e, vx)
+  L = 8 if K % 8 == 0 else 1    # set by K alone: A' and B' must order each row's 6 K positions the same way
+  rb, rx, rkb, rt, rkl = (_range(d, ExecScope.SERIAL) for d in (B, X, K // L, T, L))
+  rk = _add(_mul(rkb, L), rkl) if L > 1 else rkb
   val = _subst(e, {vb: rb, vx: rx, vk: rk})
   parts = _bf16_terms(val)
   sel = parts[terms[-1]]
   for t in range(T - 2, -1, -1):               # t == 0 ? term(0) : t == 1 ? term(1) : ...
     sel = UOp(Ops.WHERE, dtypes.bf16, (UOp(Ops.CMPEQ, dtypes.bool, (rt, _c(t))), parts[terms[t]], sel))
   if kfast:
-    outs, idx = (rb, rx, rk, rt), _add(_mul(_add(_mul(_add(_mul(rb, X), rx), K), rk), T), rt)
-  else:
-    outs, idx = (rb, rk, rt, rx), _add(_mul(_add(_mul(_add(_mul(rb, K), rk), T), rt), X), rx)
+    outs = (rb, rx, rkb, rt, rkl) if L > 1 else (rb, rx, rkb, rt)
+    idx = _add(_mul(_add(_mul(_add(_mul(_add(_mul(rb, X), rx), K // L), rkb), T), rt), L), rkl) if L > 1 else \
+        _add(_mul(_add(_mul(_add(_mul(rb, X), rx), K), rkb), T), rt)
+  else:                         # [b][k/8][t][8][x]: the same K' order, x contiguous
+    outs = (rb, rkb, rt, rkl, rx) if L > 1 else (rb, rkb, rt, rx)
+    idx = _add(_mul(_add(_mul(_add(_mul(_add(_mul(rb, K // L), rkb), T), rt), L), rkl), X), rx) if L > 1 else \
+        _add(_mul(_add(_mul(_add(_mul(rb, K), rkb), T), rt), X), rx)
   launches = _map(Kernel(f"{k.name}_split", k.params + [buf], k.body), _Nest(outs, buf, simplify(idx), sel)).launches
   vk2 = _range(K * T, ExecScope.SERIAL)
   ld_idx = (_add(_mul(_add(_mul(vb, X), vx), K * T), vk2) if kfast else _add(_mul(_add(_mul(vb, K * T), vk2), X), vx))

@@ -107,6 +107,9 @@ def _uop_expand_to(u: UOp, target: tuple[int, ...]) -> UOp:
   return UOp(Ops.EXPAND, u.dtype, (u,), target)
 
 
+CUSTOM_VJP = os.environ.get("UC_CUSTOM_VJP", "1") != "0"      # Tensor._with_vjp; 0: autodiff through the pieces
+
+
 class Tensor:
   training: bool = False
   _grad_enabled: bool = True
@@ -561,19 +564,43 @@ class Tensor:
   def cos(self): return (self + (math.pi / 2.0)).sin()
   def abs(self): return (self < 0.0).where(-self, self) if self.dtype.is_float else (self < 0).where(-self, self)
   def relu(self): return (self > (0.0 if self.dtype.is_float else 0)).where(self, 0.0 if self.dtype.is_float else 0)
-  def sigmoid(self):
+  def _with_vjp(self, fwd, dfdx) -> Tensor:
+    """fwd(x) with the gradient g * dfdx(x, y) (y = fwd's output) instead of autodiff through fwd's pieces: both
+    are built from self without gradient tracking, and the result's one parent is self.  The pieces' own chain
+    rule is exact too, but long: GELU's through the overflow-safe tanh was ~80 instructions an element on the GPU,
+    enough to make its backward kernel compute-bound."""
+    if self._placement is not None or not (Tensor._grad_enabled and self.requires_grad) or not CUSTOM_VJP:
+      return fwd(self)
+    with Tensor.no_grad():
+      y = fwd(self)
+      d = dfdx(self, y)
+    out = Tensor._from_uop(y._uop, (self,), self._device)
+    du = d._uop
+    out._vjp = lambda g: (UOp(Ops.MUL, du.dtype, (g, du)),)
+    return out
+  def _sigmoid(self):
     # from z = e^-|x| in (0, 1]: 1 / (1 + e^-x) overflows to inf for x < -88, and its gradient to 0 * inf = nan
     z = (-self.abs()).exp()
     r = (1.0 + z).reciprocal()
     return (self < 0.0).where(z * r, r)
-  def tanh(self):
+  def sigmoid(self): return self._with_vjp(Tensor._sigmoid, lambda x, y: y * (1.0 - y))
+  def _tanh(self):
     # 2 sigmoid(2x) - 1: (e^2x - 1) / (e^2x + 1) is inf / inf = nan once e^2x overflows (x > 44)
-    return 2.0 * (2.0 * self).sigmoid() - 1.0
+    return 2.0 * (2.0 * self)._sigmoid() - 1.0
+  def tanh(self): return self._with_vjp(Tensor._tanh, lambda x, y: 1.0 - y * y)
   def silu(self): return self * self.sigmoid()
-  def gelu(self):
+  _GELU_C, _GELU_K = math.sqrt(2.0 / math.pi), 0.044715
+  def _gelu(self):
     # tanh approximation (GPT-2)
-    c = math.sqrt(2.0 / math.pi)
-    return 0.5 * self * (1.0 + (c * (self + 0.044715 * (self ** 3))).tanh())
+    return 0.5 * self * (1.0 + (Tensor._GELU_C * (self + Tensor._GELU_K * (self ** 3)))._tanh())
+  @staticmethod
+  def _gelu_grad(x, y):
+    # PyTorch's GeluBackward (tanh): 0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2), t = tanh(c (x + k x^3))
+    c, k = Tensor._GELU_C, Tensor._GELU_K
+    x2 = x * x
+    t = (c * (x + k * (x2 * x)))._tanh()
+    return 0.5 * (1.0 + t) + (0.5 * x) * (1.0 - t * t) * (c * (1.0 + (3.0 * k) * x2))
+  def gelu(self): return self._with_vjp(Tensor._gelu, Tensor._gelu_grad)
   def clip(self, lo, hi): return self.maximum(lo).minimum(hi)
 
   # ------------------------------------------------------------------ reductions

@@ -295,7 +295,7 @@ def backward(loss) -> None:
     g = grads[t]
     u = t._uop
     # Match each parent Tensor to u.src slot
-    vjp = _vjp_uop(u, g)
+    vjp = t._vjp(g) if getattr(t, "_vjp", None) is not None else _vjp_uop(u, g)   # Tensor._with_vjp
     for p, pg in zip(t._parents, vjp):
       if pg is not None and p.requires_grad:
         add_grad(p, pg)

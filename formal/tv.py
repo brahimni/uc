@@ -110,7 +110,8 @@ def random_exprs(n: int, seed: int) -> None:
 def run_pytest(paths: list[str]) -> None:
   import pytest
   os.environ.setdefault("UC_THREADS", "1")
-  pytest.main(["-q", "-p", "no:cacheprovider", "-p", "no:xdist", "--rootdir", str(ROOT), *paths])
+  code = pytest.main(["-q", "-p", "no:cacheprovider", "-p", "no:xdist", "--rootdir", str(ROOT), *paths])
+  if code: raise RuntimeError(f"scalar corpus pytest failed ({code})")
 
 
 # ---------------------------------------------------------------------------
@@ -122,8 +123,8 @@ def validate(rec: Recorder, timeout_ms: int, verbose: bool = True) -> list[str]:
   for (i, before, after), _ in rec.firings.items():
     st, why = equivalent(before, after, timeout_ms)
     stats[i][st] += 1
-    if st == "refuted":
-      bad.append(f"rule {i} ({comments[i]}):\n  before:\n{_indent(before.render())}\n  after:\n{_indent(after.render())}\n  {why}")
+    if st in ("refuted", "unknown"):
+      bad.append(f"{st} rule {i} ({comments[i]}):\n  before:\n{_indent(before.render())}\n  after:\n{_indent(after.render())}\n  {why}")
   whole = collections.Counter()
   for (before, after), _ in rec.calls.items():
     if any(u.op in LOOP_OPS for u in before.toposort()):
@@ -131,8 +132,8 @@ def validate(rec: Recorder, timeout_ms: int, verbose: bool = True) -> list[str]:
       continue
     st, why = equivalent(before, after, timeout_ms)
     whole[st] += 1
-    if st == "refuted":
-      bad.append(f"simplify():\n  before:\n{_indent(before.render())}\n  after:\n{_indent(after.render())}\n  {why}")
+    if st in ("refuted", "unknown"):
+      bad.append(f"{st} simplify():\n  before:\n{_indent(before.render())}\n  after:\n{_indent(after.render())}\n  {why}")
   if verbose:
     print(f"\n== rule firings validated with Z3 ({time.time() - t0:.0f}s)")
     print(f"  {'rule':>4} {'fired':>8} {'distinct':>8} {'proved':>7} {'trusted':>7} {'refuted':>7} {'unknown':>7}  comment")
@@ -145,8 +146,8 @@ def validate(rec: Recorder, timeout_ms: int, verbose: bool = True) -> list[str]:
     print(f"== whole simplify() calls: {sum(whole.values())} distinct, proved {whole['proved']}, trusted {whole['trusted']}, "
           f"refuted {whole['refuted']}, unknown {whole['unknown']}, contain loops (checked per firing) {whole['loop']}")
     for b in bad[:20]:
-      print("\nCOUNTEREXAMPLE " + b)
-    print(f"== {'ALL PROVED' if not bad and not any(s['unknown'] for s in stats.values()) and not whole['unknown'] else ('NO COUNTEREXAMPLES' if not bad else f'{len(bad)} COUNTEREXAMPLES')}")
+      print("\nUNRESOLVED OR REFUTED " + b)
+    print(f"== {len(bad)} UNRESOLVED OR REFUTED" if bad else "== NO UNKNOWN OR REFUTED CHECKS")
   return bad
 
 
@@ -159,7 +160,7 @@ def main():
   ap.add_argument("--pytest", nargs="*", default=None, help="test paths to run as the corpus (default: weeks 1-5)")
   ap.add_argument("--random", type=int, default=3000)
   ap.add_argument("--seed", type=int, default=0)
-  ap.add_argument("--timeout-ms", type=int, default=20000)
+  ap.add_argument("--timeout-ms", type=int, default=120000)
   ap.add_argument("--limit", type=int, default=4000, help="distinct firings kept per rule")
   a = ap.parse_args()
   rec = Recorder(a.limit)

@@ -3,8 +3,8 @@
     python formal/gpu.py          # every check below (~1-2 min)
 
   A  bf16 rounding         the emulator's integer rounding == IEEE round-to-nearest-even to bf16, for every f32
-  B  f32 GEMM as bf16x6    x = h + m + l exactly; products of bf16 values are exact in f32; the dropped products
-                           are < 2^-24 of the leading one; both split layouts order K' alike (from opt_gpu's code)
+  B  f32 GEMM as bf16x6    x = h + m + l exactly; products of bf16 values are exact in f32; the sum of dropped product magnitudes
+                           is <= 3 * 2^-24 of the leading one; both split layouts order K' alike (from opt_gpu's code)
   C  attention softmax     the online-softmax update keeps its invariant; scaling raw maxima == maxima of scaled
                            scores in f32; no NaN for rows with no key yet (and the guard is needed); masking only
                            the tiles that straddle the diagonal skips no score that needed it
@@ -35,7 +35,7 @@ RNE = z3.RNE()
 RESULTS: list[tuple[str, str, str]] = []
 
 
-def check(name: str, claim: z3.BoolRef, assume: list | tuple = (), timeout_ms: int = 120000) -> bool:
+def check(name: str, claim: z3.BoolRef, assume: list | tuple = (), timeout_ms: int = 300000) -> bool:
   """Prove claim under assume: unsat of (assume and not claim)."""
   s = z3.Solver()
   s.set("timeout", timeout_ms)
@@ -59,7 +59,7 @@ def satisfiable(name: str, cond: list, expect: bool = True) -> bool:
   s = z3.Solver()
   s.set("timeout", 60000)
   s.add(*cond)
-  ok = (s.check() == z3.sat) == expect
+  ok = s.check() == (z3.sat if expect else z3.unsat)
   RESULTS.append((name, "PROVED" if ok else "FAILED", ""))
   print(f"  {'PROVED' if ok else 'FAILED':8s} {name}", flush=True)
   return ok
@@ -103,7 +103,7 @@ def part_b() -> None:
   """_bf16_terms: h = bf16(x), r1 = x - h, m = bf16(r1), r2 = r1 - m, l = bf16(r2), the subtractions in f32.  With
   B1a-c, x = h + r1 = h + m + r2 = h + m + l holds over the reals (B1).  The GEMM forms the six products with the
   biggest terms, ah bh + ah bm + am bh + ah bl + am bm + al bh; each is exact in f32 (B2); the three it drops are
-  below 3 * 2^-24 of |ah bh| (B3), under f32's half-ulp of the leading product."""
+  bounded by 3 * 2^-24 of |ah bh| (B3). This is not a correct-rounding guarantee."""
   print("B. f32 GEMM as bf16x6")
   x = z3.FP("x", FP32)
   ax = z3.fpAbs(x)
@@ -689,16 +689,51 @@ def part_g() -> None:
       print(f"  {'PROVED' if ok else 'FAILED':8s} {nm}", flush=True)
 
 
-def run(parts: str = "ABCDEFG") -> list[tuple[str, str, str]]:
+def part_h():
+  """Ownership and barrier numbering for streamed dKV and cached vocabulary rows.
+  Assumes the declared CUDA barriers and cp.async waits implement their PTX semantics.
+  """
+  from types import SimpleNamespace
+  from uc.opt_gpu import attention_wgmma_bwd2_layout
+  src = (ROOT / "compiler/uc/renderer_cuda.py").read_text()
+  for needle in ("slot = (tile - kt0) % NST", "st = (kt - kt0) % NST",
+                 "tile >= kt0 + NST", "kt + NST < nkt", "uc_cp_wait<0>();",
+                 "10 + slot", "10 + st", "4 + slot", "4 + st", "bar.arrive %0, 384;", "bar.sync %0, 384;", "cached[tile] = u;",
+                 "const int i = (tile * {threads} + threadIdx.x) * 8;"):
+    check("H0 source guard " + needle, z3.BoolVal(needle in src))
+  tile, start, stop, slot = z3.Ints("tile start stop slot")
+  for stages in range(2, 7):
+    _, offsets = attention_wgmma_bwd2_layout(SimpleNamespace(ws=True, stages=stages))
+    sizes = (16384, 16384, stages*8192, stages*8192, 16384, stages*512, 32768)
+    layout = all(a % 128 == 0 and a+size <= b for a,b,size in zip(offsets,offsets[1:],sizes))
+    check(f"H1 depth {stages} shared regions fit Hopper", z3.BoolVal(layout and offsets[-1]+1024 <= 227*1024))
+    check(f"H2 depth {stages} barrier IDs disjoint from compute and each other",
+          z3.And(4+slot >= 4, 4+slot < 10, 10+slot < 16), [slot >= 0, slot < stages])
+    prev = tile - stages
+    check(f"H3 depth {stages} same-slot reuse has a matching release",
+          z3.And((tile-start) % stages == (prev-start) % stages,
+                 (tile >= start+stages) == (prev >= start), prev+stages < stop,
+                 *[(tile-start) % stages != (tile-start-i) % stages for i in range(1, stages)]),
+          [0 <= start, start <= tile, tile < stop])
+  pack, width = z3.Ints("pack width")
+  for threads in (256,512,1024):
+    check(f"H4 cached vocabulary row, {threads} threads: unique in-bounds tile, thread and lane",
+          z3.And(pack / (8*threads) < (width+8*threads-1) / (8*threads),
+                 8*((pack / (8*threads))*threads + ((pack / 8) % threads)) + pack % 8 == pack,
+                 pack - pack % 8 + 7 < width),
+          [width >= 4096, width <= 65536, width % 8 == 0, pack >= 0, pack < width])
+
+
+def run(parts: str = "ABCDEFGH") -> list[tuple[str, str, str]]:
   RESULTS.clear()
   for p in parts:
-    {"A": part_a, "B": part_b, "C": part_c, "D": part_d, "E": part_e, "F": part_f, "G": part_g}[p]()
+    {"A": part_a, "B": part_b, "C": part_c, "D": part_d, "E": part_e, "F": part_f, "G": part_g, "H": part_h}[p]()
   return RESULTS
 
 
 if __name__ == "__main__":
   t0 = time.time()
-  res = run(sys.argv[1] if len(sys.argv) > 1 else "ABCDEFG")
+  res = run(sys.argv[1] if len(sys.argv) > 1 else "ABCDEFGH")
   bad = [r for r in res if r[1] != "PROVED"]
   print(f"\n{len(res) - len(bad)}/{len(res)} proved in {time.time() - t0:.0f}s" + ("" if not bad else f"; NOT proved: {[b[0] for b in bad]}"))
   sys.exit(1 if bad else 0)

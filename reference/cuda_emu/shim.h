@@ -22,6 +22,7 @@ static uc_wait_fn uc_wait_ptr;
 static inline void uc_wait(int op, int arg) { uc_thread *me = uc_self; me->op = op; me->arg = arg; uc_wait_ptr(me); uc_self = me; }
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __forceinline__ inline __attribute__((always_inline))
 #define __shared__ static thread_local   /* an OS thread runs one block at a time */
@@ -33,6 +34,8 @@ static inline void uc_wait(int op, int arg) { uc_thread *me = uc_self; me->op = 
 #define __syncthreads() uc_wait(UC_OP_BARRIER, 0)
 
 struct alignas(16) float4 { float x, y, z, w; };
+struct uint4 { unsigned x, y, z, w; };    // no alignas: the emulator's shared arrays need not be 16-byte aligned
+struct uint2 { unsigned x, y; };
 static inline float __int_as_float(int i) { float f; memcpy(&f, &i, 4); return f; }
 static inline int __float_as_int(float f) { int i; memcpy(&i, &f, 4); return i; }
 template <class T> static inline T __shfl_xor_sync(unsigned mask, T v, int o) {

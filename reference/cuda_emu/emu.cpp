@@ -351,7 +351,14 @@ API int nvrtcCompileProgram(void *p_, int, const char **) {
   const std::string tmp = base + "." + std::to_string(getpid()) + "." + std::to_string(n++);
   FILE *f = fopen((tmp + ".cpp").c_str(), "w");
   if (!f) { p->log = "cannot write " + tmp; return 6; }
-  fprintf(f, "%s\nUC_EMU_EXPORTS\n", p->src.c_str());
+  // dynamic shared memory (extern __shared__ x[]): a fixed per-block array as large as an H100's shared memory
+  std::string src = p->src;
+  for (size_t at; (at = src.find("extern __shared__")) != std::string::npos;) {
+    src.replace(at, 17, "__shared__");
+    const size_t open = src.find("[]", at);
+    if (open != std::string::npos) src.replace(open, 2, "[233472]");
+  }
+  fprintf(f, "%s\nUC_EMU_EXPORTS\n", src.c_str());
   fclose(f);
   const std::string cmd = "clang++ -std=c++17 -O2 -ffp-contract=fast -fno-strict-aliasing -shared -fPIC -Wno-everything -Werror=uninitialized -DUC_CUDA_EMU -include '" UC_EMU_SHIM "' '" + tmp + ".cpp' -o '" + tmp + ".so' 2>&1";
   FILE *q = popen(cmd.c_str(), "r");

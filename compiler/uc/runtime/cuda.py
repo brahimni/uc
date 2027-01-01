@@ -11,8 +11,10 @@ import ctypes
 from ctypes import POINTER, byref, c_char_p, c_float, c_int, c_size_t, c_uint, c_uint64, c_void_p
 from dataclasses import dataclass
 import glob
+import re
+import time as _time
 import hashlib
-import os
+import os, re
 import sys
 import numpy as np
 from uc import stats
@@ -209,13 +211,18 @@ class _Device:
       raise CudaError(f"no device CUDA:{index}: {drv.count} GPU(s), UC_VIRTUAL_GPUS={virtual}")
     self.drv, self.ordinal = drv, 0 if virtual else index
     self.ctx, self.arch = drv.context(self.ordinal)
+    self._set_ctx = drv.lib.cuCtxSetCurrent
     self.pool: dict[int, list[int]] = {}
     self.functions: dict[str, c_void_p] = {}
     self.stream = c_void_p()
     self.activate()("cuStreamCreate", byref(self.stream), 0)
 
   def activate(self) -> _Driver:
-    self.drv("cuCtxSetCurrent", self.ctx)      # every time: it is per OS thread, and PyTorch changes it too
+    # every time: it is per OS thread, and PyTorch changes it too.  Called before every launch, so the driver
+    # function is looked up once and called directly.
+    rc = self._set_ctx(self.ctx)
+    if rc != 0:
+      raise CudaError(f"cuCtxSetCurrent: {self.drv.describe(rc)}")
     return self.drv
 
   def malloc(self, nbytes: int) -> int:
@@ -239,10 +246,15 @@ class _Device:
 
   def function(self, src: str, smem: int = 0) -> c_void_p:
     if src not in self.functions:
+      name = "kernel"
+      if _KERNEL_NAMES:                   # UC_KERNEL_NAMES=1: uc_<hash of the source>, for external profilers (CUPTI)
+        import hashlib
+        name = "uc_" + hashlib.sha1(src.encode()).hexdigest()[:8]
+        src = re.sub(r"(__global__ void.*?) kernel\(", rf"\1 {name}(", src, count=1)    # also __launch_bounds__
       ptx, drv = self.drv.nvrtc.compile_cached(src, self.arch), self.activate()
       mod, fn = c_void_p(), c_void_p()
       drv("cuModuleLoadData", byref(mod), ptx)
-      drv("cuModuleGetFunction", byref(fn), mod, b"kernel")
+      drv("cuModuleGetFunction", byref(fn), mod, name.encode())
       if smem > 48 * 1024:                # past 48 KB, dynamic shared memory must be opted into per function
         drv("cuFuncSetAttribute", fn, _ATTR_MAX_DYNAMIC_SHARED, smem)
       self.functions[src] = fn
@@ -368,7 +380,7 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
   steps = tuple(_Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem, l.tmaps)
                 for l in prog.launches)
   from uc.opt_gpu import gemm_plan
-  flops = (gemm_plan(prog).flops if prog.kind.startswith("gemm") else prog.launches[0].kernel.plan.flops
+  flops = (gemm_plan(prog).flops if prog.kind.startswith("gemm") else kernel.plan.flops
            if prog.kind.startswith("attention") else kernel.est_flops())
   name = kernel.name
   if prog.kind.startswith("gemm"):        # for profiles: shape, which operand axis is contiguous, ops per operand load
@@ -385,6 +397,10 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
     with open(os.path.join(_PROFILE_SRC, f"{h}.cu"), "w") as f:
       f.write(f"// {name} {prog.kind} grid {[l.grid for l in prog.launches]} block {[l.block for l in prog.launches]}\n{src}")
     name = f"{name} #{h}"
+    if _KERNEL_NAMES:                     # which uc_<hash> launch belongs to which program, for external profiles
+      with open(os.path.join(_PROFILE_SRC, "launches.tsv"), "a") as f:
+        for l in prog.launches:
+          f.write(f"uc_{hashlib.sha1(render_launch(l).encode()).hexdigest()[:8]}\t{prog.kind}\t{name}\n")
   return CompiledKernel(name, dev, steps, tuple((t.id, t.size, t.dtype.np) for t in prog.temps), flops,
                         kernel.est_bytes(), prog.kind)
 
@@ -395,6 +411,8 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
 # and time it on the host (includes launch latency; serializes host and GPU).
 PROFILE: dict[tuple[str, str], list] = {}
 _PROFILING = os.environ.get("UC_PROFILE") == "1"
+_KERNEL_NAMES = os.environ.get("UC_KERNEL_NAMES") == "1"
+_LAUNCH_TIMING = os.environ.get("UC_LAUNCH_TIMING") == "1"
 _PROFILE_SYNC = os.environ.get("UC_PROFILE_SYNC") == "1"
 _EV_FREE: list = []
 _EV_PENDING: list = []            # (record, event before, event after, device)
@@ -450,8 +468,24 @@ if _PROFILING:
 
 
 
+_ARGS: dict = {}          # id(step) -> [argument values, argument pointers, their addresses, tensor maps, step]
+
+
+LAUNCH_TIME = [0.0, 0, 0, 0]  # UC_LAUNCH_TIMING=1: host seconds in exec_kernel, its calls; launches, argument-cache misses
+
+
 def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   """Queue the kernel's launches.  A kernel mapped to several launches (two-stage sum) still counts once in stats."""
+  if _LAUNCH_TIMING:
+    t0 = _time.perf_counter()
+    _exec_kernel(ck, bufs)
+    LAUNCH_TIME[0] += _time.perf_counter() - t0
+    LAUNCH_TIME[1] += 1
+  else:
+    _exec_kernel(ck, bufs)
+
+
+def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   stats.kernels += 1
   stats.flops += ck.flops
   stats.bytes += ck.nbytes
@@ -464,10 +498,30 @@ def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   elif _PROFILING:
     e0 = _event(ck.dev)
     drv("cuEventRecord", e0, ck.dev.stream)
+  launch, stream = drv.lib.cuLaunchKernel, ck.dev.stream
   for st in ck.steps:
-    ptrs = [c_uint64(bufs[i].ptr) for i in st.params] + [_tensor_map(drv, bufs[t.param].ptr, t) for t in st.tmaps]
-    params = (c_void_p * len(ptrs))(*(ctypes.addressof(p) for p in ptrs))
-    drv("cuLaunchKernel", st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, ck.dev.stream, params, None)
+    # one kernel-argument block per step, rewritten only when a buffer address changes: cuLaunchKernel copies the
+    # values at the call, so the block is reused at once.  Replays mostly pass the same buffers.
+    blk = _ARGS.get(id(st))
+    if blk is None:
+      n = len(st.params)
+      vals = (c_uint64 * max(n, 1))()
+      argv = (c_void_p * (n + len(st.tmaps)))(*(ctypes.addressof(vals) + 8 * j for j in range(n)), *([None] * len(st.tmaps)))
+      blk = _ARGS[id(st)] = [vals, argv, None, [None] * len(st.tmaps), st]      # st: its id is not reused meanwhile
+    ptrs = [bufs[i].ptr for i in st.params]
+    if ptrs != blk[2]:
+      LAUNCH_TIME[3] += 1
+      if ptrs:
+        blk[0][:len(ptrs)] = ptrs
+      for j, t in enumerate(st.tmaps):
+        m = blk[3][j] = _tensor_map(drv, bufs[t.param].ptr, t)       # held here: _tmaps may drop it
+        blk[1][len(ptrs) + j] = ctypes.addressof(m)
+      blk[2] = ptrs
+    args = blk[1]
+    LAUNCH_TIME[2] += 1
+    rc = launch(st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, stream, args, None)
+    if rc != 0:
+      raise CudaError(f"cuLaunchKernel: {drv.describe(rc)}")
   if _PROFILING:
     rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])
     rec[0] += 1; rec[2] += ck.flops; rec[3] += ck.nbytes

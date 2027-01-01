@@ -62,6 +62,14 @@ UC_FN unsigned short uc_f32_to_f16(float f) { unsigned short h; asm("cvt.rn.f16.
 #endif
 
 UC_FN void uc_atomic_add(float *p, float v) { atomicAdd(p, v); }
+// two adjacent floats added at once (sm_90's vector reduction; two atomics before)
+UC_FN void uc_red2(float *p, float a, float b) {
+#if !defined(UC_CUDA_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("red.global.add.v2.f32 [%0], {%1, %2};" :: "l"(p), "f"(a), "f"(b) : "memory");
+#else
+  atomicAdd(p, a); atomicAdd(p + 1, b);
+#endif
+}
 UC_FN void uc_atomic_add(int *p, int v) { atomicAdd(p, v); }
 UC_FN void uc_atomic_add(unsigned *p, unsigned v) { atomicAdd(p, v); }
 UC_FN void uc_atomic_add(long long *p, long long v) { atomicAdd((unsigned long long *)p, (unsigned long long)v); }
@@ -169,6 +177,10 @@ UC_FN void uc_load_b(unsigned *r, const unsigned short *s, int pitch, int lane) 
 // the same fragments from tiles stored [k][row] / [k][col]: lanes point at k rows, and .trans hands out columns
 UC_FN void uc_load_at(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix4t(r, s + ((lane & 7) + ((lane >> 4) << 3)) * pitch + (lane & 8)); }
 UC_FN void uc_load_bt(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix2t(r, s + ((lane & 7) + (lane & 8)) * pitch); }
+// two B fragments per instruction (ldmatrix.x4): r[0..1] for columns n..n+7, r[2..3] for n+8..n+15.  b4: tile [col][k],
+// the next 8 columns are the next 8 rows; bt4: tile [k][col], the next 8 columns are 8 halves to the right
+UC_FN void uc_load_b4(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix4(r, s + ((lane & 7) + ((lane >> 4) << 3)) * pitch + (lane & 8)); }
+UC_FN void uc_load_bt4(unsigned *r, const unsigned short *s, int pitch, int lane) { uc_ldmatrix4t(r, s + ((lane & 7) + (lane & 8)) * pitch + ((lane >> 4) << 3)); }
 """
 
 HOPPER_PREAMBLE = r"""
@@ -838,16 +850,16 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   pv = "" if lse else f"""\
     #pragma unroll
     for (int j = 0; j < {KT // 16}; j++) {{        // O += P V: two 16x8 C fragments of S are one 16x16 A fragment of P
-      unsigned a[{R}][4], b[2];
+      unsigned a[{R}][4], b[4];
       #pragma unroll
       for (int mt = 0; mt < {R}; mt++)
         #pragma unroll
         for (int r = 0; r < 4; r++) a[mt][r] = {to_half}x2(s[mt][2 * j + (r >> 1)][2 * (r & 1)], s[mt][2 * j + (r >> 1)][2 * (r & 1) + 1]);
       #pragma unroll
-      for (int i = 0; i < {E // 8}; i++) {{
-        uc_load_bt(b, SV[st] + j * 16 * {pe} + i * 8, {pe}, lane);
+      for (int i = 0; i < {E // 8}; i += 2) {{          // columns i*8 .. i*8+15: one ldmatrix.x4.trans
+        uc_load_bt4(b, SV[st] + j * 16 * {pe} + i * 8, {pe}, lane);
         #pragma unroll
-        for (int mt = 0; mt < {R}; mt++) uc_mma_{p.half}(Om[mt][i], a[mt], b);
+        for (int mt = 0; mt < {R}; mt++) {{ uc_mma_{p.half}(Om[mt][i], a[mt], b); uc_mma_{p.half}(Om[mt][i + 1], a[mt], b + 2); }}
       }}
     }}
 """
@@ -896,11 +908,11 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     #pragma unroll
     for (int d = 0; d < {D // 16}; d++) {{
       #pragma unroll
-      for (int j = 0; j < {KT // 8}; j++) {{
-        unsigned b[2];
-        uc_load_b(b, SK[st] + j * 8 * {pd} + d * 16, {pd}, lane);
+      for (int j = 0; j < {KT // 8}; j += 2) {{         // keys j*8 .. j*8+15: one ldmatrix.x4, two n8 blocks
+        unsigned b[4];
+        uc_load_b4(b, SK[st] + j * 8 * {pd} + d * 16, {pd}, lane);
         #pragma unroll
-        for (int mt = 0; mt < {R}; mt++) uc_mma_{p.half}(s[mt][j], qf[mt][d], b);
+        for (int mt = 0; mt < {R}; mt++) {{ uc_mma_{p.half}(s[mt][j], qf[mt][d], b); uc_mma_{p.half}(s[mt][j + 1], qf[mt][d], b + 2); }}
       }}
     }}
     #pragma unroll
@@ -1237,13 +1249,13 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     return f"""\
     #pragma unroll
     for (int j = 0; j < {KT // 16}; j++) {{
-      unsigned a[4], b[2];
+      unsigned a[4], b[4];
       #pragma unroll
       for (int r = 0; r < 4; r++) a[r] = {h}x2({src}[2 * j + (r >> 1)][2 * (r & 1)], {src}[2 * j + (r >> 1)][2 * (r & 1) + 1]);
       #pragma unroll
-      for (int i = 0; i < {n}; i++) {{
-        uc_load_bt(b, {tile} + j * 16 * {pitch} + i * 8, {pitch}, lane);
-        uc_mma_{p.half}({acc}[i], a, b);
+      for (int i = 0; i < {n}; i += 2) {{
+        uc_load_bt4(b, {tile} + j * 16 * {pitch} + i * 8, {pitch}, lane);
+        uc_mma_{p.half}({acc}[i], a, b); uc_mma_{p.half}({acc}[i + 1], a, b + 2);
       }}
     }}"""
   def rows_mma(acc, af, nk16, tile, pitch):        # acc[j] = A (registers) x tile^T, tile [col][k]
@@ -1253,10 +1265,10 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     #pragma unroll
     for (int d = 0; d < {nk16}; d++) {{
       #pragma unroll
-      for (int j = 0; j < {KT // 8}; j++) {{
-        unsigned b[2];
-        uc_load_b(b, {tile} + j * 8 * {pitch} + d * 16, {pitch}, lane);
-        uc_mma_{p.half}({acc}[j], {af}[d], b);
+      for (int j = 0; j < {KT // 8}; j += 2) {{
+        unsigned b[4];
+        uc_load_b4(b, {tile} + j * 8 * {pitch} + d * 16, {pitch}, lane);
+        uc_mma_{p.half}({acc}[j], {af}[d], b); uc_mma_{p.half}({acc}[j + 1], {af}[d], b + 2);
       }}
     }}"""
   if dq:
@@ -1280,6 +1292,54 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     accs = f"float acc1[{D // 8}][4], acc2[{E // 8}][4];"
     zero = f"for (int i = 0; i < {D // 8 * 4}; i++) acc1[i >> 2][i & 3] = 0.0f;\n  for (int i = 0; i < {E // 8 * 4}; i++) acc2[i >> 2][i & 3] = 0.0f;"
     upd = frag_mma("acc2", E // 8, "s", "SY[st]", pe) + "\n" + frag_mma("acc1", D // 8, "dp", "SX[st]", pd)
+    if p.dq_acc is not None:
+      dqa = em.buf[p.dq_acc.id]
+      nq, W = KT // 16, TQ // 16                  # query slices of a tile; warps
+      assert W % nq == 0 and D % (8 * (W // nq)) == 0, (TQ, KT, D)
+      dw = D // (W // nq)                         # D columns per warp
+      dc = min(dw, max(8, D // 2))                # columns per pass
+      dq_loads = (f"""for (int i = 0; i < {dc // 8}; i += 2) {{
+          unsigned b[4];
+          uc_load_bt4(b, SA + j * 16 * {pd} + c0 + i * 8, {pd}, lane);
+          uc_mma_{p.half}(dqp[i], a, b); uc_mma_{p.half}(dqp[i + 1], a, b + 2);
+        }}""" if dc % 16 == 0 else f"""for (int i = 0; i < {dc // 8}; i++) {{
+          unsigned b[2];
+          uc_load_bt(b, SA + j * 16 * {pd} + c0 + i * 8, {pd}, lane);
+          uc_mma_{p.half}(dqp[i], a, b);
+        }}""")
+      upd += f"""
+    // fused dq (FlashAttention-2): dS^T of this warp's 16 keys -> shared; after the barrier warp w takes the tile's
+    // queries 16 (w % {nq}) .. +16 and D columns [{dw} (w / {nq}), +{dw}), dq[q] += dS[q][keys] K[keys] with dS read
+    // transposed (ldmatrix.trans) and K from the own rows (SA), then adds its block into dq_acc (f32): one add per
+    // query row and key block, so more keys per block mean fewer atomics
+    #pragma unroll
+    for (int i = 0; i < {KT // 2}; i += 2) {{
+      const int key = warp * 16 + g + 8 * ((i >> 1) & 1), ql = (i >> 2) * 8 + 2 * t;
+      *(unsigned *)&SdS[key * {KT + 8} + ql] = {h}x2(dp[i >> 2][i & 3], dp[i >> 2][(i & 3) + 1]);
+    }}
+    __syncthreads();
+    #pragma unroll
+    for (int hc = 0; hc < {dw // dc}; hc++) {{           // at most D/2 columns at a time: fewer live accumulators
+      const int qs = (warp % {nq}) * 16, c0 = (warp / {nq}) * {dw} + hc * {dc};
+      float dqp[{dc // 8}][4];
+      #pragma unroll
+      for (int i = 0; i < {dc // 8 * 4}; i++) dqp[i >> 2][i & 3] = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < {TQ // 16}; j++) {{
+        unsigned a[4];
+        uc_load_at(a, SdS + j * 16 * {KT + 8} + qs, {KT + 8}, lane);
+        #pragma unroll
+        {dq_loads}
+      }}
+      #pragma unroll
+      for (int i = 0; i < {dc // 8}; i++) {{
+        #pragma unroll
+        for (int rr = 0; rr < 2; rr++) {{
+          const int q = s0 + qs + g + 8 * rr, d = c0 + i * 8 + 2 * t;
+          uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dqp[i][2 * rr], dqp[i][2 * rr + 1]);
+        }}
+      }}
+    }}"""
     epi = f"""  #pragma unroll
   for (int i = 0; i < {D // 8 * 4}; i++) {{
     const int r = (i >> 1) & 1, vs = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
@@ -1314,6 +1374,11 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   rows = "TQ"
   stat_decl = "" if dq else f"""
   float (*SL)[{KT}] = (float (*)[{KT}])&SY[2][0], (*SD)[{KT}] = SL + 2;"""
+  fuse = not dq and p.dq_acc is not None
+  pq = KT + 8
+  if fuse:                                       # the dS^T tile, for dq += dS K
+    stat_decl += f"""
+  unsigned short *SdS = (unsigned short *)(SL + 4);      // [TQ keys][KT queries + 8]"""
   return f"""\
   extern __shared__ __align__(16) unsigned char uc_smem_raw[];       // attention_bwd_smem() bytes
   unsigned short *SA = (unsigned short *)uc_smem_raw, *SB = SA + {TQ * pd};

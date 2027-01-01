@@ -93,10 +93,15 @@ class AttentionPlan:
   # q, k, v read straight from half buffers, buf[base(vg) + row_stride*row + col]: (param id, base, row_stride)
   # each, or None.  The renderer then streams K/V tiles with cp.async, two stages deep.
   direct: tuple | None = None
+  # dkv fused with dq (schedule._fused_attention_bwd): dq's buffer and expression store(vg, vt, vd); the program adds
+  # dS K into dq_acc (f32, zeroed first) with atomics, then a map stores dq from it.  dq_acc is set when mapping.
+  dq_out: tuple | None = None                 # (BufferAlloc, idx(vg, vt, vd), val(acc))
+  dq_acc: BufferAlloc | None = None
 
   @property
   def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
-    w = {"fwd": self.D + self.E, "fwdlse": self.D + self.E, "lse": self.D, "dq": 2 * self.D + self.E, "dkv": 2 * (self.D + self.E)}[self.mode]
+    w = {"fwd": self.D + self.E, "fwdlse": self.D + self.E, "lse": self.D, "dq": 2 * self.D + self.E,
+         "dkv": 2 * (self.D + self.E) + (self.D if self.dq_out else 0)}[self.mode]
     return 2 * self.G * self.T * self.S * w // (2 if self.causal else 1)
 
 
@@ -898,7 +903,7 @@ def attention_bwd_smem(p) -> int:
   """Dynamic shared memory of the pipelined backward: own rows (64 x (D+8), 64 x (E+8)), two stages of the streamed
   rows, and (dkv) two stages of the 64 queries' lse and delta."""
   return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + \
-    (16 * p.KT if p.mode == "dkv" else 0)
+    (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0)     # fused dq: dS^T tile
 ATTN_PIPE_KT = 64           # keys per tile: Q 64 x 72 + two stages of K and V 64 x 72 halves = 45 KB of shared
 
 
@@ -975,6 +980,25 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
   return Kernel(name, list(ctx.params), [], plan=p)
 
 
+def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
+  """The fused backward: zero dq_acc; the dkv kernel, which also adds dS K / sqrt(D) into dq_acc with atomics (each
+  query row gets one add per 64-key block); then dq = val(dq_acc) into dq's own buffer.  FlashAttention-2's shape:
+  S and dP are computed once per (key block, query tile), not once for dK/dV and again for dQ."""
+  dq_alloc, dq_idx, dq_val = p.dq_out
+  acc = BufferAlloc(-next(_tmp_ids), p.G * p.T * p.D, dtypes.f32, device=dq_alloc.device)
+  r = _range(p.G * p.T * p.D, ExecScope.SERIAL)
+  zero = _map(Kernel(f"{k.name}_dq0", [acc], []), _Nest((r,), acc, r, UOp.const(dtypes.f32, 0.0))).launches
+  kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc))
+  main = Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(p))
+  vg, vt, vd = (_range(n, ExecScope.SERIAL) for n in (p.G, p.T, p.D))
+  load = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (acc.id, acc.size)), _flat_index((vg, vt, vd), (p.G, p.T, p.D))))
+  val = _subst(dq_val, {p.acc: load})
+  idx = _subst(dq_idx, {p.vg: vg, p.vt: vt, p.vd: vd})
+  params = [acc] + [a for a in k.params if a.id == dq_alloc.id]
+  store = _map(Kernel(f"{k.name}_dq", params, []), _Nest((vg, vt, vd), dq_alloc, simplify(idx), val)).launches
+  return GpuProgram(zero + [main] + store, [acc], "attention dqkv")
+
+
 # ---------------------------------------------------------------------------
 # Choosing
 # ---------------------------------------------------------------------------
@@ -982,6 +1006,8 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
+    if p.dq_out is not None:
+      return _attention_dqkv(k, p)
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
     smem = 0 if p.direct is None else attention_bwd_smem(p) if p.mode in ("dq", "dkv") else attention_fwd_smem(p)
     return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // (16 * p.R) * 32, smem)], [], f"attention {p.mode}")

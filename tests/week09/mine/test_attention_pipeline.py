@@ -82,10 +82,13 @@ def test_pipeline_packed_qkv():
 
 
 @needs_cuda
-def test_backward_pipeline_is_chosen(monkeypatch):
-  """dq and dkv stream K/V (or Q/dO) tiles with cp.async and read the transposed products with ldmatrix.trans."""
+@pytest.mark.parametrize("fused", ["1", "0"])
+def test_backward_pipeline_is_chosen(monkeypatch, fused):
+  """dq and dkv stream K/V (or Q/dO) tiles with cp.async and read the transposed products with ldmatrix.trans.
+  Fused (the default), one dkv kernel also adds dS K into dq with atomics."""
   import uc.runtime.cuda as rt
   monkeypatch.setenv("UC_CACHE_DIR", "")
+  monkeypatch.setenv("UC_ATTN_FUSED_BWD", fused)
   q, k, v = (half(f32(2, 3, 256, 64), "CUDA") for _ in range(3))
   for t in (q, k, v):
     t.requires_grad = True
@@ -93,15 +96,18 @@ def test_backward_pipeline_is_chosen(monkeypatch):
   monkeypatch.setattr(rt, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
   q.scaled_dot_product_attention(k, v, is_causal=True).cast(dtypes.f32).sum().backward()
   bwd = [s for s in srcs if "uc_smem_raw" in s and "SX[st]" in s]
-  assert len(bwd) == 2 and all("uc_cp16(SX[" in s and "uc_load_bt(b, SX[st]" in s for s in bwd)
+  assert len(bwd) == (1 if fused == "1" else 2) and all("uc_cp16(SX[" in s and "uc_load_bt4(b, SX[st]" in s for s in bwd)
+  assert all(("uc_red2(b" in s) == (fused == "1") for s in bwd)     # the call (the helper is in every preamble)
 
 
 @needs_cuda
-def test_training_forward_writes_lse(monkeypatch):
+@pytest.mark.parametrize("fused", ["1", "0"])
+def test_training_forward_writes_lse(monkeypatch, fused):
   """With gradients, the forward kernel writes [O | logsumexp] (mode fwdlse) and no separate lse pass runs."""
   import uc.runtime.cuda as rt
   from uc.opt_gpu import AttentionPlan
   monkeypatch.setenv("UC_CACHE_DIR", "")
+  monkeypatch.setenv("UC_ATTN_FUSED_BWD", fused)
   q, k, v = (half(f32(1, 2, 128, 64), "CUDA") for _ in range(3))
   for t in (q, k, v):
     t.requires_grad = True
@@ -113,4 +119,4 @@ def test_training_forward_writes_lse(monkeypatch):
   monkeypatch.setattr(rt, "render_launch", spy)
   q.scaled_dot_product_attention(k, v, is_causal=True).cast(dtypes.f32).sum().backward()
   q.grad.numpy()
-  assert sorted(modes) == ["dkv", "dq", "fwdlse"]
+  assert sorted(modes) == (["dkv", "fwdlse"] if fused == "1" else ["dkv", "dq", "fwdlse"])

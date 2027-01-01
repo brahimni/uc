@@ -56,3 +56,23 @@ def test_attention_backward_kernel_count():
   loss.backward()
   # forward, lse, delta, dq, dkv, then the sums of the three gradients of the shared q: no T x T intermediates
   assert stats.kernels <= 10, stats.kernels
+
+
+@skip_if_shim
+@pytest.mark.parametrize("fused", ["1", "0"])
+def test_attention_backward_fused_dq(monkeypatch, fused):
+  """UC_ATTN_FUSED_BWD=1 (default): dq comes out of the dkv kernel (atomics into f32), not a kernel of its own."""
+  from uc.runtime import cuda
+  monkeypatch.setattr(cuda, "optimize_kernel_gpu", _record(cuda.optimize_kernel_gpu, kinds := []))
+  monkeypatch.setenv("UC_ATTN_FUSED_BWD", fused)
+  _run(2, 4, 4, 256, 64, True, seed=3)
+  assert ("attention dqkv" in kinds) == (fused == "1"), kinds
+  assert ("attention dq" in kinds) == (fused == "0"), kinds
+
+
+def _record(fn, kinds):
+  def wrapped(*a, **kw):
+    prog = fn(*a, **kw)
+    kinds.append(prog.kind)
+    return prog
+  return wrapped

@@ -255,6 +255,40 @@ def _column_sum_with_store(ki: int, s: UOp, m: UOp, buf_allocs: dict, mat_nodes:
   return ScheduleItem(s, k, out_alloc, inp, [(m, m_alloc)])
 
 
+def _attention_bwd_pairs(mat_order: list[UOp]) -> dict[UOp, UOp]:
+  """dq node -> the dkv node with the same inputs (the two halves of one attention's backward), when both are
+  materialized and the heads are not grouped (grouped dK/dV are summed over a group afterwards)."""
+  dkv = {(m.src, m.arg[0]): m for m in mat_order if m.op is Ops.ATTENTION and len(m.arg) > 1 and m.arg[1] == "dkv"}
+  out = {}
+  for m in mat_order:
+    if m.op is Ops.ATTENTION and len(m.arg) > 1 and m.arg[1] == "dq" and (m.src, m.arg[0]) in dkv:
+      if shape_of(m.src[0])[1] == shape_of(m.src[1])[1]:
+        out[m] = dkv[(m.src, m.arg[0])]
+  return out
+
+
+def _fused_attention_bwd(ki: int, dq: UOp, dkv: UOp, buf_allocs: dict, mat_nodes: set[UOp], nodes: set[UOp]) -> ScheduleItem | None:
+  """One program for both halves of an attention backward (opt_gpu._attention_dqkv): the dkv kernel, which also
+  accumulates dq.  It runs at dq's place in the order; dkv has the same inputs, so they are ready there too, and
+  its users all come later.  None (build them apart) unless the kernel reads q, k, v, dO straight from buffers."""
+  from uc.opt_gpu import build_attention_kernel
+  dq_alloc, dkv_alloc = buf_allocs[dq], buf_allocs[dkv]
+  others = (mat_nodes - {dq, dkv}) | {n for n in nodes if n.op is Ops.TENSOR}
+  k = build_attention_kernel(f"s2_attn_{ki}", dkv, dkv_alloc, buf_allocs, others)
+  p = k.plan
+  if p.direct is None:
+    return None
+  B, H, T, D = shape_of(dq.src[0])
+  idx = _flat_index((p.vg, p.vt, p.vd), (B * H, T, D))
+  scaled = UOp(Ops.MUL, dtypes.f32, (p.acc, UOp.const(dtypes.f32, D ** -0.5)))
+  val = scaled if dq.dtype == dtypes.f32 else UOp(Ops.CAST, dq.dtype, (scaled,))
+  bt = int(os.environ.get("UC_ATTN_BWD_TQ", "128"))          # keys per block: dq gets one atomic add per key block
+  tq = bt if shape_of(dkv)[2] % bt == 0 and bt % p.KT == 0 else p.TQ
+  k = replace(k, params=k.params + [dq_alloc], plan=replace(p, dq_out=(dq_alloc, idx, val), TQ=tq))
+  inp = [a for a in k.params if a.id not in (dq_alloc.id, dkv_alloc.id)]
+  return ScheduleItem(dq, k, dq_alloc, inp, [(dkv, dkv_alloc)])
+
+
 ROW_FUSE_MAX = 4096   # a reduction with no parallel rows may be recomputed by at most this many threads
 
 
@@ -638,6 +672,7 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
            if gpu and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_COLSUM_STORE", "1") != "0" else {})
   partner = {**pairs, **{m: s for s, m in pairs.items()}}
   done: set[UOp] = set()
+  attn_pairs = _attention_bwd_pairs(mat_order) if gpu and os.environ.get("UC_ATTN_FUSED_BWD", "1") != "0" else {}
 
   # Build kernels for each non-empty materialized node
   schedule: list[ScheduleItem] = []
@@ -653,6 +688,12 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       continue
     out_alloc = buf_allocs[m]
     other_mats = (mat_nodes - {m}) | {n for n in nodes if n.op is Ops.TENSOR}
+    if m in attn_pairs:                    # dq and [dK | dV] of one attention: one fused kernel writes both
+      item = _fused_attention_bwd(ki, m, attn_pairs[m], buf_allocs, mat_nodes, nodes)
+      if item is not None:
+        done.add(attn_pairs[m])
+        schedule.append(item)
+        continue
     if m.op is Ops.SCATTER_ADD:
       k = build_scatter_add_kernel(f"s2_sa_{ki}", m, out_alloc, buf_allocs, other_mats)
     elif m.op is Ops.ATTENTION:

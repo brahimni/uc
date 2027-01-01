@@ -852,6 +852,9 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
                             lambda: [StoreStmt(a, flat_out, v) for a, v in zip(allocs, vals)], extra_params=allocs)
           done.update(group[1:])
           ids = {a.id for a in allocs}
+          # members are inlined into each other: the kernel never reads a buffer it writes (that would race)
+          assert not any(u.op is Ops.LOAD and u.src[0].op is Ops.PARAM and u.src[0].arg[0] in ids
+                         for u in {x for v in vals for x in v.toposort()}), f"map group {ki} reads its own output"
           schedule.append(ScheduleItem(m, k, out_alloc, [p for p in k.params if p.id not in ids],
                                        [(g, a) for g, a in zip(group[1:], allocs[1:])]))
           continue

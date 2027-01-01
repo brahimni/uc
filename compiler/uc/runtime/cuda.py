@@ -541,12 +541,23 @@ def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
     _exec_kernel(ck, bufs)
 
 
+class _Overlay(dict):
+  __slots__ = ("base",)
+
+  def __init__(self, top: dict, base: dict):
+    super().__init__(top)
+    self.base = base
+
+  def __missing__(self, k):
+    return self.base[k]
+
+
 def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   stats.kernels += 1
   stats.flops += ck.flops
   stats.bytes += ck.nbytes
-  if ck.temps:
-    bufs = {**bufs, **{i: CudaArray(ck.dev, ck.dev.malloc(n * np.dtype(dt).itemsize), n, dt) for i, n, dt in ck.temps}}
+  if ck.temps:                 # the kernel's scratch over the caller's map (which may resolve entries lazily)
+    bufs = _Overlay({i: CudaArray(ck.dev, ck.dev.malloc(n * np.dtype(dt).itemsize), n, dt) for i, n, dt in ck.temps}, bufs)
   drv = ck.dev.activate()
   if _PROFILING and _PROFILE_SYNC:
     ck.dev.wait()

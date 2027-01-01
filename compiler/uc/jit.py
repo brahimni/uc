@@ -45,6 +45,34 @@ class _ReplayPlan:
   const_bufs: dict[int, object]            # captured constant/weight arrays by alloc_id
   owners: dict[int, list]                  # alloc_id -> weakrefs to the Tensors that held it at capture
   out_template: object                         # structure describing reconstructed return value
+  out_specs: dict | None = None                # alloc_id -> (backend, size, dtype, device) of every step's outputs
+
+
+class _ReplayBufs(dict):
+  """One replay's buffers, resolved as the kernels first ask for them (dict.__missing__): a weight from the Tensor
+  that holds it now (else the captured constant), an output freshly allocated -- a new array per replay, so callers
+  holding several outputs never alias.  The first kernel is launched after a lookup or two rather than after the
+  whole map is built: on the GPU, building it (~150 gradient buffers a GPT-2 micro-step) left the GPU idle at the
+  start of every training step."""
+  __slots__ = ("plan",)
+
+  def __missing__(self, aid):                     # the eager map's precedence: outputs, then owners, then constants
+    plan = self.plan
+    spec = plan.out_specs.get(aid)
+    if spec is not None:
+      be, sz, st_dt, device = spec
+      v = self[aid] = be.alloc(sz, st_dt, device)
+      return v
+    for r in plan.owners.get(aid, ()):
+      t = r()
+      if t is None:
+        continue
+      if t._buf is None:
+        t.realize()
+      v = self[aid] = t._buf.data
+      return v
+    v = self[aid] = plan.const_bufs[aid]          # KeyError: not a buffer of this plan
+    return v
 
 
 def _extract_tensors(obj, out: list[Tensor]) -> None:
@@ -139,25 +167,13 @@ def jit(fn):
       for t in inputs:
         if t._buf is None:
           t.realize()
-      buf_map = dict(plan.const_bufs)
-      for aid, refs in plan.owners.items():
-        for r in refs:
-          t = r()
-          if t is None:
-            continue
-          if t._buf is None:
-            t.realize()
-          buf_map[aid] = t._buf.data
-          break
+      buf_map = _ReplayBufs()
+      buf_map.plan = plan
       for aid, slot in plan.input_bindings:
         buf_map[aid] = inputs[slot]._buf.data
       for step in plan.steps:
         be = backend_for(step.device)
-        for aid, view in step.intermediate_views:
-          buf_map[aid] = view
-        for aid, sz, st_dt in step.output_specs:
-          # Fresh array per replay so callers holding multiple outputs never alias
-          buf_map[aid] = be.alloc(sz, st_dt, step.device)
+        buf_map.update(step.intermediate_views)
         for ck in step.compiled_kernels:
           be.exec_kernel(ck, buf_map)
       return _materialize_output(plan.out_template, buf_map, inputs)
@@ -221,8 +237,9 @@ def jit(fn):
         if type(o) is Tensor and o._buf is not None and o._buf.alloc.id in const_bufs:
           owners.setdefault(o._buf.alloc.id, []).append(weakref.ref(o))
     out_tpl = _build_out_template(raw_out, input_id_to_slot, produced_ids)
+    out_specs = {aid: (backend_for(s.device), sz, st_dt, s.device) for s in steps for aid, sz, st_dt in s.output_specs}
     cache[key] = _ReplayPlan(steps=steps, input_bindings=input_bindings, const_bufs=const_bufs, owners=owners,
-                             out_template=out_tpl)
+                             out_template=out_tpl, out_specs=out_specs)
     return raw_out
 
   wrapped.clear_cache = cache.clear  # type: ignore[attr-defined]

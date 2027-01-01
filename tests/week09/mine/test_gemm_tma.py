@@ -100,6 +100,37 @@ def test_staged_epilogue_moves_16_bytes(monkeypatch):
   assert "uc_a[ul]" not in src
 
 
+def _acc_t(dev):
+  """A weight gradient as training accumulates it: g (stored contiguous along the GEMM's m) + (A @ B)^T in f32."""
+  A, B, a, b = operands(256, 128, 384, True, False, dev)
+  g0 = ints(384, 256)
+  return Tensor(g0, device=dev) + (A @ B).cast(dtypes.f32).transpose(0, 1), g0 + bf16(a @ b).T
+
+
+def test_staged_epilogue_m_fast_moves_16_bytes(monkeypatch):
+  """The same when the output is contiguous along m (every weight gradient in GPT-2 training): staging transposed,
+  [c][r] pitch 68, a thread finishes 4 consecutive rows with one 16-byte load and one 16-byte store."""
+  import uc.renderer_cuda as rc
+  (l,) = _launches(monkeypatch, lambda: _acc_t("CPU")[0])
+  assert l.kernel.plan.m_fast
+  src = render_launch(l)
+  assert "uc_a[ul]" in src and "stg[c * 68 + r]" in src and src.count("*(uint4 *)&") >= 2
+  monkeypatch.setattr(rc, "GEMM_EPI_VEC_M", False)
+  src = render_launch(_launches(monkeypatch, lambda: _acc_t("CPU")[0])[0])
+  assert "uc_a[ul]" not in src and "stg[r * 65 + c]" in src
+
+
+@needs_cuda
+@needs_sm90
+@pytest.mark.parametrize("force", [None, "128,64,1", "128,128,2", "128,256,1", "192,128,3", "192,192,1"])
+def test_staged_epilogue_m_fast_exact(monkeypatch, force):
+  """Exact for every tile shape and split count (split-K's final pass is a map; S = 1 takes the staged epilogue)."""
+  if force:
+    monkeypatch.setenv("UC_GEMM_FORCE", force)
+  out, want = _acc_t("CUDA")
+  np.testing.assert_array_equal(out.numpy(), want)
+
+
 @pytest.mark.parametrize("a_kfast,b_kfast", LAYOUTS)
 def test_cluster_pairs_share_an_operand(monkeypatch, a_kfast, b_kfast):
   """A long k-loop (K >= 2048) over many tiles: pairs of blocks (a cluster of 2) share the larger tile's operand, each

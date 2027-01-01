@@ -761,21 +761,25 @@ GEMM_EPI_UNROLL = int(os.environ.get("UC_GEMM_EPI_UNROLL", "16"))
 
 
 GEMM_EPI_VEC = os.environ.get("UC_GEMM_EPI_VEC", "1") != "0"
+GEMM_EPI_VEC_M = os.environ.get("UC_GEMM_EPI_VEC_M", "1") != "0"     # also outputs contiguous along m (weight grads)
 
 
 def _staged_vec_store(em: _Emitter, p: GemmPlan, params, ind: str) -> str | None:
-  """The staged epilogue's store for 4 consecutive columns at once: vn = 4 vq + lane, the lane loop rendered by
+  """The staged epilogue's store for 4 consecutive elements of the output's fast axis at once: vn = 4 vq + lane, or
+  vm = 4 vq + lane when the output is contiguous along m (weight gradients), the lane loop rendered by
   _Emitter.simd, so the output and every load at rest + lane (an accumulated gradient's old value) move 16 bytes
   per instruction.  The accumulator of lane ul is uc_a[ul].  None unless the output index is rest + lane.
+  m-fast, H100 training: qkv dW (M 2304, N 768, K 16384) 100.9 -> 95.6 us, attn proj 39.3 -> 38.3.
 
   H100, an accumulated f32 weight gradient: lm_head's dW (M 50304, N 768, K 16384) 1871 -> 1678 us (cuBLAS with
   beta = 1: 1722; a bf16 output, nothing loaded: 1588), qkv's (M 2304) 106 -> 96 us (cuBLAS 96)."""
   from uc.opt_gpu import _add, _mul, _range, _subst
-  if not GEMM_EPI_VEC or p.m_fast or p.N % 4:
+  ax, n_ax = (p.vm, p.M) if p.m_fast else (p.vn, p.N)       # m_fast: 4 consecutive rows (the output's fast axis)
+  if not GEMM_EPI_VEC or n_ax % 4 or (p.m_fast and not GEMM_EPI_VEC_M):
     return None
-  vq, vl = _range(p.N // 4, ExecScope.SERIAL), _range(4, ExecScope.SIMD)
-  vn = _add(_mul(vq, 4), vl)
-  idx, val = _subst(p.idx, {p.vn: vn}), _subst(p.val, {p.vn: vn})
+  vq, vl = _range(n_ax // 4, ExecScope.SERIAL), _range(4, ExecScope.SIMD)
+  v4 = _add(_mul(vq, 4), vl)
+  idx, val = _subst(p.idx, {ax: v4}), _subst(p.val, {ax: v4})
   if vec_rest(idx, vl, 4) is None:
     return None
   em.bind(vq=vq, ul=vl)
@@ -789,6 +793,27 @@ def _staged_vec_store(em: _Emitter, p: GemmPlan, params, ind: str) -> str | None
 
 def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> str:
   mo = "0" if p.pingpong else "(wg - 1) * 64"
+  if p.m_fast and (vec := _staged_vec_store(em, p, params, "        ")) is not None:
+    # staging transposed, [c][r] with pitch 68 floats: the fragment writes hit banks 8t + g (conflict-free), and
+    # 16 threads a column read 4 consecutive rows each as one float4 -- the rows the output holds contiguously
+    return f"""    #pragma unroll
+    for (int cc = 0; cc < {p.NT // 64}; cc++) {{
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int j = 0; j < 32; j += 2) {{
+        const int i = cc * 32 + j, r = warp * 16 + g + 8 * ((j >> 1) & 1), c = (j >> 2) * 8 + 2 * t;
+        stg[c * 68 + r] = d[i]; stg[(c + 1) * 68 + r] = d[i + 1];
+      }}
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int e = 0; e < 8; e++) {{
+        const int r = (tid & 15) * 4, c = (tid >> 4) + 8 * e;
+        const float4 a4 = *(const float4 *)&stg[c * 68 + r];
+        const float uc_a[4] = {{a4.x, a4.y, a4.z, a4.w}};
+        const int vq = (m0 + {mo} + r) >> 2, vn = n0 + cc * 64 + c;
+{vec}
+      }}
+    }}"""
   if not p.m_fast and (vec := _staged_vec_store(em, p, params, "        ")) is not None:
     # 16 threads a row, 4 columns each (pitch 72 floats: the float4 reads are 16-byte aligned, a quarter warp a row)
     return f"""    #pragma unroll

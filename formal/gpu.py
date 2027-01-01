@@ -582,16 +582,123 @@ def part_e() -> None:
       print(f"  {'PROVED' if ok else 'FAILED':8s} {name}", flush=True)
 
 
-def run(parts: str = "ABCDEF") -> list[tuple[str, str, str]]:
+# ---------------------------------------------------------------------------------------------------------------
+# G. staged output rows (AttentionPlan.rows_out: the ws forward's [O | L], the mma backward's [dK | dV])
+# ---------------------------------------------------------------------------------------------------------------
+G_SOURCE = [
+  # opt_gpu.build_attention_kernel: the output layouts the stores would use
+  "idx = _flat_index((vg, vt, ve), (B * H, T, E + 1))\n    idx2 = simplify(_add(_mul(_add(_mul(vg, T), vt), E + 1), _c(E)))",
+  "row = _add(_mul(_add(_mul(vg, S), vs), D + E), _c(D))\n    idx, idx2 = simplify(_add(_mul(_add(_mul(vg, S), vs), D + E), vd)), simplify(_add(row, ve))",
+  # renderer_cuda._attention_ws_rows: a warpgroup's 64 rows, then one bulk copy to row t0 + 64 (wg - 1)
+  "const int lr = (warp & 3) * 16 + g;",
+  "stg[(lr + 8 * r) * {W} + c] = O[i >> 2][i & 3] / l[r];",
+  "stg[lr * {W} + {E}] = (m[0] + log2f(l[0])) * {ln2};",
+  "stg[(lr + 8) * {W} + {E}] = (m[1] + log2f(l[1])) * {ln2};",
+  "({c0}ll + {cg}ll * vg + (long long)(t0 + 64 * (wg - 1)) * {W})",
+  # renderer_cuda._dkv_rows_epilogue: the block's TQ rows, then one bulk copy to row k0
+  "const int lr = warp * 16 + g;                // the thread's first row in the block",
+  "stg[(lr + 8 * r) * {W} + c] = {cv(f\"acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)}\")};",
+  "stg[(lr + 8 * r) * {W} + {D} + c] = {cv(\"acc2[i >> 2][i & 3]\")};",
+  "({c0}ll + {cg}ll * vg + (long long)k0 * {W})",
+  "const int r = (i >> 1) & 1, c = (i >> 2) * 8 + 2 * t + (i & 1);",
+]
+
+
+def part_g() -> None:
+  """When _attention_rows_out accepts a plan, its staged epilogue writes every element the per-element stores
+  would, to the same address, exactly once.  G1 (Z3, every index): the store index is the affine c0 + cg vg +
+  W row + col it returns, for the layouts build_attention_kernel makes.  G2 (exhaustive): the threads' staging
+  writes cover the block's TQ x W cells once each, so the one bulk copy of the staging puts cell (row, col) at
+  dst + row W + col = the store index of (vg, block row0 + row, col).  G3: 16-byte alignment of the copies."""
+  print("G. staged output rows")
+  src = (ROOT / "compiler/uc/renderer_cuda.py").read_text() + (ROOT / "compiler/uc/opt_gpu.py").read_text()
+  missing = [x for x in G_SOURCE if x not in src]
+  RESULTS.append(("G0  the planner and renderer still use the layouts and writes G is stated for",
+                  "FAILED" if missing else "PROVED", str(missing)[:300]))
+  print(f"  {'FAILED' if missing else 'PROVED':8s} G0  the planner and renderer still use the layouts and writes G is stated for {missing if missing else ''}")
+  from types import SimpleNamespace as NS
+  from uc import dtypes
+  from uc.uop import UOp, Ops
+  from uc.ir import BufferAlloc, ExecScope
+  from uc.symbolic import simplify
+  from uc.rangeify import _flat_index
+  from uc.opt_gpu import _attention_rows_out, _add, _mul, _c
+  from semantics import Sem, bv
+  rng = lambda n, i: UOp(Ops.RANGE, dtypes.i32, (), (n, 7000 + i, ExecScope.SERIAL))
+  for mode, G_, T, out_dt in [("fwdlse", 192, 1024, dtypes.f32), ("fwdlse", 6, 256, dtypes.f32), ("fwdlse", 1, 128, dtypes.f32),
+                              ("dkv", 192, 1024, dtypes.bf16), ("dkv", 8, 256, dtypes.bf16), ("dkv", 6, 128, dtypes.f32)]:
+    D = E = 64
+    S = T
+    vg, vt, vs, vd, ve = rng(G_, 0), rng(T, 1), rng(S, 2), rng(D, 3), rng(E, 4)
+    B, H = 1, G_
+    if mode == "fwdlse":                  # build_attention_kernel's layouts (pinned in G0)
+      idx = _flat_index((vg, vt, ve), (B * H, T, E + 1))
+      idx2 = simplify(_add(_mul(_add(_mul(vg, T), vt), E + 1), _c(E)))
+      W, row, c1, c2v, off = E + 1, vt, ve, None, E
+    else:
+      row_ = _add(_mul(_add(_mul(vg, S), vs), D + E), _c(D))
+      idx, idx2 = simplify(_add(_mul(_add(_mul(vg, S), vs), D + E), vd)), simplify(_add(row_, ve))
+      W, row, c1, c2v, off = D + E, vs, vd, ve, D
+    acc = UOp(Ops.ACC, dtypes.f32, (), 0)
+    val = acc if out_dt == dtypes.f32 else UOp(Ops.CAST, out_dt, (acc,))
+    alloc = BufferAlloc(id=1, size=G_ * T * W, dtype=out_dt, device="CUDA:0")
+    p = NS(mode=mode, alloc=alloc, val=val, acc=acc, idx=idx, idx2=idx2, vg=vg, vt=vt, vs=vs, vd=vd, ve=ve, D=D, E=E)
+    ro = _attention_rows_out(p)
+    name = f"G1  {mode} G{G_} T{T} {out_dt}: store index = c0 + cg vg + {W} row + col"
+    if ro is None:
+      RESULTS.append((name, "FAILED", "rows_out rejected the layout"))
+      print(f"  FAILED   {name}: rows_out rejected the layout")
+      continue
+    c0, cg = ro
+    sem = Sem()
+    i1, d1 = sem.term(idx)
+    i2, d2 = sem.term(idx2)
+    zg, zr, z1 = sem.leaf(vg), sem.leaf(row), sem.leaf(c1)
+    lin = bv(c0) + bv(cg) * zg + bv(W) * zr
+    claim = z3.And(d1, d2, i1 == lin + z1, i2 == lin + bv(off) + (sem.leaf(c2v) if c2v is not None else bv(0)))
+    check(f"{name} (c0={c0}, cg={cg})", claim, sem.assumptions)
+    if G_ > 1 and T == 1024:              # the check has teeth: a head stride off by 16 bytes is caught
+      satisfiable(f"G1n {mode}: with cg + {16 // out_dt.itemsize} some element lands elsewhere (sanity)",
+                  sem.assumptions + [d1, i1 != lin + bv(16 // out_dt.itemsize) * zg + z1])
+    # G2: staging coverage by the threads (exhaustive).  fwdlse: one warpgroup, 64 rows (both warpgroups alike);
+    # dkv: TQ = 64 or 128 rows, TQ / 16 warps.  Thread (warp, g, t), register i -> (lr + 8 r, c) [+ D for dV]
+    for TQ in ((64,) if mode == "fwdlse" else (64, 128)):
+      cells = {}
+      for warp in range(TQ // 16):
+        for lane in range(32):
+          g, t = lane >> 2, lane & 3
+          lr = (warp & 3) * 16 + g if mode == "fwdlse" else warp * 16 + g
+          for i in range(E // 2):
+            r, c = (i >> 1) & 1, (i >> 2) * 8 + 2 * t + (i & 1)
+            cells.setdefault((lr + 8 * r, c), []).append((warp, lane, i))
+            if mode == "dkv":
+              cells.setdefault((lr + 8 * r, D + c), []).append((warp, lane, i))
+          if mode == "fwdlse" and t == 0:
+            for rr in (lr, lr + 8):
+              cells.setdefault((rr, E), []).append((warp, lane, "L"))
+      full = set(cells) == {(a, b) for a in range(TQ) for b in range(W)}
+      once = all(len(v) == 1 for v in cells.values())
+      nm = f"G2  {mode} T{T} TQ{TQ}: the staging writes cover {TQ} x {W} cells, each once"
+      RESULTS.append((nm, "PROVED" if full and once else "FAILED", ""))
+      print(f"  {'PROVED' if full and once else 'FAILED':8s} {nm}", flush=True)
+      # G3: the copies' bytes and addresses are 16-byte multiples: base (alloc aligned), c0, cg, row0 W, size
+      es = out_dt.itemsize
+      ok = all(x * es % 16 == 0 for x in (c0, cg, TQ * W)) and (T % TQ == 0)
+      nm = f"G3  {mode} T{T} TQ{TQ}: copy size and every block's destination are 16-byte aligned"
+      RESULTS.append((nm, "PROVED" if ok else "FAILED", ""))
+      print(f"  {'PROVED' if ok else 'FAILED':8s} {nm}", flush=True)
+
+
+def run(parts: str = "ABCDEFG") -> list[tuple[str, str, str]]:
   RESULTS.clear()
   for p in parts:
-    {"A": part_a, "B": part_b, "C": part_c, "D": part_d, "E": part_e, "F": part_f}[p]()
+    {"A": part_a, "B": part_b, "C": part_c, "D": part_d, "E": part_e, "F": part_f, "G": part_g}[p]()
   return RESULTS
 
 
 if __name__ == "__main__":
   t0 = time.time()
-  res = run(sys.argv[1] if len(sys.argv) > 1 else "ABCDEF")
+  res = run(sys.argv[1] if len(sys.argv) > 1 else "ABCDEFG")
   bad = [r for r in res if r[1] != "PROVED"]
   print(f"\n{len(res) - len(bad)}/{len(res)} proved in {time.time() - t0:.0f}s" + ("" if not bad else f"; NOT proved: {[b[0] for b in bad]}"))
   sys.exit(1 if bad else 0)

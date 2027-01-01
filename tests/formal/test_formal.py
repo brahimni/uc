@@ -64,3 +64,10 @@ def test_gpu_backend_row_stats_and_f32_attention():
   res = gpu.run("F")
   bad = [r for r in res if r[1] != "PROVED"]
   assert not bad, bad
+
+
+def test_gpu_backend_staged_output_rows():
+  import gpu
+  res = gpu.run("G")
+  bad = [r for r in res if r[1] != "PROVED"]
+  assert not bad, bad

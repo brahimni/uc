@@ -152,9 +152,12 @@ class _KernelCtx:
 
 def _onehot_pick(u: UOp, inner: tuple, red_ranges: tuple, red_dims: list, axes: tuple, ctx, mat_set) -> UOp | None:
   """sum over r of where(r == e, x(r), 0), e not depending on r, is where(0 <= e < D, x(e), 0): one read instead of
-  a pass over the axis.  Cross-entropy's one-hot pick of the target logit (whose gradient stays elementwise, where a
+  a pass over the axis (and sum of -where(..) its negation).  Cross-entropy's one-hot pick of the target logit (whose gradient stays elementwise, where a
   gather's would be a scatter)."""
   w = u.src[0]
+  neg = w.op is Ops.NEG and w.src[0].op is Ops.WHERE      # sum of -where(..): log_softmax's backward, sum of the gradient
+  if neg:
+    w = w.src[0]
   if u.arg[0] != "add" or len(axes) != 1 or w.op is not Ops.WHERE:
     return None
   r, D = red_ranges[0], red_dims[0]
@@ -171,7 +174,8 @@ def _onehot_pick(u: UOp, inner: tuple, red_ranges: tuple, red_dims: list, axes: 
   x = _lower_expr(w.src[1], at, ctx, mat_set)
   inside = UOp(Ops.AND, dtypes.bool, (UOp(Ops.CMPLT, dtypes.bool, (e, _c_i32(D))),
                                       UOp(Ops.NOT, dtypes.bool, (UOp(Ops.CMPLT, dtypes.bool, (e, _c_i32(0))),))))
-  return UOp(Ops.WHERE, u.dtype, (simplify(inside), x if x.dtype == u.dtype else UOp(Ops.CAST, u.dtype, (x,)), UOp.const(u.dtype, 0)))
+  out = UOp(Ops.WHERE, u.dtype, (simplify(inside), x if x.dtype == u.dtype else UOp(Ops.CAST, u.dtype, (x,)), UOp.const(u.dtype, 0)))
+  return UOp(Ops.NEG, u.dtype, (out,)) if neg else out
 
 
 def _lower_expr(u: UOp, idxs: tuple[UOp, ...], ctx: _KernelCtx, mat_set: set[UOp]) -> UOp:

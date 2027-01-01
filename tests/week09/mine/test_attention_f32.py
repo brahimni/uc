@@ -79,3 +79,10 @@ def test_attention_f32_wide_heads_fall_back():
   q = Tensor(rng.standard_normal((1, 1, 64, 80)).astype(np.float32), device="CUDA")
   o = q.scaled_dot_product_attention(q, q, is_causal=True)
   assert not any(n.op.name == "ATTENTION" for n in o._uop.toposort())
+
+
+@pytest.mark.parametrize("fused", ["1", "0"])
+def test_attention_f32_backward_fused_and_apart(fused, monkeypatch):
+  # "1": dq accumulated with atomics inside the dk/dv kernel (FlashAttention-2); "0": a separate dq kernel
+  monkeypatch.setenv("UC_ATTN_FUSED_BWD", fused)
+  _run(2, 2, 2, 160, 64, True, seed=3)

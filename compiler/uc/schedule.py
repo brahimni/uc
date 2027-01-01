@@ -270,20 +270,22 @@ def _attention_bwd_pairs(mat_order: list[UOp]) -> dict[UOp, UOp]:
 def _fused_attention_bwd(ki: int, dq: UOp, dkv: UOp, buf_allocs: dict, mat_nodes: set[UOp], nodes: set[UOp]) -> ScheduleItem | None:
   """One program for both halves of an attention backward (opt_gpu._attention_dqkv): the dkv kernel, which also
   accumulates dq.  It runs at dq's place in the order; dkv has the same inputs, so they are ready there too, and
-  its users all come later.  None (build them apart) unless the kernel reads q, k, v, dO straight from buffers."""
+  its users all come later.  None (build them apart) unless the kernel reads q, k, v, dO straight from buffers, or is
+  the f32 kernel."""
   from uc.opt_gpu import build_attention_kernel
   dq_alloc, dkv_alloc = buf_allocs[dq], buf_allocs[dkv]
   others = (mat_nodes - {dq, dkv}) | {n for n in nodes if n.op is Ops.TENSOR}
   k = build_attention_kernel(f"s2_attn_{ki}", dkv, dkv_alloc, buf_allocs, others)
   p = k.plan
-  if p.direct is None:
+  f32 = p.half == dtypes.f32                 # the f32 kernel (renderer_cuda._attention_f32) stages its own tiles
+  if p.direct is None and not f32:
     return None
   B, H, T, D = shape_of(dq.src[0])
   idx = _flat_index((p.vg, p.vt, p.vd), (B * H, T, D))
   scaled = UOp(Ops.MUL, dtypes.f32, (p.acc, UOp.const(dtypes.f32, D ** -0.5)))
   val = scaled if dq.dtype == dtypes.f32 else UOp(Ops.CAST, dq.dtype, (scaled,))
   bt = int(os.environ.get("UC_ATTN_BWD_TQ", "128"))          # keys per block: dq gets one atomic add per key block
-  tq = bt if shape_of(dkv)[2] % bt == 0 and bt % p.KT == 0 else p.TQ
+  tq = 64 if f32 else bt if shape_of(dkv)[2] % bt == 0 and bt % p.KT == 0 else p.TQ
   k = replace(k, params=k.params + [dq_alloc], plan=replace(p, dq_out=(dq_alloc, idx, val), TQ=tq))
   inp = [a for a in k.params if a.id not in (dq_alloc.id, dkv_alloc.id)]
   return ScheduleItem(dq, k, dq_alloc, inp, [(dkv, dkv_alloc)])

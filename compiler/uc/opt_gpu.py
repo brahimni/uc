@@ -1029,7 +1029,8 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
   r = _range(p.G * p.T * p.D, ExecScope.SERIAL)
   zero = _map(Kernel(f"{k.name}_dq0", [acc], []), _Nest((r,), acc, r, UOp.const(dtypes.f32, 0.0))).launches
   kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc))
-  main = Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(p))
+  main = (Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p)) if p.half == dtypes.f32 else
+          Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(p)))
   vg, vt, vd = (_range(n, ExecScope.SERIAL) for n in (p.G, p.T, p.D))
   load = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (acc.id, acc.size)), _flat_index((vg, vt, vd), (p.G, p.T, p.D))))
   val = _subst(dq_val, {p.acc: load})

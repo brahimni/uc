@@ -1140,7 +1140,25 @@ def _attention_f32(em: _Emitter, p: AttentionPlan, params) -> str:
       }}
     }}
 """
-  # dkv: one block per 64 keys; query tiles stream from the diagonal down
+  # dkv: one block per 64 keys; query tiles stream from the diagonal down.  Fused with dq (p.dq_acc, FlashAttention-2):
+  # dS, already in registers, goes to shared memory as [key][query], and dQ += dS K is added into dq_acc (f32) with
+  # atomics -- one add per element per 64-key block -- instead of a second kernel recomputing S and dP.
+  dq_fused = "" if p.dq_acc is None else f"""
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
+      #pragma unroll
+      for (int c = 0; c < 4; c++) SP[(ty * 4 + r) * 68 + tx + 16 * c] = dp[r][c];
+    __syncthreads();
+    {zero("dQ", cd)}
+{outer("dQ", "SP", "SKt[(tx + 16 * c) * 68 + k]", cd)}
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {{
+      const int vt = q0 + ty * 4 + r;
+      if (vt < {T})
+        #pragma unroll
+        for (int c = 0; c < {cd}; c++) atomicAdd(&{em.buf[p.dq_acc.id]}[(vg * {T} + vt) * {D} + tx + 16 * c], dQ[r][c]);
+    }}"""
   order = (f"const int vg = blockIdx.x / {gs}, s0 = blockIdx.x % {gs} * 64;")
   qstart = "s0 / 64 * 64" if p.causal else "0"
   return head + f"""  float *SKt = (float *)uc_smem_raw, *SVt = SKt + {D * 68}, *SQt = SVt + {E * 68}, *SdOt = SQt + {D * 65};
@@ -1178,7 +1196,7 @@ def _attention_f32(em: _Emitter, p: AttentionPlan, params) -> str:
     #pragma unroll
     for (int c = 0; c < 4; c++) {put4("SP", "dp")}
     __syncthreads();
-{outer("dK", "SP", "SQt[(tx + 16 * c) * 65 + k]", cd)}
+{outer("dK", "SP", "SQt[(tx + 16 * c) * 65 + k]", cd)}{dq_fused}
   }}
   #pragma unroll
   for (int r = 0; r < 4; r++) {{

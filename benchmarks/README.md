@@ -20,7 +20,7 @@ Throughput at step 20 (steady state); all runs on the same GPU, one after anothe
 
 | run | tok/s | MFU | val loss @ 30 |
 |---|---|---|---|
-| uc f32 (f32 GEMMs as bf16x6 on tensor cores) | 30k | 2.6% | 7.8110 |
+| uc f32 (f32 GEMMs as bf16x6 on tensor cores) | 32k | 2.7% | 7.8110 |
 | PyTorch eager f32 (TF32 off) | 53k | 4.6% | 7.8113 |
 | **uc bf16** (`BF16=1`) | **318k** | **27.5%** | 7.8160 |
 | uc bf16, bit-reproducible (`BF16=1 UC_DETERMINISTIC=1`) | 317k | 27.4% | 7.8144 |
@@ -37,8 +37,8 @@ Where uc's bf16 GPU time goes (`UC_PROFILE=1`, job 331283):
 
 Per-kernel profiling adds event overhead, so use the profile for proportions and tok/s as the verdict.
 
-f32 GEMMs alone (`runs/f32_bench.py`): 60-82 TF/s at GPT-2's shapes, against cuBLAS SGEMM's 47-50. They are
-1.2-1.7x faster, with f32-class error (see `_gemm_f32_split` in `opt_gpu.py`). The f32 gap to PyTorch is
+f32 GEMMs alone (`runs/f32_bench.py`): 67-86 TF/s at GPT-2's shapes, against cuBLAS SGEMM's 48-50. They are
+1.3-1.8x faster, with f32-class error (see `_gemm_f32_split` in `opt_gpu.py`). The f32 gap to PyTorch is
 elsewhere: attention in f32 still runs as SIMT GEMMs plus separate softmax kernels.
 
 ## Running a fair comparison

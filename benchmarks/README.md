@@ -16,19 +16,27 @@ Targets for week 11 (scale `TOTAL_TOKENS`, `HBM_GBPS`, `PEAK_TFLOPS` to your GPU
 
 ## Results (H100 80GB, GPT-2 124M, B=16 x 1024, accum 2, 30 steps; CSVs in `results/`)
 
-Throughput at step 20 (steady state); all runs on the same GPU, one after another (`runs/final3.sh`).
+Mean tok/s over steps 5-29.
 
 | run | tok/s | MFU | val loss @ 30 |
 |---|---|---|---|
 | uc f32 (f32 GEMMs as bf16x6 on tensor cores) | 32k | 2.7% | 7.8110 |
 | PyTorch eager f32 (TF32 off) | 53k | 4.6% | 7.8113 |
-| **uc bf16** (`BF16=1`) | **318k** | **27.5%** | 7.8160 |
-| uc bf16, bit-reproducible (`BF16=1 UC_DETERMINISTIC=1`) | 317k | 27.4% | 7.8144 |
+| uc bf16 (`BF16=1`), 5 runs | 320k (sd 0.4k) | 27.6% | 7.8046-7.8161 |
 | PyTorch eager bf16 | 223k | 19.3% | 7.8162 |
-| PyTorch `torch.compile` bf16 | 313k | 27.1% | 7.8017 |
+| `torch.compile` of the forward only, default mode | 314k | 27.1% | 7.8017 |
+| **`torch.compile` of the whole loss, `max-autotune-no-cudagraphs`**, 5 runs | **411k** (sd 0.9k) | **35.5%** | 7.8133-7.8162 |
 
-uc's bf16 losses track PyTorch eager's (val@30 7.8160 against 7.8162); `torch.compile` fuses its arithmetic
-differently and lands at 7.8017. uc's f32 losses match PyTorch f32 to 1e-4 at every evaluation.
+**uc is 22% behind a well-configured `torch.compile`** (`benchmarks/compare.sh`, job 331361). That script
+picks the strongest of four compile configurations, then alternates 5 rounds of uc and that configuration on one
+GPU; uc was behind in every round (-21.9% to -22.4%).
+
+An earlier version of this table compared uc with `torch.compile` of the model's forward alone, which leaves the
+50k-wide cross-entropy eager. uc's 318k beat that baseline's 313k, but the comparison was unfair to PyTorch.
+Compiling the loss too gives 404k, and `max-autotune` 413k. The CUDA-graphs mode (`max-autotune`) failed on this
+script (parameters reused across graph replays) and was not measured, so PyTorch may go higher still.
+
+uc's bf16 losses track PyTorch's to about 1e-3. uc's f32 losses match PyTorch f32 to 1e-4 at every evaluation.
 
 Where uc's bf16 GPU time goes (`UC_PROFILE=1`, job 331283):
 - tensor-core GEMMs: 39%, averaging 555 TFLOP/s;

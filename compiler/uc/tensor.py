@@ -984,6 +984,32 @@ class Tensor:
     if self._placement is not None or labels._placement is not None:
       from uc.multi import multi_cross_entropy
       return multi_cross_entropy(self, labels)
+    # Keep the projection in bf16. Read one target per row and reuse the
+    # online max/sum pair directly in the projection gradient.
+    if (os.environ.get("UC_VOCAB_CE", "1") == "1" and CUSTOM_VJP and self.dtype == dtypes.f32
+        and self.ndim == 2 and self.shape[1] >= 4096 and labels.shape == (self.shape[0],)
+        and 0 < self.numel() < 2**31 and labels._placement is None and self._device.startswith("CUDA")):
+      n, width = self.shape
+      with Tensor.no_grad():
+        target = labels.cast(dtypes.i32)
+        safe = target.maximum(0).minimum(width - 1)
+        valid = safe == target
+        pos = Tensor.iota((n,), 0, device=self._device) * width + safe
+        selected = self.reshape(-1).gather(pos)
+        maximum = self.max(axis=1, keepdim=True)
+        numer = (self - maximum).exp()
+        denom = numer.sum(axis=1, keepdim=True)
+        loss = valid.where(denom.log().reshape(n) - (selected - maximum.reshape(n)), 0.0).mean()
+      out = Tensor._from_uop(loss._uop, (self, labels), self._device)
+      if out.requires_grad:
+        def backward(g):
+          with Tensor.no_grad():
+            scale = Tensor._from_uop(g, (), self._device) / n
+            hit = Tensor.iota((1, width), 1, device=self._device) == target.reshape(n, 1)
+            coeff = valid.reshape(n, 1).where(scale / denom, 0.0)
+            return ((numer * coeff - hit.where(scale, 0.0))._uop, None)
+        out._vjp = backward
+      return out
     # logits: (N, C), labels: (N,).  The target's log-probability is picked with a one-hot select, not a gather:
     # its gradient is then elementwise and fuses into the softmax backward, where a gather's is a scatter-add into a
     # zeroed (N, C) buffer (3.3 GB for GPT-2's logits, twice that as UC_DETERMINISTIC's int64 accumulator).

@@ -87,3 +87,30 @@ def test_not_fused_for_odd_rows(monkeypatch):
   want -= np.log(np.exp(want).sum(-1, keepdims=True))
   np.testing.assert_allclose(got, want, rtol=0, atol=1e-5)
   assert "row_stats" not in kinds
+
+
+@needs_cuda
+@pytest.mark.parametrize("width", [4096, 50304])
+@pytest.mark.parametrize("fuse", [False, True])
+def test_vocab_projection_loss(monkeypatch, width, fuse):
+  """The head's two GEMM gradients include the upstream loss scaling."""
+  monkeypatch.setenv("UC_CACHE_DIR", "")
+  monkeypatch.setenv("UC_VOCAB_CE", "1")
+  monkeypatch.setenv("UC_VOCAB_FUSE", str(int(fuse)))
+  kinds = _kinds(monkeypatch)
+  gen = np.random.default_rng(3)
+  x = _bf16(gen.normal(size=(64, 256)).astype(np.float32))
+  w = _bf16(gen.normal(size=(width, 256)).astype(np.float32) * .1)
+  labels = gen.integers(0, width, 64, dtype=np.int32)
+  labels[:2] = [0, width - 1]
+  a, b = [Tensor(v, device="CUDA").cast(dtypes.bf16).realize() for v in (x,w)]
+  a.requires_grad = b.requires_grad = True
+  logits = (a @ b.transpose()).cast(dtypes.f32)
+  loss = logits.cross_entropy(Tensor(labels, device="CUDA")) / 2
+  loss.backward()
+  assert ("row_stats+grad" in kinds) == fuse
+  expected, grad = _ce(logits.numpy(), labels)
+  np.testing.assert_allclose(loss.item(), expected / 2, rtol=2e-5)
+  grad = _bf16(grad / 2)
+  for got, want in [(a.grad, grad @ w), (b.grad, grad.T @ x)]:
+    np.testing.assert_allclose(got.cast(dtypes.f32).numpy(), want, rtol=.015, atol=.002*np.abs(want).max())

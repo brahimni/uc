@@ -429,6 +429,43 @@ def _row_stats_item(ki: int, m: UOp, s_: UOp, c: float, buf_allocs: dict, mat_no
   return ScheduleItem(m, k, m_alloc, [x_alloc], [(s_, s_alloc)])
 
 
+def _pair_vocab_grad(schedule: list[ScheduleItem]) -> None:
+  """Keep half logits in registers across the row reduction and its gradient.
+
+  Move a pointwise consumer up only if every other input is already available.
+  The original map expression is reused, including upstream scaling and casts.
+  """
+  from uc.opt_gpu import RowStatsPlan, _nest
+  produced = {a.id: i for i, item in enumerate(schedule) for a in item.outs()}
+  remove = set()
+  for i, stats in enumerate(schedule):
+    p = stats.kernel.plan
+    if not isinstance(p, RowStatsPlan) or not 4096 <= p.C <= 65536: continue
+    for j in range(i+1, min(i+9, len(schedule))):
+      item = schedule[j]
+      if (item.extra or item.kernel.plan or item.kernel.side or item.kernel.row_side
+          or item.out_alloc.size != p.R*p.C or item.out_alloc.dtype != dtypes.bf16): continue
+      ids = {a.id for a in item.input_allocs}
+      if not {p.x, p.m, p.s} <= ids or any(produced.get(a, -1) > i for a in ids): continue
+      n = _nest(item.kernel)
+      shape = tuple(r.arg[0] for r in n.outs)
+      if (not shape or shape[-1] != p.C or math.prod(shape) != p.R*p.C or n.cond is not None
+          or n.scatter or n.more or n.idx is not _flat_index(n.outs, shape)): continue
+      row = _flat_index(n.outs[:-1], shape[:-1])
+      loads = [u for u in n.val.toposort() if u.op is Ops.LOAD]
+      if any(u.op is Ops.ACC for u in n.val.toposort()): continue
+      if any(len(u.src) != 2 or u.src[0].op is not Ops.PARAM or
+             u.src[1] is not (n.idx if u.src[0].arg[0] == p.x else row) for u in loads): continue
+      extra = [a for a in item.input_allocs if a.id not in (p.x, p.m, p.s)]
+      stats.input_allocs.extend(extra)
+      stats.extra.append((item.node, item.out_alloc))
+      stats.kernel = replace(stats.kernel, params=stats.kernel.params + extra + [item.out_alloc],
+                             plan=replace(p, gradient=n))
+      remove.add(j)
+      break
+  schedule[:] = [item for i, item in enumerate(schedule) if i not in remove]
+
+
 ROW_FUSE_MAX = 4096   # a reduction with no parallel rows may be recomputed by at most this many threads
 
 
@@ -1044,7 +1081,10 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
   pairs = {s: m for s, m in pairs.items() if not {s, m} & (set(row_hosts) | set(row_host_of))}
   partner = {**pairs, **{m: s for s, m in pairs.items()}}
   done: set[UOp] = set()
-  attn_pairs = _attention_bwd_pairs(mat_order) if gpu and os.environ.get("UC_ATTN_FUSED_BWD", "1") != "0" else {}
+  # Fused dQ uses unordered floating-point reductions across key blocks. The
+  # separate dQ kernel owns a query tile and visits keys in a fixed order.
+  fused_bwd = os.environ.get("UC_ATTN_FUSED_BWD", "1") != "0" and os.environ.get("UC_DETERMINISTIC") != "1"
+  attn_pairs = _attention_bwd_pairs(mat_order) if gpu and fused_bwd else {}
   stats_pairs = _row_stats_pairs(mat_order) if gpu and os.environ.get("UC_ROW_STATS", "1") != "0" else {}
 
   # Build kernels for each non-empty materialized node
@@ -1118,6 +1158,9 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       )
     inp_allocs = [p for p in k.params if p.id != out_alloc.id]
     schedule.append(ScheduleItem(m, k, out_alloc, inp_allocs))
+
+  if gpu and os.getenv("UC_VOCAB_FUSE") == "1":
+    _pair_vocab_grad(schedule)
 
   # Stage 2 Memory Planner: pool offsets for intermediates + Stage 2 verifier
   offsets, lifespans, arena_size = _plan_arena(schedule, intermediate_ids)

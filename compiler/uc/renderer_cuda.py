@@ -2217,9 +2217,11 @@ def _dkv_rows_epilogue(em: _Emitter, p: AttentionPlan, pd: int, pe: int, KT: int
   es, ty = dt.itemsize, ("float" if dt == dtypes.f32 else "unsigned short")
   cv = (lambda x: x) if dt == dtypes.f32 else (lambda x: f"{_FROM_F32[dt]}({x})")   # the stores' own cast
   assert TQ * W * es <= 2 * (TQ * pd + TQ * pe + 2 * KT * pd + 2 * KT * pe) and (TQ * W * es) % 16 == 0
+  sync = 'asm volatile("bar.sync 0, 256;" ::: "memory");' if p.ws else "__syncthreads();"
   return f"""  {{
     {ty} *stg = ({ty} *)uc_smem_raw;   // [TQ keys][D + E] over the loop's tiles (all reads done)
-    __syncthreads();
+    {sync}
+    {"const int warp = threadIdx.x >> 5;" if p.ws else ""}
     const int lr = warp * 16 + g;                // the thread's first row in the block
     #pragma unroll
     for (int i = 0; i < {D // 8 * 4}; i++) {{
@@ -2233,11 +2235,11 @@ def _dkv_rows_epilogue(em: _Emitter, p: AttentionPlan, pd: int, pe: int, KT: int
     }}
     {ty} *dst = ({ty} *){em.buf[p.alloc.id]} + ({c0}ll + {cg}ll * vg + (long long)k0 * {W});
 #ifdef UC_CUDA_EMU
-    __syncthreads();
+    {sync}
     for (int i = threadIdx.x; i < {TQ * W}; i += blockDim.x) dst[i] = stg[i];
 #else
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // generic-proxy writes -> the bulk copy's reads
-    __syncthreads();
+    {sync}
     if (threadIdx.x == 0) {{
       asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" :: "l"(dst), "r"((unsigned)__cvta_generic_to_shared(stg)), "r"({TQ * W * es}) : "memory");
       asm volatile("cp.async.bulk.commit_group;" ::: "memory");
@@ -2769,7 +2771,7 @@ def _attention_wgmma_dkv2(em: _Emitter, p: AttentionPlan, params) -> str:
   bases = "\n".join(em.emit(expr_stmts([qb, kb, vb, ob], params), "  ", set(), True))
   ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
   copy = lambda off, src, rs, row0, rows: f"""\
-    {_chunks(rows * 8, 256)}
+    {_chunks(rows * 8, 128, "loader") if p.ws and rows == 64 else _chunks(rows * 8, 256)}
       const int r = c >> 3, q = c & 7;
       uc_cp16(smem + {off} + r * 128 + ((q ^ (r & 7)) << 4), {src} + {rs}ll * ({row0} + r) + q * 8);
     }}"""
@@ -2812,7 +2814,65 @@ def _attention_wgmma_dkv2(em: _Emitter, p: AttentionPlan, params) -> str:
     const float acc = acc2[i >> 2][i & 3];
 {_store_at(em, p, params, p.idx2, "    ")}
   }}"""
-  nxt = "(st + 1) % NST" if NST > 2 else "(st ^ 1)"
+  # The two consumers keep K/V resident. A dedicated producer streams Q,
+  # dO and statistics. Each ring slot has a full and an empty barrier.
+  # Producers may run ahead by NST slots, never overwrite a live tile.
+  producer = ""
+  if p.ws:
+    if p.rows_out:
+      epi = _dkv_rows_epilogue(em, p, D, E, KT)
+    stream = copies("slot", "tile * 64")
+    stats = stat("SL[slot][loader]", "SD[slot][loader]", "tile * 64 + loader").replace("threadIdx.x", "loader")
+    producer = f"""
+  if (wg == 2) {{
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 64;");
+    const int loader = threadIdx.x - 256;
+    for (int tile = kt0; tile < nkt; ++tile) {{
+      const int slot = (tile - kt0) % NST;
+      if (tile >= kt0 + NST) asm volatile("bar.sync %0, 384;" :: "r"(10 + slot) : "memory");
+{stream}
+      uc_cp_commit();
+{stats}
+      uc_cp_wait<0>();
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      asm volatile("bar.arrive %0, 384;" :: "r"(4 + slot) : "memory");
+    }}
+    return;
+  }}
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 224;");
+"""
+    prefetch = """
+  uc_cp_commit();
+  uc_cp_wait<0>();
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  asm volatile("bar.sync 0, 256;" ::: "memory");
+"""
+    ready = '    asm volatile("bar.sync %0, 384;" :: "r"(4 + st) : "memory");'
+    release = """
+    asm volatile("bar.sync 0, 256;" ::: "memory");
+    if (kt + NST < nkt) asm volatile("bar.arrive %0, 384;" :: "r"(10 + st) : "memory");"""
+  else:
+    prefetch = f"""
+  #pragma unroll
+  for (int i = 0; i < NST - 1; i++) {{            // the first NST - 1 tiles; a group each (empty past the end)
+    if (kt0 + i < nkt) {{
+{copies("i", "(kt0 + i) * 64")}{stat("SL[i][threadIdx.x]", "SD[i][threadIdx.x]", "(kt0 + i) * 64 + threadIdx.x")}
+    }}
+    uc_cp_commit();
+  }}
+"""
+    ready = f"""
+    float nl = 0.0f, nd = 0.0f;                  // tile `ahead`'s lse and delta: stored after this tile's math
+    if (ahead < nkt) {{
+{copies("sa_", "ahead * 64")}{stat("nl", "nd", "ahead * 64 + threadIdx.x")}
+    }}
+    uc_cp_commit();                              // empty past the end: the wait below always leaves NST - 1 pending
+    uc_cp_wait<NST - 1>();
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // cp.async writes -> wgmma's (async proxy) reads
+    __syncthreads();
+"""
+    release = """    if (ahead < nkt && threadIdx.x < 64) { SL[sa_][threadIdx.x] = nl; SD[sa_][threadIdx.x] = nd; }
+    __syncthreads();                             // stage st, the dS^T tile and the dq buffer of tile kt - 1 are free"""
   return f"""\
   extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_wgmma_bwd_smem() bytes (+1024 to align)
   unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
@@ -2824,31 +2884,19 @@ def _attention_wgmma_dkv2(em: _Emitter, p: AttentionPlan, params) -> str:
   const int kw = k0 + 64 * wg, row0 = kw + warp * 16 + g;     // this warpgroup's keys; this thread's: row0, row0 + 8
 {bases}
   const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}, *gv = {ptr(vid, vb)}, *go = {ptr(oid, ob)};
+  const int kt0 = {"k0 / 64" if p.causal else "0"}, nkt = {p.T // 64};
+{producer}
   float acc1[8][4], acc2[8][4];                  // dK, dV of this warpgroup's 64 keys
   #pragma unroll
   for (int i = 0; i < 32; i++) {{ acc1[i >> 2][i & 3] = 0.0f; acc2[i >> 2][i & 3] = 0.0f; }}
 {copy(OK_, "gk", krs, "k0", 128)}
 {copy(OV, "gv", vrs, "k0", 128)}
-  const int kt0 = {"k0 / 64" if p.causal else "0"}, nkt = {p.T // 64};
-  #pragma unroll
-  for (int i = 0; i < NST - 1; i++) {{            // the first NST - 1 tiles; a group each (empty past the end)
-    if (kt0 + i < nkt) {{
-{copies("i", "(kt0 + i) * 64")}{stat("SL[i][threadIdx.x]", "SD[i][threadIdx.x]", "(kt0 + i) * 64 + threadIdx.x")}
-    }}
-    uc_cp_commit();
-  }}
+{prefetch}
   const uc_u64 dk_a = uc_wdesc(sb + {OK_} + wg * 8192, 16, 1024), dv_a = uc_wdesc(sb + {OV} + wg * 8192, 16, 1024);  // K-major
   const uc_u64 dk_b = uc_wdesc(sb + {OK_} + wg * 8192, 8192, 1024), ds_a = uc_wdesc(sb + {OS} + wg * 8192, 8192, 1024); // MN-major
   for (int kt = kt0; kt < nkt; kt++) {{
     const int st = (kt - kt0) % NST, s0 = kt * 64, ahead = kt + NST - 1, sa_ = (st + NST - 1) % NST;
-    float nl = 0.0f, nd = 0.0f;                  // tile `ahead`'s lse and delta: stored after this tile's math
-    if (ahead < nkt) {{
-{copies("sa_", "ahead * 64")}{stat("nl", "nd", "ahead * 64 + threadIdx.x")}
-    }}
-    uc_cp_commit();                              // empty past the end: the wait below always leaves NST - 1 pending
-    uc_cp_wait<NST - 1>();
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // cp.async writes -> wgmma's (async proxy) reads
-    __syncthreads();
+{ready}
     float s[8][4], dp[8][4];                     // S^T then P^T; dP^T then dS^T (rows: keys, columns: queries)
     {{
       const uc_u64 dq_b = uc_wdesc(sb + {OQ} + st * 8192, 16, 1024), do_b = uc_wdesc(sb + {OO} + st * 8192, 16, 1024);
@@ -2941,8 +2989,7 @@ def _attention_wgmma_dkv2(em: _Emitter, p: AttentionPlan, params) -> str:
 #ifndef UC_CUDA_EMU
     if (wg == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");   // the buffer of tile
 #endif                                                                                          // kt - 1 is free
-    if (ahead < nkt && threadIdx.x < 64) {{ SL[sa_][threadIdx.x] = nl; SD[sa_][threadIdx.x] = nd; }}
-    __syncthreads();                             // stage st, the dS^T tile and the dq buffer of tile kt - 1 are free
+{release}
   }}
 #ifndef UC_CUDA_EMU
   if (wg == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");    // dq_acc complete before exit
@@ -3014,21 +3061,69 @@ def _attention_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
   return src.replace("{half}", str(p.half))
 
 
-def _chunks(n: int, block: int) -> str:
+def _chunks(n: int, block: int, thread: str = "threadIdx.x") -> str:
   """The header of a loop over chunks c < n shared out among `block` threads.  When block divides n: that many
   passes, fully unrolled, c = threadIdx.x + pass * block -- the compiler then knows the trip count and folds each
   pass's address into constant offsets (the strided loop cost ~17 instructions per 16-byte copy)."""
   if n % block == 0:
-    return f"#pragma unroll\n    for (int it = 0; it < {n // block}; it++) {{ const int c = threadIdx.x + it * {block};"
-  return f"for (int c = threadIdx.x; c < {n}; c += {block}) {{"
+    return f"#pragma unroll\n    for (int it = 0; it < {n // block}; it++) {{ const int c = {thread} + it * {block};"
+  return f"for (int c = {thread}; c < {n}; c += {block}) {{"
 
 
-def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
+def _vocab_epilogue(em, p, params, threads):
+  """Apply the original projection-gradient expression to cached logits."""
+  n = p.gradient
+  stride = 1
+  em.names[n.outs[-1]] = "(i + j)"
+  for r in reversed(n.outs[:-1]):
+    em.names[r] = f"((int(blockIdx.x) / {stride}) % {r.arg[0]})"
+    stride *= r.arg[0]
+  loaded = set()
+  for u in n.val.toposort():
+    if u.op is Ops.LOAD:
+      bid = u.src[0].arg[0]
+      names = {p.x: "h[j]", p.m: "uc_sm[0]", p.s: "uc_ss[0]"}
+      em.names[u] = names.get(bid, f"{em.buf[bid]}[blockIdx.x]")
+      loaded.add(u)
+  body = em.emit(expr_stmts([n.val], params), "        ", loaded, True)
+  return f"""
+  __syncthreads();
+  unsigned short *grad = {em.buf[n.alloc.id]} + (long long)blockIdx.x * {p.C};
+  #pragma unroll
+  for (int tile = 0; tile < packs; ++tile) {{
+    const int i = (tile * {threads} + threadIdx.x) * 8;
+    if (i < {p.C}) {{
+      const unsigned short *h = (const unsigned short *)&cached[tile];
+      uint4 result;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {{
+{chr(10).join(body)}
+        ((unsigned short *)&result)[j] = {em.ref(n.val)};
+      }}
+      *(uint4 *)(grad + i) = result;
+    }}
+  }}
+"""
+
+
+def _softmax_stats(em: _Emitter, p: RowStatsPlan, params) -> str:
   """RowStatsPlan: (max, sum of exp2((x - max) c)) of one row per block, one pass.  A pair (m, s) merges with
   (m', s') as (M, s exp2((m - M) c) + s' exp2((m' - M) c)), M = max(m, m'); a side with no elements yet (m = -inf,
   s = 0) contributes 0 -- guarded, since -inf - -inf is NaN.  Each thread folds 8 elements at a time: their own max,
   then one rescale of its running sum."""
-  nw, c = ROW_STATS_BLOCK // 32, _const(dtypes.f32, p.c)
+  threads = em.block
+  header = f"for (int i = threadIdx.x * 8; i < {p.C}; i += {threads * 8}) {{"
+  cache = save = publish = epilogue = ""
+  if p.gradient is not None:
+    cache = f"constexpr int packs = {-(-p.C // (threads * 8))}; uint4 cached[packs];"
+    header = f"""#pragma unroll
+  for (int tile = 0; tile < packs; ++tile) {{
+    const int i = (tile * {threads} + threadIdx.x) * 8;
+    if (i >= {p.C}) continue;"""
+    save = "cached[tile] = u;"
+    publish = "uc_sm[0] = m; uc_ss[0] = s;"
+    epilogue = _vocab_epilogue(em, p, params, threads)
+  nw, c = threads // 32, _const(dtypes.f32, p.c)
   to_f32 = f"uc_{p.half}_to_f32"
   merge = lambda m, s, mo, so: f"""{{ const float M_ = fmaxf({m}, {mo});
       {s} = ({m} == -INFINITY ? 0.0f : {s} * exp2f(({m} - M_) * {c})) + ({mo} == -INFINITY ? 0.0f : {so} * exp2f(({mo} - M_) * {c}));
@@ -3036,8 +3131,9 @@ def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
   return f"""  const unsigned short *x = {em.buf[p.x]} + (long long)blockIdx.x * {p.C};
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   float m = -INFINITY, s = 0.0f;
-  for (int i = threadIdx.x * 8; i < {p.C}; i += {ROW_STATS_BLOCK * 8}) {{
-    uint4 u = *(const uint4 *)(x + i);
+  {cache}
+  {header}
+    uint4 u = *(const uint4 *)(x + i); {save}
     const unsigned short *h = (const unsigned short *)&u;
     float v[8], mx = -INFINITY;
     #pragma unroll
@@ -3066,8 +3162,9 @@ def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
       const float mo = __shfl_xor_sync(0xffffffffu, m, o), so = __shfl_xor_sync(0xffffffffu, s, o);
       {merge("m", "s", "mo", "so")}
     }}
-    if (lane == 0) {{ {em.buf[p.m]}[blockIdx.x] = m; {em.buf[p.s]}[blockIdx.x] = s; }}
+    if (lane == 0) {{ {em.buf[p.m]}[blockIdx.x] = m; {em.buf[p.s]}[blockIdx.x] = s; {publish} }}
   }}
+{epilogue}
 """
 
 
@@ -3091,7 +3188,7 @@ def render_launch(launch: Launch) -> str:
   elif isinstance(k.plan, AttentionPlan):
     body, tc = _attention(em, k.plan, k.params), k.plan.half != dtypes.f32
   elif isinstance(k.plan, RowStatsPlan):
-    body, tc = _softmax_stats(em, k.plan), False
+    body, tc = _softmax_stats(em, k.plan, k.params), False
   else:
     body, tc = "\n".join(em.emit(k.body, "  ", set(), False)) + "\n", False
   args = ", ".join([f"{_ctype(a.dtype)} *__restrict__ {em.buf[a.id]}" for a in k.params] +

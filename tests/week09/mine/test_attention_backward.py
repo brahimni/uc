@@ -232,3 +232,38 @@ def test_dkv_rows_matches_stores(monkeypatch, causal, B, H, T, keys):
   np.testing.assert_array_equal(got[2], ref[2], err_msg="dv")
   err = np.abs(got[0] - ref[0]).max() / (np.abs(ref[0]).max() + 1e-6)
   assert err < 1e-2, f"dq: max difference {err:.3g} of max |grad|"
+
+
+@skip_if_shim
+@pytest.mark.skipif(not _sm90(), reason="Hopper fused backward")
+def test_deterministic_attention(monkeypatch):
+  from uc.runtime import cuda
+  monkeypatch.setenv("UC_DETERMINISTIC", "1")
+  monkeypatch.setenv("UC_ATTN_FUSED_BWD", "1")
+  srcs, orig = [], cuda.render_launch
+  monkeypatch.setattr(cuda, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
+  args = _dq_bulk_inputs(1, 12, 1024, 1337)
+  ref = _uc_grads(*args, True)
+  for _ in range(3):
+    for a, b in zip(ref, _uc_grads(*args, True)):
+      assert np.isfinite(a).all() and a.tobytes() == b.tobytes()
+  assert not any("cp.reduce.async.bulk" in s for s in srcs)
+
+
+@skip_if_shim
+@pytest.mark.skipif(not _sm90(), reason="Hopper warp-specialized backward")
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("length", [128, 256, 1024])
+def test_ws_backward(monkeypatch, length, causal):
+  from uc.runtime import cuda
+  args = _dq_bulk_inputs(1, 4, length, 31)
+  monkeypatch.setenv("UC_CACHE_DIR", "")
+  monkeypatch.setenv("UC_ATTN_WS_BWD", "0")
+  ref = _uc_grads(*args, causal)
+  monkeypatch.setenv("UC_ATTN_WS_BWD", "1")
+  srcs, orig = [], cuda.render_launch
+  monkeypatch.setattr(cuda, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
+  got = _uc_grads(*args, causal)
+  assert any("bar.arrive %0, 384" in s for s in srcs)
+  for a, b in zip(got, ref):
+    assert np.max(np.abs(a-b)) <= .01 * np.max(np.abs(b)) + 1e-6

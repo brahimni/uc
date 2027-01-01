@@ -84,6 +84,7 @@ class RowStatsPlan:
   s: int
   c: float                     # log2(e) for exp
   half: str                    # "bf16" | "f16"
+  gradient: _Nest | None = None
 
   @property
   def flops(self) -> int:
@@ -1165,12 +1166,17 @@ ATTN_WGMMA_BWD = os.environ.get("UC_ATTN_WGMMA_BWD", "0") == "1"    # off: slowe
 def attention_wgmma_bwd_plan(p: "AttentionPlan", arch: int) -> "AttentionPlan | None":
   """The wgmma fused backward (renderer_cuda._attention_wgmma_dkv) for a fused dkv plan, or None: sm_90, q/k/v/dO
   straight from half buffers, D = E = 64, 64-row tiles."""
-  if not (ATTN_WGMMA and ATTN_WGMMA_BWD and arch >= 90 and p.direct is not None and p.mode == "dkv"
+  # Default only on the measured training shape. Explicit tuning still
+  # requires two complete 64-key groups and the bulk dQ path.
+  measured = (p.G == 192 and p.T == p.S == 1024 and p.half == dtypes.bf16
+              and p.causal and p.rows_out is not None and arch == 90)
+  ws = os.environ.get("UC_ATTN_WS_BWD", str(int(measured))) == "1" and p.dq_bulk and p.S % 128 == 0
+  if not (ATTN_WGMMA and (ATTN_WGMMA_BWD or ws) and arch >= 90 and p.direct is not None and p.mode == "dkv"
           and p.dq_out is not None and p.half in HALVES and p.D == 64 and p.E == 64 and p.T % 64 == 0 and p.S % 64 == 0):
     return None
   # 128 keys a block, two warpgroups (renderer_cuda._attention_wgmma_dkv2): needs the bulk dq reduce
-  keys = 128 if ATTN_WGMMA_BWD2 and p.dq_bulk and p.S % 128 == 0 else 64
-  return replace(p, wgmma=True, TQ=keys, KT=64, R=1)
+  keys = 128 if (ws or ATTN_WGMMA_BWD2) and p.dq_bulk and p.S % 128 == 0 else 64
+  return replace(p, wgmma=True, ws=ws, stages=int(os.getenv("UC_ATTN_WS_BWD_STAGES", "3")) if ws else 0, TQ=keys, KT=64, R=1)
 
 
 ATTN_WGMMA_BWD2 = os.environ.get("UC_ATTN_WGMMA_BWD2", "0") == "1"    # off: 492 us vs 455 (one warpgroup) on the H100
@@ -1180,7 +1186,8 @@ ATTN_WGMMA_BWD_STAGES = int(os.environ.get("UC_ATTN_WGMMA_BWD_STAGES", "2"))    
 def attention_wgmma_bwd2_layout(p) -> tuple:
   """(stages, byte offsets of K, V, Q[NST], dO[NST], dS^T, lse/delta, the two dq buffers, the end) of
   renderer_cuda._attention_wgmma_dkv2's shared memory, from a 1024-aligned base."""
-  nst = ATTN_WGMMA_BWD_STAGES
+  nst = p.stages if p.ws else ATTN_WGMMA_BWD_STAGES
+  if not 2 <= nst <= 6: raise ValueError("backward stages must be in [2, 6]")
   ok, ov, oq = 0, 16384, 32768
   oo = oq + nst * 8192
   os_ = oo + nst * 8192
@@ -1294,7 +1301,7 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan, arch: int = 80) -> GpuProgram:
   rows = _attention_rows_out(p) if ATTN_BWD_ROWS and arch >= 90 and p.half != dtypes.f32 else None   # bulk copy: sm_90
   kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc, dq_bulk=bulk, rows_out=rows))
   if (wp := attention_wgmma_bwd_plan(kd.plan, arch)) is not None:
-    main = Launch(replace(kd, plan=wp), p.G * (p.S // wp.TQ), 2 * wp.TQ, attention_wgmma_bwd_smem(wp))
+    main = Launch(replace(kd, plan=wp), p.G * (p.S // wp.TQ), 2 * wp.TQ + (128 if wp.ws else 0), attention_wgmma_bwd_smem(wp))
   elif p.half == dtypes.f32:
     main = Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p))
   else:
@@ -1315,6 +1322,10 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan, arch: int = 80) -> GpuProgram:
 def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram:
   """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
   if isinstance(k.plan, RowStatsPlan):
+    if k.plan.gradient is not None:
+      threads = int(os.getenv("UC_VOCAB_THREADS", "1024"))
+      if threads not in (256, 512, 1024): raise ValueError("UC_VOCAB_THREADS must be 256, 512 or 1024")
+      return GpuProgram([Launch(k, k.plan.R, threads)], [], "row_stats+grad")
     return GpuProgram([Launch(k, k.plan.R, ROW_STATS_BLOCK)], [], "row_stats")
   if isinstance(k.plan, AttentionPlan):
     p = k.plan

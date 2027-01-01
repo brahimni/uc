@@ -117,6 +117,9 @@ class AttentionPlan:
   dq_out: tuple | None = None                 # (BufferAlloc, idx(vg, vt, vd), val(acc))
   dq_acc: BufferAlloc | None = None
   wgmma: bool = False                         # sm_90 forward: renderer_cuda._attention_wgmma (TQ = 64 per warpgroup)
+  # sm_90 fused dq: each warp stages its 16 x D dq slab in shared memory in accumulator order and adds it into dq_acc
+  # with one bulk reduce (cp.reduce.async.bulk); dq_acc is then laid out in that order (attention_dq_bulk_index)
+  dq_bulk: bool = False
 
   @property
   def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
@@ -953,7 +956,37 @@ def attention_bwd_smem(p) -> int:
   """Dynamic shared memory of the pipelined backward: own rows (64 x (D+8), 64 x (E+8)), two stages of the streamed
   rows, and (dkv) two stages of the 64 queries' lse and delta."""
   return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + \
-    (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0)     # fused dq: dS^T tile
+    (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0) + \
+    (attention_dq_stage_pad(p) + 2 * 4 * p.TQ * p.D if p.dq_bulk else 0)     # fused dq: dS^T tile, 2 staged dq slabs
+
+
+ATTN_DQ_BULK = os.environ.get("UC_ATTN_DQ_BULK", "1") != "0"
+
+
+def attention_dq_stage_pad(p) -> int:
+  """Bytes between the end of the dS^T tile and the 128-aligned dq staging slabs (renderer_cuda._attention_bwd_pipe)."""
+  end = 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + 16 * p.KT + \
+    2 * p.TQ * (p.KT + 8)
+  return -end % 128
+
+
+def attention_dq_bulk_ok(p, arch: int) -> bool:
+  """The bulk dq reduce applies on sm_90 when each warp owns whole 16-query rows of a tile (TQ == KT: the dS^T tile
+  splits into one 16-query slice per warp) and the slab is whole 16-byte chunks."""
+  return ATTN_DQ_BULK and arch >= 90 and p.mode == "dkv" and p.direct is not None and p.half in HALVES and \
+    p.TQ == p.KT and p.D % 8 == 0 and p.T % 16 == 0
+
+
+def attention_dq_bulk_index(vg: UOp, vt: UOp, vd: UOp, T: int, D: int) -> UOp:
+  """Where dq[vg, vt, vd] sits in a bulk-reduced dq_acc: slabs of 16 query rows x D, each in mma accumulator order
+  ((column group of 8) x lane x 4 registers), lane = 4 (row % 8) + (col % 8) / 2, register = 2 (row / 8) + col % 2."""
+  i32 = lambda op, a, b: UOp(op, dtypes.i32, (a, b))
+  r = i32(Ops.MOD, vt, _c(16))
+  slab = i32(Ops.ADD, i32(Ops.MUL, vg, _c(T // 16)), i32(Ops.DIV, vt, _c(16)))
+  lane = i32(Ops.ADD, i32(Ops.MUL, i32(Ops.MOD, r, _c(8)), _c(4)), i32(Ops.DIV, i32(Ops.MOD, vd, _c(8)), _c(2)))
+  reg = i32(Ops.ADD, i32(Ops.MUL, i32(Ops.DIV, r, _c(8)), _c(2)), i32(Ops.MOD, vd, _c(2)))
+  frag = i32(Ops.ADD, i32(Ops.MUL, i32(Ops.ADD, i32(Ops.MUL, i32(Ops.DIV, vd, _c(8)), _c(32)), lane), _c(4)), reg)
+  return simplify(i32(Ops.ADD, i32(Ops.MUL, slab, _c(16 * D)), frag))
 ATTN_WGMMA = os.environ.get("UC_ATTN_WGMMA", "1") != "0"
 ATTN_WGMMA_TQ = int(os.environ.get("UC_ATTN_WGMMA_TQ", "64"))     # queries per block: 64 per warpgroup
 ATTN_WGMMA_KT = int(os.environ.get("UC_ATTN_WGMMA_KT", "128"))    # keys per tile (64 or 128)
@@ -1083,15 +1116,17 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan, arch: int = 80) -> GpuProgram:
   acc = BufferAlloc(-next(_tmp_ids), p.G * p.T * p.D, dtypes.f32, device=dq_alloc.device)
   r = _range(p.G * p.T * p.D, ExecScope.SERIAL)
   zero = _map(Kernel(f"{k.name}_dq0", [acc], []), _Nest((r,), acc, r, UOp.const(dtypes.f32, 0.0))).launches
-  kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc))
+  bulk = attention_dq_bulk_ok(p, arch) and attention_wgmma_bwd_plan(replace(p, dq_acc=acc), arch) is None
+  kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc, dq_bulk=bulk))
   if (wp := attention_wgmma_bwd_plan(kd.plan, arch)) is not None:
     main = Launch(replace(kd, plan=wp), p.G * (p.S // 64), 128, attention_wgmma_bwd_smem(wp))
   elif p.half == dtypes.f32:
     main = Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p))
   else:
-    main = Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(p))
+    main = Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(kd.plan))
   vg, vt, vd = (_range(n, ExecScope.SERIAL) for n in (p.G, p.T, p.D))
-  load = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (acc.id, acc.size)), _flat_index((vg, vt, vd), (p.G, p.T, p.D))))
+  at = attention_dq_bulk_index(vg, vt, vd, p.T, p.D) if bulk else _flat_index((vg, vt, vd), (p.G, p.T, p.D))
+  load = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (acc.id, acc.size)), at))
   val = _subst(dq_val, {p.acc: load})
   idx = _subst(dq_idx, {p.vg: vg, p.vt: vt, p.vd: vd})
   params = [acc] + [a for a in k.params if a.id == dq_alloc.id]

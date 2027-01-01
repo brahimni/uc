@@ -120,3 +120,60 @@ def test_wgmma_backward_matches_mma(monkeypatch, causal, B, H, Hk, T):
     err = np.abs(a - b).max() / (np.abs(b).max() + 1e-6)
     assert err < 1e-2, f"{name}: max difference {err:.3g} of max |grad|"
 
+
+def _dq_bulk_grads(monkeypatch, bulk, q, k, v, w, causal, force_arch=None):
+  """Gradients with the sm_90 bulk dq reduce on or off; the sources of the fused backward kernels."""
+  import uc.opt_gpu as opt_gpu
+  from uc.runtime import cuda
+  monkeypatch.setattr(opt_gpu, "ATTN_DQ_BULK", bulk)
+  monkeypatch.setattr(opt_gpu, "ATTN_WGMMA_BWD", False)
+  monkeypatch.setenv("UC_CACHE_DIR", "")
+  monkeypatch.setenv("UC_ATTN_BWD_TQ", "64")          # 64-key blocks: TQ == KT, one 16-query dq slab per warp
+  if force_arch is not None:                          # the emulator: plan attention as on sm_90 (mma.sync path only)
+    monkeypatch.setattr(opt_gpu, "ATTN_WGMMA", False)
+    orig_opt = cuda.optimize_kernel_gpu
+    monkeypatch.setattr(cuda, "optimize_kernel_gpu", lambda kn, a, s: orig_opt(
+      kn, force_arch if isinstance(kn.plan, opt_gpu.AttentionPlan) else a, s))
+  srcs, orig = [], cuda.render_launch
+  monkeypatch.setattr(cuda, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
+  return _uc_grads(q, k, v, w, causal), srcs
+
+
+def _dq_bulk_inputs(B, H, T, seed):
+  rng = np.random.default_rng(seed)
+  return [rng.standard_normal((B, H, T, 64)).astype(np.float32) for _ in range(4)]
+
+
+@skip_if_shim
+@pytest.mark.skipif("os.environ.get('UC_CUDA_EMU') != '1'", reason="forces sm_90 plans: the emulator only")
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("B,H,T", [(1, 2, 128), (2, 3, 192)])
+def test_dq_bulk_layout_emulated(monkeypatch, causal, B, H, T):
+  """The sm_90 bulk dq path lays dq_acc out in mma accumulator order (opt_gpu.attention_dq_bulk_index).  The
+  emulator has no bulk copies, so it adds the same fragment-ordered slab with atomics: this checks the layout and
+  the dq store's index against the row-major path.  dk and dv agree exactly; dq gets the same f32 addends, in an
+  order that the emulator's threads decide (a misplaced element would be off by its whole value)."""
+  q, k, v, w = _dq_bulk_inputs(B, H, T, T + causal)
+  ref, _ = _dq_bulk_grads(monkeypatch, False, q, k, v, w, causal, force_arch=90)
+  got, srcs = _dq_bulk_grads(monkeypatch, True, q + 0.0, k, v, w, causal, force_arch=90)
+  assert any("cp.reduce.async.bulk" in s for s in srcs), "the bulk dq path should be chosen"
+  np.testing.assert_array_equal(got[1], ref[1], err_msg="dk")
+  np.testing.assert_array_equal(got[2], ref[2], err_msg="dv")
+  err = np.abs(got[0] - ref[0]).max() / (np.abs(ref[0]).max() + 1e-6)
+  assert err < 1e-2, f"dq: max difference {err:.3g} of max |grad|"
+
+
+@skip_if_shim
+@pytest.mark.skipif(not _sm90(), reason="needs an sm_90 GPU (cp.reduce.async.bulk)")
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("B,H,T", [(2, 4, 64), (2, 4, 256), (1, 12, 1024), (2, 3, 192)])
+def test_dq_bulk_matches_atomics(monkeypatch, causal, B, H, T):
+  """On sm_90 each warp adds its 16 x 64 dq slab with one bulk reduce per key block instead of 2048 red.global.v2
+  per block: the same f32 addends in another order, so dq agrees to summation order and dk/dv exactly."""
+  q, k, v, w = _dq_bulk_inputs(B, H, T, T + causal)
+  ref, _ = _dq_bulk_grads(monkeypatch, False, q, k, v, w, causal)
+  got, srcs = _dq_bulk_grads(monkeypatch, True, q + 0.0, k, v, w, causal)
+  assert any("cp.reduce.async.bulk" in s for s in srcs), "the bulk dq path should be chosen"
+  for name, a, b in zip(("dq", "dk", "dv"), got, ref):
+    err = np.abs(a - b).max() / (np.abs(b).max() + 1e-6)
+    assert err < (1e-2 if name == "dq" else 1e-6), f"{name}: max difference {err:.3g} of max |grad|"

@@ -1685,6 +1685,13 @@ def _attention_dq(em: _Emitter, p: AttentionPlan, params) -> str:
   return src.replace("{half}", str(p.half))
 
 
+def attention_bwd_smem_base(p: AttentionPlan) -> int:
+  """Byte offset of the bulk dq staging slabs in the backward's dynamic shared memory."""
+  from .opt_gpu import attention_dq_stage_pad
+  return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + 16 * p.KT + \
+    2 * p.TQ * (p.KT + 8) + attention_dq_stage_pad(p)
+
+
 def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   """dq / dkv with q, k, v, dO read straight from half buffers (AttentionPlan.direct).  The block's own rows (Q and
   dO for dq; K and V for dkv) are copied once and kept as A fragments in registers; the streamed side comes in
@@ -1791,6 +1798,8 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       nq, W = KT // 16, TQ // 16                  # query slices of a tile; warps
       assert W % nq == 0 and D % (8 * (W // nq)) == 0, (TQ, KT, D)
       dw = D // (W // nq)                         # D columns per warp
+      bulk = p.dq_bulk
+      assert not bulk or dw == D, (TQ, KT, D)
       dc = min(dw, max(8, D // 2))                # columns per pass
       dq_loads = (f"""for (int i = 0; i < {dc // 8}; i += 2) {{
           unsigned b[4];
@@ -1801,6 +1810,50 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
           uc_load_bt(b, SA + j * 16 * {pd} + c0 + i * 8, {pd}, lane);
           uc_mma_{p.half}(dqp[i], a, b);
         }}""")
+      if bulk:   # accumulator order: (column group, lane, register) -> one 16-byte store per column group, no conflicts
+        slab = f"{dqa} + ((long long)vg * {p.T // 16} + (s0 + qs) / 16) * {16 * D}"
+        dq_out = f"""\
+      #pragma unroll
+      for (int i = 0; i < {dc // 8}; i++) {{
+        const int o = ((c0 / 8 + i) * 32 + lane) * 4;
+#ifdef UC_CUDA_EMU
+        float *gd = {slab} + o;
+        atomicAdd(gd, dqp[i][0]); atomicAdd(gd + 1, dqp[i][1]); atomicAdd(gd + 2, dqp[i][2]); atomicAdd(gd + 3, dqp[i][3]);
+#else
+        *(float4 *)(Sq + o) = float4{{dqp[i][0], dqp[i][1], dqp[i][2], dqp[i][3]}};
+#endif
+      }}"""
+        dq_issue = f"""
+#ifndef UC_CUDA_EMU
+    {{  // the slab is complete: make it visible to the async proxy, then one lane adds it into dq_acc
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      __syncwarp();
+      if (lane == 0) {{
+        const int qs = warp * 16;
+        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%0], [%1], {64 * D};"
+                     :: "l"({slab}), "r"(uc_smem(Sq)) : "memory");
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      }}
+    }}
+#endif"""
+        dq_wait = f"""
+#ifndef UC_CUDA_EMU
+    // this warp's staging slab (two, alternating by tile) was last read by the bulk reduce of two tiles ago
+    if (lane == 0) asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");
+    __syncwarp();
+#endif
+    float *Sq = (float *)(uc_smem_raw + {attention_bwd_smem_base(p)}) + (st * {W} + warp) * {16 * D};"""
+      else:
+        dq_out = f"""\
+      #pragma unroll
+      for (int i = 0; i < {dc // 8}; i++) {{
+        #pragma unroll
+        for (int rr = 0; rr < 2; rr++) {{
+          const int q = s0 + qs + g + 8 * rr, d = c0 + i * 8 + 2 * t;
+          {"if (__float_as_uint(dqp[i][2 * rr]) == 0x7fffffffu) " if "atomics" in skip else ""}uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dqp[i][2 * rr], dqp[i][2 * rr + 1]);
+        }}
+      }}"""
+        dq_issue = dq_wait = ""
       upd += f"""
     // fused dq (FlashAttention-2): dS^T of this warp's 16 keys -> shared; after the barrier warp w takes the tile's
     // queries 16 (w % {nq}) .. +16 and D columns [{dw} (w / {nq}), +{dw}), dq[q] += dS[q][keys] K[keys] with dS read
@@ -1811,7 +1864,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       const int key = warp * 16 + g + 8 * ((i >> 1) & 1), ql = (i >> 2) * 8 + 2 * t;
       *(unsigned *)&SdS[key * {KT + 8} + ql] = {h}x2(dp[i >> 2][i & 3], dp[i >> 2][(i & 3) + 1]);
     }}
-    __syncthreads();
+    __syncthreads();{dq_wait}
     #pragma unroll
     for (int hc = 0; hc < {dw // dc}; hc++) {{           // at most D/2 columns at a time: fewer live accumulators
       const int qs = (warp % {nq}) * 16, c0 = (warp / {nq}) * {dw} + hc * {dc};
@@ -1825,15 +1878,8 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
         #pragma unroll
         {dq_loads}
       }}
-      #pragma unroll
-      for (int i = 0; i < {dc // 8}; i++) {{
-        #pragma unroll
-        for (int rr = 0; rr < 2; rr++) {{
-          const int q = s0 + qs + g + 8 * rr, d = c0 + i * 8 + 2 * t;
-          {"if (__float_as_uint(dqp[i][2 * rr]) == 0x7fffffffu) " if "atomics" in skip else ""}uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dqp[i][2 * rr], dqp[i][2 * rr + 1]);
-        }}
-      }}
-    }}"""
+{dq_out}
+    }}{dq_issue}"""
     epi = f"""  #pragma unroll
   for (int i = 0; i < {D // 8 * 4}; i++) {{
     const int r = (i >> 1) & 1, vs = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
@@ -1869,6 +1915,10 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   stat_decl = "" if dq else f"""
   float (*SL)[{KT}] = (float (*)[{KT}])&SY[2][0], (*SD)[{KT}] = SL + 2;"""
   fuse = not dq and p.dq_acc is not None
+  drain = """
+#ifndef UC_CUDA_EMU
+  if (lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");    // dq_acc complete before exit
+#endif""" if fuse and p.dq_bulk and "dq" not in skip else ""
   pq = KT + 8
   if fuse:                                       # the dS^T tile, for dq += dS K
     stat_decl += f"""
@@ -1917,7 +1967,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
 {softmax}
 {upd}
     __syncthreads();
-  }}
+  }}{drain}
 {epi}
 """
 

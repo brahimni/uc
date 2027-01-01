@@ -93,7 +93,8 @@ def test_pipeline_packed_qkv():
 @pytest.mark.parametrize("fused", ["1", "0"])
 def test_backward_pipeline_is_chosen(monkeypatch, fused):
   """dq and dkv stream K/V (or Q/dO) tiles with cp.async and read the transposed products with ldmatrix.trans.
-  Fused (the default), one dkv kernel also adds dS K into dq with atomics."""
+  Fused (the default), one dkv kernel also adds dS K into dq: with atomics, or on sm_90 with one bulk reduce per
+  warp and tile (test_attention_backward.test_dq_bulk_*)."""
   import uc.runtime.cuda as rt
   monkeypatch.setenv("UC_CACHE_DIR", "")
   monkeypatch.setenv("UC_ATTN_FUSED_BWD", fused)
@@ -105,7 +106,8 @@ def test_backward_pipeline_is_chosen(monkeypatch, fused):
   q.scaled_dot_product_attention(k, v, is_causal=True).cast(dtypes.f32).sum().backward()
   bwd = [s for s in srcs if "uc_smem_raw" in s and "SX[st]" in s]
   assert len(bwd) == (1 if fused == "1" else 2) and all("uc_cp16(SX[" in s and "uc_load_bt4(b, SX[st]" in s for s in bwd)
-  assert all(("uc_red2(b" in s) == (fused == "1") for s in bwd)     # the call (the helper is in every preamble)
+  adds_dq = lambda s: "uc_red2(b" in s or "cp.reduce.async.bulk" in s   # the call (uc_red2 is in every preamble)
+  assert all(adds_dq(s) == (fused == "1") for s in bwd)
 
 
 @needs_cuda

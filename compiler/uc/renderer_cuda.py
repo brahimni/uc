@@ -1157,7 +1157,7 @@ def _attention_f32(em: _Emitter, p: AttentionPlan, params) -> str:
       const int vt = q0 + ty * 4 + r;
       if (vt < {T})
         #pragma unroll
-        for (int c = 0; c < {cd}; c++) atomicAdd(&{em.buf[p.dq_acc.id]}[(vg * {T} + vt) * {D} + tx + 16 * c], dQ[r][c]);
+        for (int c = 0; c < {cd}; c++) atomicAdd(&{em.buf[p.dq_acc.id]}[((long long)vg * {T} + vt) * {D} + tx + 16 * c], dQ[r][c]);
     }}"""
   order = (f"const int vg = blockIdx.x / {gs}, s0 = blockIdx.x % {gs} * 64;")
   qstart = "s0 / 64 * 64" if p.causal else "0"

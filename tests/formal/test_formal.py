@@ -57,3 +57,10 @@ def test_gpu_backend_split_layout_and_vector_mappings():
   res = gpu.run("BD")
   bad = [r for r in res if r[1] != "PROVED"]
   assert not bad, bad
+
+
+def test_gpu_backend_row_stats_and_f32_attention():
+  import gpu
+  res = gpu.run("F")
+  bad = [r for r in res if r[1] != "PROVED"]
+  assert not bad, bad

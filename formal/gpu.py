@@ -12,6 +12,11 @@
                            the renderer reads or writes (vec_rest), and the store covers each output exactly once
   E  GEMM tiling           persistent tile walks and split-K ranges cover every (tile, k-step) exactly once, for
                            the tile shapes _tma_shape picks at GPT-2's shapes (finite: checked exhaustively)
+  F  row stats, f32 attn   merging online row statistics (cross-entropy's RowStatsPlan) == the statistics of the
+                           union, never NaN (and the guard is needed); the f32 attention kernels' thread layout is a
+                           bijection onto the tile (one owner per score, output and dq atomic), their shuffles stay
+                           in a row group and reduce it, every shared-memory access is in bounds and aligned for all
+                           head widths, and the causal loop bounds skip only masked pairs
 
 Each check prints PROVED, or FAILED with a counterexample.  What is *assumed* (the trusted base) is stated next to the
 check: PTX instruction semantics (cvt.rn.* is IEEE rounding, ex2.approx(-inf) = +0), and for D the 16-byte
@@ -279,6 +284,177 @@ def part_c4() -> None:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# F. online row statistics (RowStatsPlan) and the f32 attention kernels (renderer_cuda._softmax_stats, _attention_f32)
+# ---------------------------------------------------------------------------------------------------------------
+F_SOURCE = [     # the rendered code F is stated for; part_f fails if renderer_cuda.py no longer has it
+  # _softmax_stats: the pair merge and the 8-element fold
+  '{s} = ({m} == -INFINITY ? 0.0f : {s} * exp2f(({m} - M_) * {c})) + ({mo} == -INFINITY ? 0.0f : {so} * exp2f(({mo} - M_) * {c}));',
+  's = (m == -INFINITY ? 0.0f : s * exp2f((m - M) * {c})) + t;',
+  # _attention_f32: thread layout, the row reductions, the forward's guard, shared-memory layouts, the fused dq
+  'const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;',
+  'for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));',
+  'const float mn = fmaxf(m[r], mx), ms = mn == -INFINITY ? 0.0f : mn, sc = exp2f(m[r] - ms);',
+  'float *SQt = (float *)uc_smem_raw, *SKt = SQt + {D * 68}{"" if lse else f", *SV = SKt + {D * 65}, *SPt = SV + {64 * E}"};',
+  'float *SQt = (float *)uc_smem_raw, *SdOt = SQt + {D * 68}, *SKt = SdOt + {E * 68}, *SVt = SKt + {D * 65}, *SdS = SVt + {E * 65};',
+  'float *SKt = (float *)uc_smem_raw, *SVt = SKt + {D * 68}, *SQt = SVt + {E * 68}, *SdOt = SQt + {D * 65};',
+  'float *SP = SdOt + {E * 65}, *SL = SP + {64 * 68}, *SD = SL + 64;',
+  'put4 = lambda dst, src: f"*(float4 *)&{dst}[(tx + 16 * c) * 68 + ty * 4] = float4{{{src}[0][c], {src}[1][c], {src}[2][c], {src}[3][c]}};"',
+  'for (int c = 0; c < 4; c++) SP[(ty * 4 + r) * 68 + tx + 16 * c] = dp[r][c];',
+  'qstart = "s0 / 64 * 64" if p.causal else "0"',
+]
+
+
+def part_f() -> None:
+  print("F. online row statistics and f32 attention")
+  src = (ROOT / "compiler/uc/renderer_cuda.py").read_text()
+  missing = [x for x in F_SOURCE if x not in src]
+  RESULTS.append(("F0  the renderer still emits the code F is stated for", "FAILED" if missing else "PROVED", str(missing)[:300]))
+  print(f"  {'FAILED' if missing else 'PROVED':8s} F0  the renderer still emits the code F is stated for {missing if missing else ''}")
+
+  # F1: merging two partial row statistics (reals, exp2 uninterpreted but multiplicative, as C1).  Side A holds
+  # elements a1, a2 (or none: the flag ea), side B b1, b2 (or none).  (m, s) = (max, sum 2^((x - m) c)); an empty side
+  # is (-inf, 0) and the merge skips it (the rendered guard).  Claim: the merge is the statistics of A u B.
+  E = z3.Function("exp2", z3.RealSort(), z3.RealSort())
+  a1, a2, b1, b2, c = z3.Reals("a1 a2 b1 b2 c")
+  ea, eb = z3.Bools("ea eb")                             # side is empty
+  mx2 = lambda p, q: z3.If(p >= q, p, q)
+  ma, mb = mx2(a1, a2), mx2(b1, b2)
+  sa, sb = E((a1 - ma) * c) + E((a2 - ma) * c), E((b1 - mb) * c) + E((b2 - mb) * c)
+  M = z3.If(ea, mb, z3.If(eb, ma, mx2(ma, mb)))          # fmaxf(m, mo) with -inf for an empty side
+  merged = z3.If(ea, 0, sa * E((ma - M) * c)) + z3.If(eb, 0, sb * E((mb - M) * c))
+  want = z3.If(ea, 0, E((a1 - M) * c) + E((a2 - M) * c)) + z3.If(eb, 0, E((b1 - M) * c) + E((b2 - M) * c))
+  mult = [E(p) * E(q) == E(p + q) for p, q in [((a1 - ma) * c, (ma - M) * c), ((a2 - ma) * c, (ma - M) * c),
+                                              ((b1 - mb) * c, (mb - M) * c), ((b2 - mb) * c, (mb - M) * c)]]
+  check("F1  row statistics: merge((m, s) of A, (m, s) of B) == (m, s) of A u B, empty sides included",
+        merged == want, mult + [z3.Not(z3.And(ea, eb))])
+  # F1b: in f32 the merge and the fold never make a NaN: m, mo finite or -inf (inputs finite or masked), M = fmaxf(m,
+  # mo); each exp2 argument (m - M) c is evaluated only when m != -inf, and is then finite - finite.  Without the
+  # guard, two empty sides give (-inf - -inf) = NaN.
+  m1, m2, cf = z3.FP("m1", FP32), z3.FP("m2", FP32), z3.FP("cf", FP32)
+  ok = lambda v: z3.Or(z3.fpIsFinite(v), z3.And(z3.fpIsInf(v), z3.fpIsNegative(v)))
+  Mf = z3.fpMax(m1, m2)
+  arg = z3.fpMul(RNE, z3.fpSub(RNE, m1, Mf), cf)
+  pre = [ok(m1), ok(m2), z3.fpIsFinite(cf), z3.fpGT(cf, z3.FPVal(0.0, FP32)),
+         z3.fpLT(z3.fpAbs(m1), z3.FPVal(2.0 ** 100, FP32)), z3.fpLT(z3.fpAbs(m2), z3.FPVal(2.0 ** 100, FP32)),
+         z3.fpLT(cf, z3.FPVal(2.0 ** 20, FP32))]
+  check("F1b merge: the exp2 argument (m - M) c is never NaN when m != -inf (and <= 0)",
+        z3.Implies(z3.Not(z3.fpIsInf(m1)), z3.And(z3.Not(z3.fpIsNaN(arg)), z3.fpLEQ(arg, z3.FPVal(0.0, FP32)))), pre)
+  satisfiable("F1c the guard is needed: two empty sides give (-inf - -inf) c = NaN",
+              [z3.fpIsInf(m1), z3.fpIsNegative(m1), z3.fpIsInf(m2), z3.fpIsNegative(m2), z3.fpIsNaN(arg)])
+  # F1d: the f32 forward's rescale: sc = exp2(m[r] - ms), ms = (mn == -inf ? 0 : mn), mn = fmaxf(m[r], mx)
+  mr, mxx = z3.FP("mr", FP32), z3.FP("mxx", FP32)
+  mn = z3.fpMax(mr, mxx)
+  msf = z3.If(z3.And(z3.fpIsInf(mn), z3.fpIsNegative(mn)), z3.FPVal(0.0, FP32), mn)
+  check("F1d f32 attention forward: the rescale's exp2 argument m - ms is never NaN (a row with no key yet: -inf - 0)",
+        z3.Not(z3.fpIsNaN(z3.fpSub(RNE, mr, msf))), [ok(mr), ok(mxx)])
+
+  # F2: thread (ty, tx) = (tid >> 4, tid & 15) owns rows 4 ty + r and columns tx + 16 c (r, c < 4): a bijection from
+  # 256 threads x 16 registers onto the 64 x 64 tile -- so each score, each output, and each dq atomic of a block
+  # has exactly one owner.  Injective (proved below) + 256 * 16 == 64 * 64.
+  BV = lambda n: z3.BitVec(n, 16)
+  t1, t2, r1, r2, c1, c2 = (BV(n) for n in ("t1 t2 r1 r2 c1 c2".split()))
+  row = lambda t, r: (t >> 4) * 4 + r
+  col = lambda t, c: (t & 15) + 16 * c
+  rng = lambda t, r, c: [z3.ULT(t, 256), z3.ULT(r, 4), z3.ULT(c, 4)]
+  check("F2a f32 attention: (tid, r, c) -> (4 (tid >> 4) + r, (tid & 15) + 16 c) is injective on 256 x 4 x 4",
+        z3.Implies(z3.And(row(t1, r1) == row(t2, r2), col(t1, c1) == col(t2, c2)), z3.And(t1 == t2, r1 == r2, c1 == c2)),
+        rng(t1, r1, c1) + rng(t2, r2, c2))
+  check("F2b ... and lands in the 64 x 64 tile (with 256 x 16 == 64 x 64: a bijection)",
+        z3.And(z3.ULT(row(t1, r1), 64), z3.ULT(col(t1, c1), 64)), rng(t1, r1, c1))
+  # F3: the row reductions shuffle over xor 1, 2, 4, 8: partners share ty (the same 4 rows), and the butterfly
+  # leaves every lane of the 16-lane group with the group's sum (and max).
+  o = BV("o")
+  check("F3a shuffle partners (tid ^ o, o in {1, 2, 4, 8}) own the same rows: (tid ^ o) >> 4 == tid >> 4",
+        ((t1 ^ o) >> 4) == (t1 >> 4), [z3.ULT(t1, 256), z3.Or(o == 1, o == 2, o == 4, o == 8)])
+  xs = z3.Reals(" ".join(f"x{i}" for i in range(16)))
+  vals_s, vals_m = list(xs), list(xs)
+  for sh in (1, 2, 4, 8):
+    vals_s = [vals_s[i] + vals_s[i ^ sh] for i in range(16)]
+    vals_m = [mx2(vals_m[i], vals_m[i ^ sh]) for i in range(16)]
+  total, top = sum(xs), xs[0]
+  for x in xs[1:]:
+    top = mx2(top, x)
+  check("F3b the xor-1..8 butterfly gives every lane of a 16-lane group the group's sum and max",
+        z3.And(*[v == total for v in vals_s], *[v == top for v in vals_m]))
+
+  # F4: shared-memory layouts, for every pair of head widths D, E that attention_f32_ok accepts (multiples of 16 up to
+  # 64): every access stays inside its own region, regions do not overlap and end within attention_f32_smem(p), and
+  # every float4 access is 16-byte aligned (the dynamic buffer is declared __align__(16)).
+  from types import SimpleNamespace
+  from uc.opt_gpu import attention_f32_smem, attention_f32_ok
+  ty_, tx_, r_, c_, k_, i_, j_ = z3.Ints("ty tx r c k i j")
+  dm, em_ = z3.Ints("dm em")
+  D, E_ = 16 * dm, 16 * em_
+  thr = [0 <= ty_, ty_ < 16, 0 <= tx_, tx_ < 16, 0 <= r_, r_ < 4, 0 <= c_, c_ < 4, 1 <= dm, dm <= 4, 1 <= em_, em_ <= 4]
+  # (region, size in floats) in order from the base, per mode -- the F_SOURCE declarations
+  layouts = {
+    "fwd": [("SQt", D * 68), ("SKt", D * 65), ("SV", 64 * E_), ("SPt", 64 * 68)],
+    "dq": [("SQt", D * 68), ("SdOt", E_ * 68), ("SKt", D * 65), ("SVt", E_ * 65), ("SdS", 64 * 68)],
+    "dkv": [("SKt", D * 68), ("SVt", E_ * 68), ("SQt", D * 65), ("SdOt", E_ * 65), ("SP", 64 * 68), ("SL", 64), ("SD", 64)],
+  }
+  # every access pattern of the kernels: (region, index expression, constraints on its variables, float4?)
+  below = lambda v, n: [0 <= v, v < n]
+  acc = {
+    "fwd": [("SQt", j_ * 68 + i_, below(i_, 64) + below(j_, D), False),          # staging, [d][row]
+            ("SQt", k_ * 68 + ty_ * 4, below(k_, D), True),                      # float4 rows
+            ("SKt", j_ * 65 + i_, below(i_, 64) + below(j_, D), False),
+            ("SKt", k_ * 65 + tx_ + 16 * c_, below(k_, D), False),
+            ("SV", i_ * E_ + j_, below(i_, 64) + below(j_, E_), False),
+            ("SV", k_ * E_ + tx_ + 16 * c_, below(k_, 64) + [16 * c_ < E_], False),
+            ("SPt", (tx_ + 16 * c_) * 68 + ty_ * 4, [], True),                   # put4
+            ("SPt", k_ * 68 + ty_ * 4, below(k_, 64), True)],
+    "dq": [("SQt", j_ * 68 + i_, below(i_, 64) + below(j_, D), False), ("SQt", k_ * 68 + ty_ * 4, below(k_, D), True),
+           ("SdOt", j_ * 68 + i_, below(i_, 64) + below(j_, E_), False), ("SdOt", k_ * 68 + ty_ * 4, below(k_, E_), True),
+           ("SKt", j_ * 65 + i_, below(i_, 64) + below(j_, D), False), ("SKt", k_ * 65 + tx_ + 16 * c_, below(k_, D), False),
+           ("SKt", (tx_ + 16 * c_) * 65 + k_, below(k_, 64) + [16 * c_ < D], False),
+           ("SVt", j_ * 65 + i_, below(i_, 64) + below(j_, E_), False), ("SVt", k_ * 65 + tx_ + 16 * c_, below(k_, E_), False),
+           ("SdS", (tx_ + 16 * c_) * 68 + ty_ * 4, [], True), ("SdS", k_ * 68 + ty_ * 4, below(k_, 64), True)],
+    "dkv": [("SKt", j_ * 68 + i_, below(i_, 64) + below(j_, D), False), ("SKt", k_ * 68 + ty_ * 4, below(k_, D), True),
+            ("SKt", (tx_ + 16 * c_) * 68 + k_, below(k_, 64) + [16 * c_ < D], False),   # fused dq's K
+            ("SVt", j_ * 68 + i_, below(i_, 64) + below(j_, E_), False), ("SVt", k_ * 68 + ty_ * 4, below(k_, E_), True),
+            ("SQt", j_ * 65 + i_, below(i_, 64) + below(j_, D), False), ("SQt", k_ * 65 + tx_ + 16 * c_, below(k_, D), False),
+            ("SQt", (tx_ + 16 * c_) * 65 + k_, below(k_, 64) + [16 * c_ < D], False),
+            ("SdOt", j_ * 65 + i_, below(i_, 64) + below(j_, E_), False), ("SdOt", k_ * 65 + tx_ + 16 * c_, below(k_, E_), False),
+            ("SdOt", (tx_ + 16 * c_) * 65 + k_, below(k_, 64) + [16 * c_ < E_], False),
+            ("SP", (tx_ + 16 * c_) * 68 + ty_ * 4, [], True), ("SP", k_ * 68 + ty_ * 4, below(k_, 64), True),
+            ("SP", (ty_ * 4 + r_) * 68 + tx_ + 16 * c_, [], False),              # fused dq: dS as [key][query]
+            ("SL", i_, below(i_, 64), False), ("SD", i_, below(i_, 64), False)],
+  }
+  for mode, regions in layouts.items():
+    start, offs = 0, {}
+    for name, size in regions:
+      offs[name] = (start, size)
+      start = start + size
+    claims = []
+    for name, ix, cons, vec in acc[mode]:
+      base, size = offs[name]
+      w = 4 if vec else 1
+      cl = z3.And(0 <= ix, ix + w <= size)
+      if vec:
+        cl = z3.And(cl, (base + ix) % 4 == 0)                      # 16-byte aligned float4
+      claims.append(z3.Implies(z3.And(*cons), cl))
+    check(f"F4a f32 attention {mode}: every shared access in bounds of its region, float4s 16-byte aligned (all D, E)",
+          z3.And(*claims), thr)
+    ends = []
+    for dd, ee in itertools.product((16, 32, 48, 64), repeat=2):
+      assert attention_f32_ok(dd, ee)
+      used = z3.simplify(z3.substitute(start, (dm, z3.IntVal(dd // 16)), (em_, z3.IntVal(ee // 16)))).as_long()
+      p = SimpleNamespace(D=dd, E=ee, mode={"fwd": "fwdlse", "dq": "dq", "dkv": "dkv"}[mode])
+      ends.append(4 * used <= attention_f32_smem(p))
+    RESULTS.append((f"F4b f32 attention {mode}: the regions end within attention_f32_smem (16 D, E pairs)",
+                    "PROVED" if all(ends) else "FAILED", ""))
+    print(f"  {'PROVED' if all(ends) else 'FAILED':8s} F4b f32 attention {mode}: the regions end within attention_f32_smem (16 D, E pairs)")
+
+  # F5: causal skips.  Forward: keys s0 < min(S, t0 + 64) -- every key <= a row of the tile [t0, t0 + 64) is visited.
+  # dkv: query tiles start at the key block's own tile (s0 / 64 * 64): every skipped query precedes every key.
+  t0, s0, rw, ky, q = z3.Ints("t0 s0 rw ky q")
+  check("F5a fwd: a key <= a row of the tile [t0, t0 + 64) is < t0 + 64 (inside the loop bound min(S, t0 + 64))",
+        ky < t0 + 64, [t0 >= 0, t0 <= rw, rw < t0 + 64, 0 <= ky, ky <= rw])
+  check("F5b dkv: a query of a skipped tile (q < s0 / 64 * 64) precedes every key of the block [s0, s0 + 64)",
+        q < ky, [s0 >= 0, s0 % 64 == 0, 0 <= q, q < (s0 / 64) * 64, s0 <= ky, ky < s0 + 64])
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # D. vectorized GPU mappings (opt_gpu._map_vec, _row, _split; renderer_cuda._Emitter.simd / _simd_reduce)
 # ---------------------------------------------------------------------------------------------------------------
 def _walk(body, scopes=()):
@@ -406,16 +582,16 @@ def part_e() -> None:
       print(f"  {'PROVED' if ok else 'FAILED':8s} {name}", flush=True)
 
 
-def run(parts: str = "ABCDE") -> list[tuple[str, str, str]]:
+def run(parts: str = "ABCDEF") -> list[tuple[str, str, str]]:
   RESULTS.clear()
   for p in parts:
-    {"A": part_a, "B": part_b, "C": part_c, "D": part_d, "E": part_e}[p]()
+    {"A": part_a, "B": part_b, "C": part_c, "D": part_d, "E": part_e, "F": part_f}[p]()
   return RESULTS
 
 
 if __name__ == "__main__":
   t0 = time.time()
-  res = run(sys.argv[1] if len(sys.argv) > 1 else "ABCDE")
+  res = run(sys.argv[1] if len(sys.argv) > 1 else "ABCDEF")
   bad = [r for r in res if r[1] != "PROVED"]
   print(f"\n{len(res) - len(bad)}/{len(res)} proved in {time.time() - t0:.0f}s" + ("" if not bad else f"; NOT proved: {[b[0] for b in bad]}"))
   sys.exit(1 if bad else 0)

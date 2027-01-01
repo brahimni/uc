@@ -714,8 +714,61 @@ _PINGPONG_WAIT = 'if (j > 0) asm volatile("bar.sync %0, 256;" :: "r"(wg == 1 ? 4
 _PINGPONG_DONE = 'asm volatile("bar.arrive %0, 256;" :: "r"(wg == 1 ? 3 : 4) : "memory");'
 
 
+# the scalar staged epilogue (an m-contiguous output): outputs a thread has in flight.  With 4, an accumulated f32
+# weight gradient (out = old + acc) left lm_head's dW at 1985 us, 16: 1888 (bf16 out, nothing loaded: 1607)
+GEMM_EPI_UNROLL = int(os.environ.get("UC_GEMM_EPI_UNROLL", "16"))
+
+
+
+GEMM_EPI_VEC = os.environ.get("UC_GEMM_EPI_VEC", "1") != "0"
+
+
+def _staged_vec_store(em: _Emitter, p: GemmPlan, params, ind: str) -> str | None:
+  """The staged epilogue's store for 4 consecutive columns at once: vn = 4 vq + lane, the lane loop rendered by
+  _Emitter.simd, so the output and every load at rest + lane (an accumulated gradient's old value) move 16 bytes
+  per instruction.  The accumulator of lane ul is uc_a[ul].  None unless the output index is rest + lane.
+
+  H100, an accumulated f32 weight gradient: lm_head's dW (M 50304, N 768, K 16384) 1871 -> 1678 us (cuBLAS with
+  beta = 1: 1722; a bf16 output, nothing loaded: 1588), qkv's (M 2304) 106 -> 96 us (cuBLAS 96)."""
+  from uc.opt_gpu import _add, _mul, _range, _subst
+  if not GEMM_EPI_VEC or p.m_fast or p.N % 4:
+    return None
+  vq, vl = _range(p.N // 4, ExecScope.SERIAL), _range(4, ExecScope.SIMD)
+  vn = _add(_mul(vq, 4), vl)
+  idx, val = _subst(p.idx, {p.vn: vn}), _subst(p.val, {p.vn: vn})
+  if vec_rest(idx, vl, 4) is None:
+    return None
+  em.bind(vq=vq, ul=vl)
+  em.names[p.acc] = "uc_a[ul]"
+  body = expr_stmts([idx, val], params) + [StoreStmt(p.alloc, idx, val)]
+  try:
+    return "\n".join(em.emit([LoopStmt(vl, 4, ExecScope.SIMD, body)], ind, set(), True))
+  finally:
+    em.names[p.acc] = "acc"
+
+
 def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> str:
   mo = "0" if p.pingpong else "(wg - 1) * 64"
+  if not p.m_fast and (vec := _staged_vec_store(em, p, params, "        ")) is not None:
+    # 16 threads a row, 4 columns each (pitch 72 floats: the float4 reads are 16-byte aligned, a quarter warp a row)
+    return f"""    #pragma unroll
+    for (int cc = 0; cc < {p.NT // 64}; cc++) {{
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int j = 0; j < 32; j += 2) {{
+        const int i = cc * 32 + j, r = warp * 16 + g + 8 * ((j >> 1) & 1), c = (j >> 2) * 8 + 2 * t;
+        {put}
+      }}
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int e = 0; e < 8; e++) {{
+        const int c = (tid & 15) * 4, r = (tid >> 4) + 8 * e;
+        const float4 a4 = *(const float4 *)&stg[r * 72 + c];
+        const float uc_a[4] = {{a4.x, a4.y, a4.z, a4.w}};
+        const int vm = m0 + {mo} + r, vq = (n0 + cc * 64 + c) >> 2;
+{vec}
+      }}
+    }}"""
   return f"""    #pragma unroll
     for (int cc = 0; cc < {p.NT // 64}; cc++) {{
       asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
@@ -725,7 +778,7 @@ def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> 
         {put}
       }}
       asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
-      #pragma unroll 4
+      #pragma unroll {GEMM_EPI_UNROLL}
       for (int e = 0; e < 32; e++) {{
         {walk}
         const int vm = m0 + {mo} + r, vn = n0 + cc * 64 + c;

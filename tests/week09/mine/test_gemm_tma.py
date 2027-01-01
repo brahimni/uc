@@ -84,6 +84,22 @@ def test_tma_epilogues():
   np.testing.assert_array_equal(g.numpy(), g0 + bf16(a @ b))
 
 
+def test_staged_epilogue_moves_16_bytes(monkeypatch):
+  """An f32 output that adds the old value (a gradient accumulated across micro-steps) is finished 4 columns per
+  thread: one 16-byte load of the old values and one 16-byte store (renderer_cuda._staged_vec_store)."""
+  import uc.renderer_cuda as rc
+
+  def make():
+    A, B, _, _ = operands(256, 128, 384, True, True, "CPU")
+    g = Tensor(ints(256, 384), device="CPU")
+    return g + (A @ B).cast(dtypes.f32)
+  src = render_launch(_launches(monkeypatch, make)[0])
+  assert "uc_a[ul]" in src and src.count("*(uint4 *)&") >= 2
+  monkeypatch.setattr(rc, "GEMM_EPI_VEC", False)
+  src = render_launch(_launches(monkeypatch, make)[0])
+  assert "uc_a[ul]" not in src
+
+
 def test_split_k_is_planned_for_few_tiles(monkeypatch):
   def make():                      # a weight gradient: 2 x 3 tiles of 128 x 256, K = 4096: split K
     A, B, _, _ = operands(256, 4096, 768, False, False, "CPU")

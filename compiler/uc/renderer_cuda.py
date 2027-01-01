@@ -219,6 +219,9 @@ UC_FN void uc_mb_arrive_peer(unsigned b, unsigned rank) {
 UC_FN unsigned uc_cluster_rank() { unsigned r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
 UC_FN void uc_cluster_sync() {
   asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
+UC_FN void uc_tma4(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, int c3, unsigned bar) {
+  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(bar) : "memory"); }
 UC_FN void uc_tma3(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, unsigned bar) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(bar) : "memory"); }
@@ -1244,6 +1247,247 @@ def _attention_wgmma(em: _Emitter, p: AttentionPlan, params) -> str:
       asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
     }}
+{_wgmma_softmax(p, KT, E, c2, lse)}{pv}    __syncthreads();                             // every warpgroup is done with stage st before it is refilled
+  }}
+{_fwd_epilogue(em, p, params, E, log2=True)}"""
+
+
+def _attention_ws(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper forward, warp-specialized and persistent (FlashAttention-3's structure; modes fwd, fwdlse; D = E =
+  64).  Each block walks work units (a head, TQ query rows) blockIdx.x, + gridDim.x, ..., heaviest first when causal.
+  Warpgroup 0 (one thread) copies each unit's query rows into one of two Q buffers and every K and V tile into a
+  ring of `stages` buffers with TMA, each buffer with a `full` mbarrier (K and V apart: S = Q K^T starts while V is
+  still arriving) and an `empty` one the consumers arrive on; it runs ahead into the next unit while this one ends.
+  Warpgroups 1 .. TQ / 64 own 64 query rows each and run _attention_wgmma's math on the shared tiles; they wait only
+  for data, never for each other.  The 128-byte swizzle TMA writes is the layout _attention_wgmma's cp.async copies
+  built: the same wgmma descriptors, the same arithmetic per row (the two kernels agree bit for bit)."""
+  KT, E, TQ, NS = p.KT, p.E, p.TQ, p.stages
+  assert p.D == 64 and E == 64 and TQ % 64 == 0 and p.mode in ("fwd", "fwdlse")
+  half, to_half = "bf16" if p.half == dtypes.bf16 else "f16", _FROM_F32[p.half]
+  groups = TQ // 64
+  preg, creg = (24, 240) if groups == 2 else (24, (512 - 24) // groups // 8 * 8)
+  ko, vo = 2 * TQ * 128, 2 * TQ * 128 + NS * KT * 128
+  so = vo + NS * KT * 128                        # rows_out: the staged output rows
+  bars = so + (TQ * (E + 1) * 4 if p.rows_out else 0)
+
+  def tma(i, dst, row, bar):
+    cs = {"d": "0", "t": row, "g": "vg"}
+    co = [cs[c[0]] if c[0] in cs else (f"vg % {c[1]}" if c[0] == "h" else f"vg / {c[1]}") for c in p.tcoords[i]]
+    return f"uc_tma{len(co)}({dst}, &tm{i}, {', '.join(co)}, {bar});"
+  gt = p.T // TQ
+  unit = (f"const int vg = u % {p.G}, t0 = ({gt - 1} - u / {p.G}) * {TQ};" if p.causal
+          else f"const int vg = u / {gt}, t0 = u % {gt} * {TQ};")
+  nkt = f"(t0 + {TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
+  c2 = _const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)     # softmax scale x log2(e)
+  sacc = lambda i: f"s[{i >> 2}][{i & 3}]"
+  oacc = lambda i: f"O[{i >> 2}][{i & 3}]"
+  plain = f"""\
+    for (int kt = 0; kt < nkt; kt++, j++) {{
+      const int st = j % {NS}, s0 = kt * {KT};
+      const unsigned ph = (j / {NS}) & 1;
+      float s[{KT // 8}][4];                     // S = Q K^T (unscaled), then P
+      uc_mb_wait(KF + 8 * st, ph);
+      {{
+        const uc_u64 dk0 = uc_wdesc(sb + {ko} + st * {KT * 128}, 16, 1024);
+        asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+        #pragma unroll
+        for (int kk = 0; kk < 4; kk++) {{         // k16 step: 32 bytes along the swizzled 128-byte rows
+          const uc_u64 da = dq0 + (uc_u64)(kk * 2), db = dk0 + (uc_u64)(kk * 2);
+          {_wgmma(KT, half, 0, 0, "kk", sacc)}
+        }}
+        asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      }}
+      if (kt == nkt - 1 && tid == 0) uc_mb_arrive(QE + 8 * qb);    // the unit's last read of Q
+{_wgmma_softmax(p, KT, E, c2, False)}
+      unsigned pa[{KT // 16}][4];                 // P as A fragments: keys 16 jj .. 16 jj + 15
+      #pragma unroll
+      for (int jj = 0; jj < {KT // 16}; jj++)
+        #pragma unroll
+        for (int r = 0; r < 4; r++) pa[jj][r] = {to_half}x2(s[2 * jj + (r >> 1)][2 * (r & 1)], s[2 * jj + (r >> 1)][2 * (r & 1) + 1]);
+      uc_mb_wait(VF + 8 * st, ph);
+      {{
+        const uc_u64 dv0 = uc_wdesc(sb + {vo} + st * {KT * 128}, {KT * 128}, 1024);
+        asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+        #pragma unroll
+        for (int jj = 0; jj < {KT // 16}; jj++) {{   // O += P[:, 16 jj..] V[16 jj.., :]: 16 key rows = 2048 bytes
+          const uc_u64 db = dv0 + (uc_u64)(jj * 128);
+          {_wgmma_ra(E, half, 1, oacc, "pa[jj]")}
+        }}
+        asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      }}
+      if (tid == 0) uc_mb_arrive(KE + 8 * st);   // this warpgroup is done with K and V of stage st
+    }}
+"""
+  sregs, oregs = [sacc(i) for i in range(KT // 2)], [oacc(i) for i in range(E // 2)]
+  pregs = [f"pa[{jj}][{r}]" for jj in range(KT // 16) for r in range(4)]
+  s_gemm = lambda st: f"""\
+      {{
+        const uc_u64 dk0 = uc_wdesc(sb + {ko} + ({st}) * {KT * 128}, 16, 1024);
+        #pragma unroll
+        for (int kk = 0; kk < 4; kk++) {{         // k16 step: 32 bytes along the swizzled 128-byte rows
+          const uc_u64 da = dq0 + (uc_u64)(kk * 2), db = dk0 + (uc_u64)(kk * 2);
+          {_wgmma(KT, half, 0, 0, "kk", sacc)}
+        }}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");"""
+  pv_gemm = lambda st: f"""\
+      {{
+        const uc_u64 dv0 = uc_wdesc(sb + {vo} + ({st}) * {KT * 128}, {KT * 128}, 1024);
+        #pragma unroll
+        for (int jj = 0; jj < {KT // 16}; jj++) {{   // O += P[:, 16 jj..] V[16 jj.., :]: 16 key rows = 2048 bytes
+          const uc_u64 db = dv0 + (uc_u64)(jj * 128);
+          {_wgmma_ra(E, half, 1, oacc, "pa[jj]")}
+        }}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");"""
+  pack = f"""\
+      #pragma unroll
+      for (int jj = 0; jj < {KT // 16}; jj++)
+        #pragma unroll
+        for (int r = 0; r < 4; r++) pa[jj][r] = {to_half}x2(s[2 * jj + (r >> 1)][2 * (r & 1)], s[2 * jj + (r >> 1)][2 * (r & 1) + 1]);"""
+  # FlashAttention-3's intra-warpgroup overlap: tile kt issues S_kt = Q K_kt^T and O += P_(kt-1) V_(kt-1) back to
+  # back and runs S_kt's softmax while the P V product is on the tensor cores; P_(kt-1) waits packed in pa while
+  # S_kt accumulates into s.  A stage is freed after its V product, one tile later than its K product.
+  overlapped = f"""\
+    float s[{KT // 8}][4], scl[2];               // S of the current tile (then P), O's rescale for it
+    unsigned pa[{KT // 16}][4];                   // P of the previous tile as A fragments
+    {{
+      const int kt = 0, s0 = 0, st = j % {NS};
+      uc_mb_wait(KF + 8 * st, (j / {NS}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{s_gemm("st")}
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      {_acc_fence(sregs)}
+      if (nkt == 1 && tid == 0) uc_mb_arrive(QE + 8 * qb);    // the unit's last read of Q
+{_wgmma_softmax(p, KT, E, c2, False, defer=True)}
+{pack}
+    }}
+    for (int kt = 1; kt < nkt; kt++) {{
+      const int st = (j + kt) % {NS}, sp = (j + kt - 1) % {NS}, s0 = kt * {KT};
+      uc_mb_wait(KF + 8 * st, ((j + kt) / {NS}) & 1);
+      uc_mb_wait(VF + 8 * sp, ((j + kt - 1) / {NS}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{s_gemm("st")}
+{pv_gemm("sp")}
+      asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");   // S_kt is done; P V may still run
+      {_acc_fence(sregs)}
+      if (kt == nkt - 1 && tid == 0) uc_mb_arrive(QE + 8 * qb);
+{_wgmma_softmax(p, KT, E, c2, False, defer=True)}
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      {_acc_fence(oregs)} {_acc_fence(pregs, "r")} {_acc_fence(sregs)}
+      if (tid == 0) uc_mb_arrive(KE + 8 * sp);  // K and V of the previous tile are done
+      #pragma unroll
+      for (int i = 0; i < {E // 8}; i++) {{ O[i][0] *= scl[0]; O[i][1] *= scl[0]; O[i][2] *= scl[1]; O[i][3] *= scl[1]; }}
+{pack}
+    }}
+    {{
+      const int sp = (j + nkt - 1) % {NS};
+      uc_mb_wait(VF + 8 * sp, ((j + nkt - 1) / {NS}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{pv_gemm("sp")}
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      {_acc_fence(oregs)}
+      if (tid == 0) uc_mb_arrive(KE + 8 * sp);
+    }}
+    j += nkt;
+"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_ws_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  const int nunits = {p.G * gt};
+  const int wg = threadIdx.x >> 7, tid = threadIdx.x & 127;
+  // mbarriers: Q full/empty for the two Q buffers, then K full, V full, K+V empty per stage
+  const unsigned QF = sb + {bars}, QE = QF + 16, KF = QE + 16, VF = KF + {8 * NS}, KE = VF + {8 * NS};
+  if (threadIdx.x == 0) {{
+    for (int b = 0; b < 2; b++) {{ uc_mb_init(QF + 8 * b, 1); uc_mb_init(QE + 8 * b, {groups}); }}
+    for (int s = 0; s < {NS}; s++) {{ uc_mb_init(KF + 8 * s, 1); uc_mb_init(VF + 8 * s, 1); uc_mb_init(KE + 8 * s, {groups}); }}
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }}
+  __syncthreads();
+  if (wg == 0) {{                                // producer
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 {preg};");
+    if (tid == 0) {{
+      int j = 0, qi = 0;                         // K/V tiles and units so far: ring positions and phases
+      for (int u = blockIdx.x; u < nunits; u += gridDim.x, qi++) {{
+        {unit}
+        const int nkt = {nkt}, qb = qi & 1;
+        if (qi >= 2) uc_mb_wait(QE + 8 * qb, (qi / 2 - 1) & 1);
+        uc_mb_expect(QF + 8 * qb, {TQ * 128});
+        {tma(0, f"sb + qb * {TQ * 128}", "t0", "QF + 8 * qb")}
+        for (int kt = 0; kt < nkt; kt++, j++) {{
+          const int s = j % {NS};
+          if (j >= {NS}) uc_mb_wait(KE + 8 * s, (j / {NS} - 1) & 1);
+          uc_mb_expect(KF + 8 * s, {KT * 128});
+          {tma(1, f"sb + {ko} + s * {KT * 128}", f"kt * {KT}", "KF + 8 * s")}
+          uc_mb_expect(VF + 8 * s, {KT * 128});
+          {tma(2, f"sb + {vo} + s * {KT * 128}", f"kt * {KT}", "VF + 8 * s")}
+        }}
+      }}
+    }}
+    return;
+  }}
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 {creg};");
+  const int lane = threadIdx.x & 31, warp = (threadIdx.x >> 5) - 4, g = lane >> 2, t = lane & 3;
+  int j = 0, qi = 0;
+  for (int u = blockIdx.x; u < nunits; u += gridDim.x, qi++) {{
+    {unit}
+    const int nkt = {nkt}, qb = qi & 1;
+    const int row0 = t0 + warp * 16 + g;         // this thread's rows: row0 and row0 + 8
+    float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}};   // m: in log2 units
+    float O[{E // 8}][4];
+    #pragma unroll
+    for (int i = 0; i < {E // 2}; i++) O[i >> 2][i & 3] = 0.0f;
+    const uc_u64 dq0 = uc_wdesc(sb + qb * {TQ * 128} + (wg - 1) * 8192, 16, 1024);   // this warpgroup's 64 rows
+    uc_mb_wait(QF + 8 * qb, (qi / 2) & 1);
+{overlapped if p.overlap else plain}{_attention_ws_rows(em, p, so) if p.rows_out else _fwd_epilogue(em, p, params, E, log2=True)}  }}
+{"  if (tid == 0) asm volatile(" + chr(34) + "cp.async.bulk.wait_group 0;" + chr(34) + " ::: " + chr(34) + "memory" + chr(34) + ");" if p.rows_out else ""}
+"""
+
+
+def _attention_ws_rows(em: _Emitter, p: AttentionPlan, so: int) -> str:
+  """fwdlse's epilogue when [O | L] rows are contiguous f32 (AttentionPlan.rows_out): each warpgroup writes its 64
+  rows of O / l and L into shared memory as laid out in global memory, then one thread copies them out with one
+  bulk copy (64 (E + 1) floats, 16-byte aligned).  The per-element stores it replaces wrote 260-byte rows 4 bytes at
+  a time with index math per element: 84 of the kernel's 148 us on GPT-2's shape.  Same values as _fwd_epilogue."""
+  E, W = p.E, p.E + 1
+  c0, cg = p.rows_out
+  ln2 = _const(dtypes.f32, 0.6931471805599453)
+  return f"""\
+    {{
+      const unsigned sst = sb + {so} + (wg - 1) * {64 * W * 4};
+      float *stg = (float *)(smem + {so} + (wg - 1) * {64 * W * 4});
+      if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");   // the last unit's copy has read them
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      const int lr = (warp & 3) * 16 + g;         // the thread's first row among its warpgroup's 64
+      #pragma unroll
+      for (int i = 0; i < {E // 2}; i++) {{
+        const int r = (i >> 1) & 1, c = (i >> 2) * 8 + 2 * t + (i & 1);
+        stg[(lr + 8 * r) * {W} + c] = O[i >> 2][i & 3] / l[r];
+      }}
+      if (t == 0) {{
+        stg[lr * {W} + {E}] = (m[0] + log2f(l[0])) * {ln2};
+        stg[(lr + 8) * {W} + {E}] = (m[1] + log2f(l[1])) * {ln2};
+      }}
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // generic-proxy writes -> the bulk copy's reads
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      if (tid == 0) {{
+        float *dst = {em.buf[p.alloc.id]} + ({c0}ll + {cg}ll * vg + (long long)(t0 + 64 * (wg - 1)) * {W});
+        asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" :: "l"(dst), "r"(sst), "r"({64 * W * 4}) : "memory");
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      }}
+    }}
+"""
+
+
+def _wgmma_softmax(p: AttentionPlan, KT: int, E: int, c2: str, lse: bool, defer: bool = False) -> str:
+  """The online softmax of one KT-key tile of S (s[KT / 8][4], unscaled) in a wgmma accumulator: mask (causal, only
+  tiles past this warp's first query row), running max m (log2 units) and sum l of the thread's rows row0 and
+  row0 + 8, P = 2^(S c2 - m) in place of S, O rescaled (unless lse; defer: the factors go to scl[2] instead, for
+  when a wgmma still accumulates into O).  Needs s0 (the tile's first key), t0, warp (16 rows each from t0), row0, t."""
+  return f"""\
     {{
       float mx[2] = {{-INFINITY, -INFINITY}}, ms[2], sum[2] = {{0.0f, 0.0f}};
       // causal: mask only tiles whose last key lies past this warp's first query row
@@ -1281,12 +1525,10 @@ def _attention_wgmma(em: _Emitter, p: AttentionPlan, params) -> str:
         const float scale = mx[r] == m[r] ? 1.0f : uc_ex2(m[r] - mx[r]);
         l[r] = l[r] * scale + sum[r];
         m[r] = mx[r];
-        {"" if lse else f"#pragma unroll" + chr(10) + f"        for (int i = 0; i < {E // 8}; i++) {{ O[i][2 * r] *= scale; O[i][2 * r + 1] *= scale; }}"}
+        {"scl[r] = scale;" if defer else "" if lse else f"#pragma unroll" + chr(10) + f"        for (int i = 0; i < {E // 8}; i++) {{ O[i][2 * r] *= scale; O[i][2 * r + 1] *= scale; }}"}
       }}
     }}
-{pv}    __syncthreads();                             // every warpgroup is done with stage st before it is refilled
-  }}
-{_fwd_epilogue(em, p, params, E, log2=True)}"""
+"""
 
 
 def _acc_fence(regs: list[str], kind: str = "f") -> str:
@@ -1730,6 +1972,8 @@ def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
     return (_attention_dq if p.mode == "dq" else _attention_dkv)(em, p, params)
   if p.direct is not None:
     em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+    if p.ws:
+      return _attention_ws(em, p, params)
     # FlashAttention-3's intra-warpgroup overlap: correct, but 168 us vs 160 per GPT-2 layer on the H100 (two blocks
     # per SM already overlap one block's softmax with the other's tensor-core work): opt-in
     if p.wgmma and p.mode != "lse" and os.environ.get("UC_ATTN_WGMMA_PIPE", "0") == "1":

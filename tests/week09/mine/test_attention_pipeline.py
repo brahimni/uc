@@ -172,6 +172,7 @@ def test_wgmma_forward(monkeypatch, dtype, causal, T, tq, kt, pipe):
   import uc.runtime.cuda as rt
   monkeypatch.setenv("UC_ATTN_WGMMA_PIPE", pipe)
   monkeypatch.setenv("UC_CACHE_DIR", "")
+  monkeypatch.setattr(opt_gpu, "ATTN_WS", False)        # the cp.async kernels (test_attention_ws.py: the other)
   monkeypatch.setattr(opt_gpu, "ATTN_WGMMA_TQ", tq)
   monkeypatch.setattr(opt_gpu, "ATTN_WGMMA_KT", kt)
   srcs, orig = [], rt.render_launch

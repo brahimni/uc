@@ -125,6 +125,16 @@ class AttentionPlan:
   # sm_90 fused dq: each warp stages its 16 x D dq slab in shared memory in accumulator order and adds it into dq_acc
   # with one bulk reduce (cp.reduce.async.bulk); dq_acc is then laid out in that order (attention_dq_bulk_index)
   dq_bulk: bool = False
+  # sm_90 forward, warp-specialized (renderer_cuda._attention_ws): a producer warpgroup copies Q once and K, V tiles
+  # with TMA into `stages` buffers; TQ / 64 consumer warpgroups share them.  tcoords: per tensor map (q, k, v), what
+  # each dimension's coordinate is -- ("d",) the column, ("t",) the row, ("g",) vg, ("h", H) vg % H, ("b", H) vg / H
+  ws: bool = False
+  stages: int = 0
+  tcoords: tuple = ()
+  overlap: bool = False                       # ws: FlashAttention-3's intra-warpgroup overlap (S_j beside P_(j-1) V)
+  # ws, fwdlse: (c0, cg) when [O | L] goes to f32 rows alloc[c0 + cg vg + (E + 1) vt + (ve or E)] -- a warpgroup's 64
+  # rows are one contiguous run, staged in shared memory and written by one bulk copy (_attention_ws_rows)
+  rows_out: tuple | None = None
 
   @property
   def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
@@ -1040,6 +1050,104 @@ def attention_wgmma_plan(p: "AttentionPlan", arch: int) -> "AttentionPlan | None
   return replace(p, wgmma=True, TQ=tq, KT=kt, R=1)
 
 
+ATTN_WS = os.environ.get("UC_ATTN_WS", "1") != "0"
+ATTN_WS_KT = int(os.environ.get("UC_ATTN_WS_KT", "128"))       # keys per tile
+ATTN_WS_STAGES = int(os.environ.get("UC_ATTN_WS_STAGES", "3"))
+ATTN_WS_OVERLAP = os.environ.get("UC_ATTN_WS_OVERLAP", "1") != "0"
+ATTN_WS_ROWS = os.environ.get("UC_ATTN_WS_ROWS", "1") != "0"
+
+
+def _attention_tmap(d: tuple, vg: UOp, G: int, rows: int, box_rows: int) -> tuple | None:
+  """A TMA map over one of q, k, v read straight from a half buffer (AttentionPlan.direct: param, base(vg), row
+  stride), and the coordinate of each of its dimensions (AttentionPlan.tcoords), or None.  The base must be
+  c0 + cg vg, or c0 + cb (vg / H) + ch (vg % H) (GPT-2's q, k, v: heads side by side in the qkv GEMM's rows).  The
+  64 columns are the innermost dimension; the others are ordered by stride."""
+  pid, base, rs = d
+  c0, terms = 0, {}
+  for t in _flatten_add(simplify(base)):
+    if t.op is Ops.CONST:
+      c0 += t.arg
+      continue
+    x, c = (t.src[0], t.src[1].arg) if t.op is Ops.MUL and t.src[1].op is Ops.CONST else (t, 1)
+    if x is vg:
+      kind = ("g",)
+    elif x.op in (Ops.DIV, Ops.MOD) and x.src[0] is vg and x.src[1].op is Ops.CONST:
+      kind = ("b" if x.op is Ops.DIV else "h", x.src[1].arg)
+    else:
+      return None
+    if kind[0] in terms:
+      return None
+    terms[kind[0]] = (kind, c)
+  dims = [(("t",), rows, rs)]
+  if set(terms) == {"g"}:
+    dims.append((("g",), G, terms["g"][1]))
+  elif set(terms) == {"b", "h"}:
+    H = terms["h"][0][1]
+    if terms["b"][0][1] != H or G % H:
+      return None
+    dims += [(("h", H), H, terms["h"][1]), (("b", H), G // H, terms["b"][1])]
+  elif terms or G != 1:
+    return None
+  dims.sort(key=lambda x: x[2])
+  if c0 * 2 % 16 or any(s * 2 % 16 or s < 64 for _, _, s in dims):
+    return None
+  tm = TensorMap(pid, c0, (64,) + tuple(n for _, n, _ in dims), tuple(2 * s for _, _, s in dims),
+                 (64,) + tuple(box_rows if k == ("t",) else 1 for k, _, _ in dims))
+  return tm, (("d",),) + tuple(k for k, _, _ in dims)
+
+
+def _affine_terms(e: UOp, vars_: tuple) -> tuple[int, dict] | None:
+  """e = c0 + sum c_v v over distinct v in vars_, as (c0, {v: c_v}), or None."""
+  c0, terms = 0, {}
+  for t in _flatten_add(simplify(e)):
+    if t.op is Ops.CONST:
+      c0 += t.arg
+      continue
+    x, c = (t.src[0], t.src[1].arg) if t.op is Ops.MUL and t.src[1].op is Ops.CONST else (t, 1)
+    if x not in vars_ or x in terms:
+      return None
+    terms[x] = c
+  return c0, terms
+
+
+def _attention_rows_out(p: "AttentionPlan") -> tuple | None:
+  """AttentionPlan.rows_out for a fwdlse plan, or None."""
+  if p.mode != "fwdlse" or p.alloc.dtype != dtypes.f32 or p.val is not p.acc or p.idx2 is None:
+    return None
+  a, b = _affine_terms(p.idx, (p.vg, p.vt, p.ve)), _affine_terms(p.idx2, (p.vg, p.vt))
+  if a is None or b is None:
+    return None
+  (c0, t1), (c2, t2) = a, b
+  cg = t1.get(p.vg, 0)
+  if t1.get(p.vt) != p.E + 1 or t1.get(p.ve) != 1 or t2 != {k: v for k, v in t1.items() if k is not p.ve} or c2 != c0 + p.E:
+    return None
+  if c0 * 4 % 16 or cg * 4 % 16 or p.alloc.byte_offset % 16:
+    return None
+  return c0, cg
+
+
+def attention_ws_plan(p: "AttentionPlan", arch: int) -> "tuple[AttentionPlan, tuple] | None":
+  """The warp-specialized forward (renderer_cuda._attention_ws) and its TMA maps (q, k, v), or None: sm_90, fwd or
+  fwdlse, q/k/v straight from half buffers in a layout a map covers, D = E = 64, 128-query blocks, whole key tiles."""
+  kt = ATTN_WS_KT
+  if not (ATTN_WS and ATTN_WGMMA and arch >= 90 and p.direct is not None and p.mode in ("fwd", "fwdlse")
+          and p.half in HALVES and p.D == 64 and p.E == 64 and p.T % 128 == 0 and p.S % kt == 0):
+    return None
+  maps = [_attention_tmap(d, p.vg, p.G, n, box) for d, n, box in zip(p.direct, (p.T, p.S, p.S), (128, kt, kt))]
+  if any(m is None for m in maps):
+    return None
+  return (replace(p, wgmma=True, ws=True, TQ=128, KT=kt, R=1, stages=ATTN_WS_STAGES, tcoords=tuple(c for _, c in maps),
+                   overlap=ATTN_WS_OVERLAP, rows_out=_attention_rows_out(p) if ATTN_WS_ROWS else None),
+          tuple(m for m, _ in maps))
+
+
+def attention_ws_smem(p) -> int:
+  """Two Q buffers (TQ rows), `stages` K and V tiles (KT rows), 128 bytes a row; rows_out: the staged output rows,
+  TQ x (E + 1) f32; mbarriers; 1024 to align."""
+  rows = p.TQ * (p.E + 1) * 4 if p.rows_out else 0
+  return 128 * (2 * p.TQ + 2 * p.stages * p.KT) + rows + 8 * (4 + 3 * p.stages) + 1024
+
+
 ATTN_WGMMA_BWD = os.environ.get("UC_ATTN_WGMMA_BWD", "0") == "1"    # off: slower than mma.sync so far (582 vs 481 us)
 
 
@@ -1201,6 +1309,10 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
     if p.dq_out is not None:
       return _attention_dqkv(k, p, arch)
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
+    if (ws := attention_ws_plan(p, arch)) is not None:
+      wp, maps = ws
+      return GpuProgram([Launch(replace(k, plan=wp), min(p.G * (p.T // wp.TQ), sms), 128 * (1 + wp.TQ // 64),
+                                attention_ws_smem(wp), maps)], [], f"attention {p.mode}")
     if (wp := attention_wgmma_plan(p, arch)) is not None:
       return GpuProgram([Launch(replace(k, plan=wp), p.G * (p.T // wp.TQ), 2 * wp.TQ, attention_wgmma_smem(wp))], [],
                         f"attention {p.mode}")

@@ -1,0 +1,67 @@
+{
+  "f32": {
+    "screen": {
+      "forward": {
+        "step_mean": 53982.64,
+        "tokens_per_second": 53982.42044354715,
+        "mfu": 0.04696,
+        "val": 7.8113
+      },
+      "loss": {
+        "step_mean": 55093.08,
+        "tokens_per_second": 55092.80407844125,
+        "mfu": 0.04796,
+        "val": 7.8113
+      },
+      "graphs": {
+        "step_mean": 55255.2,
+        "tokens_per_second": 55254.63299400994,
+        "mfu": 0.048,
+        "val": 7.8113
+      },
+      "autotune": {
+        "step_mean": 55187.28,
+        "tokens_per_second": 55187.05050631765,
+        "mfu": 0.048,
+        "val": 7.8113
+      }
+    },
+    "best": "graphs",
+    "pairs": [
+      {
+        "uc": {
+          "step_mean": 59772.72,
+          "tokens_per_second": 59771.77132118913,
+          "mfu": 0.05184,
+          "val": 7.8111
+        },
+        "graphs": {
+          "step_mean": 55178.52,
+          "tokens_per_second": 55177.814377824594,
+          "mfu": 0.04788,
+          "val": 7.8113
+        }
+      },
+      {
+        "graphs": {
+          "step_mean": 55242.6,
+          "tokens_per_second": 55242.29300789302,
+          "mfu": 0.048,
+          "val": 7.8113
+        },
+        "uc": {
+          "step_mean": 59921.44,
+          "tokens_per_second": 59920.12335281733,
+          "mfu": 0.051879999999999996,
+          "val": 7.8111
+        }
+      }
+    ],
+    "gains": [
+      0.08325731990592944,
+      0.084678424631214
+    ],
+    "mean": 0.08396787226857172,
+    "sd": 0.0010048727880249588
+  }
+}

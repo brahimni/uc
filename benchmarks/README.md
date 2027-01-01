@@ -51,6 +51,28 @@ model's forward alone, which leaves the 50k-wide cross-entropy eager; that compa
 uc's bf16 losses track PyTorch's to about 1e-3; its f32 losses match PyTorch f32 to 1e-4 at every evaluation.
 Per-kernel profiling with `UC_PROFILE=1` adds event overhead; `benchmarks/uc_cupti.py` gives exact kernel times.
 
+## Counterbalanced results after the audit (2027-01-01, jobs 333381 and 333382)
+
+`benchmarks/compare.py` (wrapped by `compare.sh`) runs every configuration at full length in a fresh directory,
+validates each CSV and log, picks the fastest `torch.compile` mode, then alternates which side starts each round.
+Raw data: `results/counterbalanced/`.
+
+| precision | selected torch.compile | uc tok/s | torch tok/s | paired gains |
+|---|---|---:|---:|---|
+| bf16 | `max-autotune-no-cudagraphs` | 431.1k | 416.6k | +3.69%, +3.30% (mean +3.49%) |
+| f32 | `max-autotune` (CUDA graphs) | 59.8k | 55.2k | +8.33%, +8.47% (mean +8.40%) |
+
+What changed since job 332930:
+
+* **Warp-specialized attention backward** (`UC_ATTN_WS_BWD`, default only on the measured Hopper shape): a
+  producer warp streams Q, dO and statistics through a 3-stage ring. 370.5 us vs 415 us a layer; fwd+bwd is
+  476 us vs FlashAttention-2's 516 us (`runs/green/333439.out`).
+* **Vocabulary cross-entropy** (`UC_VOCAB_CE=1`, default): reads one target logit per row and reuses the online
+  max/sum in the projection gradient. 11.21 vs 11.47 ms a microbatch (`profile_vocab.py`). Keeping logits in
+  registers (`UC_VOCAB_FUSE=1`) and pairing GEMM clusters (`UC_GEMM_CLUSTER=all`) were not faster and stay off.
+* **Training-weighted GEMM profile** (`gemm_profile.py` on a `UC_PROFILE_CSV`): 294 GEMMs an update, 36.1 ms.
+  The transformer blocks take 26.0 ms, the vocabulary projection 3.56 ms and its dX/dW 3.15/3.35 ms.
+
 ## Running a fair comparison
 
 Every setting in `common.py` can be overridden from the environment (`BATCH`, `GRAD_ACCUM`, `TOTAL_TOKENS`,
@@ -73,8 +95,10 @@ promotes to f32, so the bias adds, layernorm, GELU, residual stream and loss sta
 optimizer step (gradient clipping plus both AdamW groups) is one replayed graph, `optim.FusedStep`;
 `UC_EAGER_OPT=1` runs the old host loop instead.
 
-Set `UC_DETERMINISTIC=1` for runs you compare: uc's only nondeterministic kernel is the embedding gradient's
-float atomic scatter-add, and this makes it bit-reproducible (int64 fixed point). With tiny batches the noise
+Set `UC_DETERMINISTIC=1` for runs you compare. It makes the embedding gradient's scatter-add fixed point (int64)
+and routes attention's dQ through the separate kernel that visits keys in a fixed order, instead of the fused
+backward's unordered float reductions. `python benchmarks/check_determinism.py` trains twice for 30 steps and
+compares SHA-256 hashes of every final parameter (job 333441: both `b631b47e...`, val 7.8148). With tiny batches the noise
 matters: at `BATCH=4 GRAD_ACCUM=1`, step 19 of 20 is chaotic. The early layers' gradients there change by 2-3x
 for a 1% change in the weights, in PyTorch as well. Identical uc runs without the flag then ended between 8.17
 and 8.24 validation loss (PyTorch: 8.161-8.164 across its SDPA backends). Through step 18 both track to 1e-4.

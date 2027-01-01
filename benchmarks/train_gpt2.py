@@ -60,9 +60,18 @@ train, val = Loader("train", B, T), Loader("val", B, T)
 out = pathlib.Path(__file__).parent / "out"; out.mkdir(exist_ok=True)
 def dev(a): return Tensor(a, device=DEV)
 
+# Select training steps only for the CUDA event profile. Validation and
+# compilation/warmup still run normally, outside the sampled region.
+profile_from = os.getenv("PROFILE_TRAIN_FROM")
+if profile_from is not None:
+  from uc.runtime import cuda
+  if not cuda._PROFILING or not 0 <= int(profile_from) < steps:
+    raise ValueError("PROFILE_TRAIN_FROM requires UC_PROFILE=1 and a valid step")
+
 with open(out / (os.environ.get("CSV_NAME") or ("uc_bf16.csv" if BF16 else "uc.csv")), "w", newline="") as f:
   log = csv.writer(f); log.writerow(["step", "tokens", "train_loss", "val_loss", "tok_per_s", "mfu"])
   for step in range(steps + 1):
+    if profile_from is not None: cuda._PROFILING = False
     vl = ""
     if step % HP["eval_every"] == 0 or step == steps:
       val.i, val.pos = 0, 0
@@ -70,6 +79,7 @@ with open(out / (os.environ.get("CSV_NAME") or ("uc_bf16.csv" if BF16 else "uc.c
       vl = sum(eval_step(*map(dev, val.next())).item() for _ in range(n)) / n
       print(f"step {step}/{steps}  val {vl:.4f}")
     if step == steps: break
+    if profile_from is not None: cuda._PROFILING = step >= int(profile_from)
     sync(DEV); t0 = time.perf_counter()
     for opt in opts: opt.lr = lr_at(step, steps)
     accs, losses = [], []

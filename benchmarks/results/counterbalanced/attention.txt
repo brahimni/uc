@@ -1,0 +1,59 @@
+snapshot taken 18:13:46
+...........                                                              [100%]
+11 passed, 84 deselected in 7.80s
+..                                                                       [100%]
+2 passed, 83 deselected in 2.96s
+..                                                                       [100%]
+2 passed, 83 deselected in 2.96s
+WS 0
+     414.7 us  attention dqkv
+     316.5 us  void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<6
+     132.4 us  void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false
+     105.4 us  attention fwdlse
+      34.7 us  void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<64, 128, 128, 
+      32.8 us  void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<64, 128, 128, 8, 4
+attention total per fwd+bwd: uc 520 us   torch 516 us   (1.01x)   [fwd = 25.8 GFLOP]
+WS 1
+     370.4 us  attention dqkv
+     316.6 us  void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<6
+     131.3 us  void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false
+     105.2 us  attention fwdlse
+      35.3 us  void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<64, 128, 128, 
+      32.6 us  void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<64, 128, 128, 8, 4
+attention total per fwd+bwd: uc 476 us   torch 516 us   (0.92x)   [fwd = 25.8 GFLOP]
+WS 1
+     370.7 us  attention dqkv
+     315.6 us  void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<6
+     129.7 us  void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false
+     105.3 us  attention fwdlse
+      35.1 us  void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<64, 128, 128, 
+      32.8 us  void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<64, 128, 128, 8, 4
+attention total per fwd+bwd: uc 476 us   torch 513 us   (0.93x)   [fwd = 25.8 GFLOP]
+WS 0
+     415.6 us  attention dqkv
+     316.0 us  void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<6
+     129.5 us  void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false
+     105.3 us  attention fwdlse
+      35.1 us  void pytorch_flash::flash_bwd_dot_do_o_kernel<true, Flash_bwd_kernel_traits<64, 128, 128, 
+      32.8 us  void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<64, 128, 128, 8, 4
+attention total per fwd+bwd: uc 521 us   torch 513 us   (1.01x)   [fwd = 25.8 GFLOP]
+name, uuid
+NVIDIA H100 80GB HBM3, GPU-b2815fa8-4c4c-dcdf-c32e-3b1be77669b9
+fused=1 round=1
+step 0/30  val 10.8877
+step     0  loss 10.8859  1k tok/s  MFU 0.1%
+step 10/30  val 8.2024
+step    10  loss 8.0813  419k tok/s  MFU 36.2%
+step 20/30  val 7.8989
+step    20  loss 7.5028  412k tok/s  MFU 35.6%
+step 30/30  val 7.8148
+b631b47e011d7a1af6a04e0193ad99d7272bcbba870aef547b25b2c454a444ab
+fused=1 round=2
+step 0/30  val 10.8877
+step     0  loss 10.8859  2k tok/s  MFU 0.2%
+step 10/30  val 8.2024
+step    10  loss 8.0813  418k tok/s  MFU 36.2%
+step 20/30  val 7.8989
+step    20  loss 7.5028  415k tok/s  MFU 35.9%
+step 30/30  val 7.8148
+b631b47e011d7a1af6a04e0193ad99d7272bcbba870aef547b25b2c454a444ab

@@ -93,14 +93,16 @@ def test_row_reductions_share_one_kernel(shape, axis):
 
 @gpu
 @pytest.mark.parametrize("R,C", [(64, 768), (33, 128)])
-def test_layernorm_statistics_computed_in_the_normalizing_kernel(monkeypatch, R, C):
+def test_layernorm_rows_in_one_kernel_each_way(monkeypatch, R, C):
   """Training reads a layernorm's mean and variance twice: the normalized output, then the backward.  The normalizing
   kernel computes both in its block and stores them (schedule._row_side_reduces): one read of x instead of three, two
-  kernels fewer, the same numbers."""
+  kernels fewer.  The backward's variance term, read by the mean's gradient and by dx, is recomputed in that one row
+  kernel instead of stored (schedule._unstore_row_locals): one kernel fewer.  The numbers do not change."""
   import uc.schedule as sch
   x, g, b, w = f32(R, C), f32(C), f32(C), f32(R, C)
-  def step(on):
-    monkeypatch.setattr(sch, "ROW_SIDE", on)
+  def step(side, local):
+    monkeypatch.setattr(sch, "ROW_SIDE", side)
+    monkeypatch.setattr(sch, "ROW_LOCAL", local)
     X, G, B = (Tensor(a, device="CUDA", requires_grad=True) for a in (x, g, b))
     stats.reset()
     ((X.layernorm() * G + B) * Tensor(w, device="CUDA")).sum().backward()
@@ -108,16 +110,20 @@ def test_layernorm_statistics_computed_in_the_normalizing_kernel(monkeypatch, R,
     return stats.kernels, out
   seen, orig = [], sch._row_side_item
   monkeypatch.setattr(sch, "_row_side_item", lambda *a: (seen.append(orig(*a)), seen[-1])[1])
-  n_on, on = step(True)
+  n_both, both = step(True, True)
   assert [len(it.kernel.row_side) for it in seen] == [2]
-  n_off, off = step(False)
-  assert n_on == n_off - 2
-  for a, c in zip(on, off):
-    np.testing.assert_array_equal(a, c)
+  n_side, side = step(True, False)
+  n_none, none = step(False, False)
+  assert n_side == n_none - 2 and n_both == n_side - 1, (n_both, n_side, n_none)
+  for got in (both, side):
+    for a, c in zip(got, none):
+      np.testing.assert_array_equal(a, c)
   mu, var = x.mean(-1, keepdims=True), x.var(-1, keepdims=True)
   xh = (x - mu) / np.sqrt(var + 1e-5)
-  close(on[1], (w * xh).sum(0), atol=1e-3)
-  close(on[2], w.sum(0), atol=1e-3)
+  dxh = w * g
+  close(both[0], (dxh - dxh.mean(-1, keepdims=True) - xh * (dxh * xh).mean(-1, keepdims=True)) / np.sqrt(var + 1e-5), atol=1e-3)
+  close(both[1], (w * xh).sum(0), atol=1e-3)
+  close(both[2], w.sum(0), atol=1e-3)
 
 
 @gpu

@@ -476,6 +476,9 @@ def _inline_row_reduces(mat_nodes: set[UOp], target_set: set[UOp], users_of: dic
         changed = True
 
 
+ROW_LOCAL = os.environ.get("UC_ROW_LOCAL", "1") != "0"
+
+
 def _row_fits(host: UOp, inl: set[UOp], mat_nodes: set[UOp], buf_allocs: dict, tensors: set[UOp]) -> object:
   """The lowering context of host with the nodes inl computed inside it, if that is a `row` kernel: its reductions all
   vary with the same rows, which are output ranges, and it has output columns of its own.  Else None."""
@@ -493,6 +496,43 @@ def _row_fits(host: UOp, inl: set[UOp], mat_nodes: set[UOp], buf_allocs: dict, t
   if not row or not row <= set(outs) or row == {x for x in outs if x.arg[0] > 1}:
     return None
   return ctx
+
+
+def _unstore_row_locals(mat_nodes: set[UOp], target_set: set[UOp], users_of: dict, buf_allocs: dict,
+                        tensors: set[UOp], keep: set[UOp]) -> bool:
+  """GPU scheduling rule: an elementwise value given a buffer for having several uses (_materialize_expensive_pointwise)
+  whose uses all sit in one `row` kernel -- inside its reductions and in its output -- is recomputed there instead.
+  A layernorm backward's variance term, coef(row) * (x - mean), is read by the sum that gives the mean's gradient and
+  again by dx: one block per row does both, reading x from L1 the second time, where the buffer cost a write and a
+  read of the whole tensor and a second kernel.  Returns whether anything changed (_inline_row_reduces may then find
+  reductions with one reader left)."""
+  def readers(t: UOp) -> set[UOp]:
+    out, seen, stack = set(), set(), list(users_of.get(t, ()))
+    while stack:
+      u = stack.pop()
+      if u in seen:
+        continue
+      seen.add(u)
+      if u in mat_nodes:
+        out.add(u)
+      else:
+        stack.extend(users_of.get(u, ()))
+    return out
+  changed = False
+  for t in sorted(mat_nodes, key=lambda u: -u._id):
+    if (t in target_set or t in keep or t.op in (Ops.REDUCE, Ops.CONTIGUOUS, Ops.SCATTER_ADD, Ops.ATTENTION)
+        or t.op is Ops.TENSOR or not t.src):
+      continue
+    rs = readers(t)
+    if len(rs) != 1:
+      continue
+    host = next(iter(rs))
+    if shape_of(host) != shape_of(t) or host in keep:
+      continue
+    if _row_fits(host, {t}, mat_nodes, buf_allocs, tensors) is not None:
+      mat_nodes.discard(t)
+      changed = True
+  return changed
 
 
 ROW_SIDE = os.environ.get("UC_ROW_SIDE", "1") != "0"
@@ -910,6 +950,11 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
         buf_allocs[n] = BufferAlloc(-n._id - 1, max(1, math.prod(shape_of(n))), n.dtype, device=dev)
     tensors = {n for n in nodes if n.op is Ops.TENSOR}
     _inline_row_reduces(mat_nodes, target_set, users_of, buf_allocs, tensors)
+    if ROW_LOCAL:       # attention's operands and statistics keep their buffers (read per tile by its kernels)
+      attn_in = {x for n in mat_nodes if n.op is Ops.ATTENTION for x in n.src}
+      attn_in |= {y for x in list(attn_in) for y in [_strip(x, (Ops.RESHAPE, Ops.PERMUTE, Ops.SHRINK, Ops.EXPAND, Ops.CONTIGUOUS, Ops.DETACH))]}
+      while _unstore_row_locals(mat_nodes, target_set, users_of, buf_allocs, tensors, attn_in):
+        _inline_row_reduces(mat_nodes, target_set, users_of, buf_allocs, tensors)
   row_hosts: dict[UOp, list[UOp]] = {}
   if gpu and ROW_SIDE and os.environ.get("UC_OPT") != "0":
     # softmax statistics keep their one-pass kernel (RowStatsPlan); attention reads its statistics per tile

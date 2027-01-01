@@ -355,6 +355,16 @@ class _Emitter:
       return self._simd_reduce(st, red[0], ind, declared, in_thread)
     pre, post, inner, body = [], [], {}, []
     for x in st.body:
+      if (isinstance(x, IfStmt) and len(x.body) == 1 and isinstance(x.body[0], StoreStmt)
+          and (vs := self._guarded_vec_store(x, st.range_uop, V, ind, declared, in_thread)) is not None):
+        # a store under a condition the lanes share (a row bound): the lanes fill the array, one guarded vector
+        # store after the loop (the bf16 copy beside a column sum: 2-byte stores before)
+        p_, arr, post_ = vs
+        pre += p_
+        post += post_
+        inner[id(x)] = f"{arr}[{r}] = {{val}};"
+        body.append(x)
+        continue
       rest = vec_rest(x.idx, st.range_uop, V) if isinstance(x, (LoadStmt, StoreStmt)) else None
       dt = x.alloc.dtype if rest is not None else None
       nbytes = min(16, V * dt.itemsize) if dt is not None else 0
@@ -379,10 +389,27 @@ class _Emitter:
         sub.add(x.out)
         lines.append(f"{ind}  {inner[id(x)]}")
       elif id(x) in inner:
-        lines.append(f"{ind}  " + inner[id(x)].replace("{val}", self.ref(x.val)))
+        lines.append(f"{ind}  " + inner[id(x)].replace("{val}", self.ref((x.body[0] if isinstance(x, IfStmt) else x).val)))
       else:
         lines += self.emit([x], ind + "  ", sub, in_thread)
     return pre + [f"{ind}#pragma unroll", f"{ind}for (int {r} = 0; {r} < {V}; {r}++) {{"] + lines + [f"{ind}}}"] + post
+
+  def _guarded_vec_store(self, x: IfStmt, lane: UOp, V: int, ind: str, declared: set[UOp], in_thread: bool):
+    """(pre lines, array, post lines) for IfStmt(cond, [store]) in a lane loop, when cond does not vary with the
+    lane (no lane range, no per-lane accumulator in it) and the store is at rest + lane; else None."""
+    st = x.body[0]
+    if any(u is lane or u.op is Ops.ACC for u in x.cond.toposort()):
+      return None
+    rest, dt = vec_rest(st.idx, lane, V), st.alloc.dtype
+    nbytes = min(16, V * dt.itemsize)
+    if rest is None or nbytes not in (8, 16) or (V * dt.itemsize) % nbytes:
+      return None
+    pre = self.emit(expr_stmts([rest, x.cond], self.params), ind, declared, in_thread)
+    arr, ct, step, vt = f"uc_vec{next(self.ctr)}", _ctype(dt), nbytes // dt.itemsize, "uint4" if nbytes == 16 else "uint2"
+    pre.append(f"{ind}__align__(16) {ct} {arr}[{V}];")
+    post = [f"{ind}if ({self.ref(x.cond)}) {{"] + [
+      f"{ind}  *({vt} *)&{self.buf[st.alloc.id]}[{self.ref(rest)} + {c}] = *({vt} *)&{arr}[{c}];" for c in range(0, V, step)] + [f"{ind}}}"]
+    return pre, arr, post
 
   @staticmethod
   def _serial_reduce(rs: ReduceStmt) -> bool:

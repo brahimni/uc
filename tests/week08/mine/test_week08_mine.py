@@ -7,6 +7,7 @@ from uc import Tensor, dtypes, stats
 from uc.errors import CompileError
 from uc.jit import jit
 from uc.renderer_cuda import render_launch
+from uc.uop import Ops
 from helpers import close, gpu_launches, needs_cuda, run_cuda, skip_if_shim
 
 pytestmark = [skip_if_shim]
@@ -124,6 +125,36 @@ def test_layernorm_rows_in_one_kernel_each_way(monkeypatch, R, C):
   close(both[0], (dxh - dxh.mean(-1, keepdims=True) - xh * (dxh * xh).mean(-1, keepdims=True)) / np.sqrt(var + 1e-5), atol=1e-3)
   close(both[1], (w * xh).sum(0), atol=1e-3)
   close(both[2], w.sum(0), atol=1e-3)
+
+
+@gpu
+def test_layernorm_kernel_also_stores_the_residual_stream(monkeypatch):
+  """A residual stream r = x + a + b + c + d (stored: it reads five buffers and has several readers) feeding a
+  layernorm: the layernorm's one kernel computes r, its statistics and its bf16 output, and stores r beside the
+  output for the other readers (schedule._row_side_reduces): no separate pass over r, the same numbers."""
+  import uc.schedule as sch
+  R, C = 48, 256
+  ins = [f32(R, C) for _ in range(5)]
+  g, bb, w, w2 = f32(C), f32(C), f32(R, C), f32(R, C)
+  def step(on):
+    monkeypatch.setattr(sch, "ROW_SIDE", on)
+    X = [Tensor(a, device="CUDA", requires_grad=True) for a in ins]
+    G = Tensor(g, device="CUDA", requires_grad=True)
+    r = X[0] + X[1] + X[2] + X[3] + X[4]
+    y = (r.layernorm() * G + Tensor(bb, device="CUDA")).cast(dtypes.bf16).cast(dtypes.f32)
+    stats.reset()
+    ((y * Tensor(w, device="CUDA")).sum() + (r * r * Tensor(w2, device="CUDA")).sum()).backward()
+    return stats.kernels, [t.grad.numpy() for t in X + [G]]
+  seen, orig = [], sch._row_side_item
+  monkeypatch.setattr(sch, "_row_side_item", lambda *a: (seen.append((a[2], orig(*a))), seen[-1][1])[1])
+  n_on, on = step(True)
+  assert any(any(r.op is not Ops.REDUCE for r in rs) for rs, _ in seen)        # r itself went into a host
+  n_off, off = step(False)
+  assert n_on < n_off
+  # the same arithmetic in the same order; the CUDA compiler contracts a * b + c into one FMA across statements
+  # (fmad=true), so recomputing r inline instead of loading it may move a value by an ulp
+  for a, c in zip(on, off):
+    np.testing.assert_allclose(a, c, rtol=1e-5, atol=1e-6)
 
 
 @gpu

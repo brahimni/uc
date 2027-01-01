@@ -495,7 +495,8 @@ def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgra
   for a in accs:                 # each reduction becomes one flat loop, shared out among the block's threads
     acc_ranges[a], flat = flat_loop(a.src[1:])
     m.update(_unravel(a.src[1:], flat))
-  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges))
+  more = tuple((a, _subst(i, m), _subst(v, m, acc_ranges)) for a, i, v in n.more)
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges), more=more)
   # row statistics stored once per row, after the block's loops: every thread holds the reduced value, and all of
   # them store the same word (uc.schedule._row_side_reduces)
   row_side = tuple((a, _subst(i, m), _subst(v, m, acc_ranges)) for a, i, v in k.row_side)
@@ -1185,14 +1186,16 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   n = _nest(k)
   if n.scatter:
     return replace(_scatter(k, n), kind="scatter")
-  accs = _nodes([n.val], Ops.ACC)
-  if not accs or n.cond is not None or n.more or os.environ.get("UC_OPT") == "0":
+  accs = _nodes([n.val] + [v for _, _, v in n.more], Ops.ACC)
+  if not accs or n.cond is not None or os.environ.get("UC_OPT") == "0":
     return replace(_map(k, n), kind="map" if not accs else "map+reduce")
 
   memo: dict = {}
   frees = {frozenset(r for r in free_ranges(a, memo) if r.arg[0] > 1) for a in accs}
   row = next(iter(frees)) if len(frees) == 1 and next(iter(frees)) <= set(n.outs) else None
-  if k.row_side:                 # the scheduler checked the reductions share one row; only `row` stores row values
+  # a row host (uc.schedule._row_side_reduces; map groups have no reductions): the scheduler checked its reductions
+  # share one row, and only `row` stores row values and several outputs beside them
+  if k.row_side or n.more:
     assert row is not None and not n.side, k.name
     return replace(_row(k, n, row, accs), kind="row")
   outs, red = _bound(n.outs), max(_bound(a.src[1:]) for a in accs)

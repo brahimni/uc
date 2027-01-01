@@ -536,19 +536,24 @@ def _unstore_row_locals(mat_nodes: set[UOp], target_set: set[UOp], users_of: dic
 
 
 ROW_SIDE = os.environ.get("UC_ROW_SIDE", "1") != "0"
+ROW_SIDE_FULL = os.environ.get("UC_ROW_SIDE_FULL", "1") != "0"    # 0: absorb reductions only, not elementwise values
 
 
 def _row_side_reduces(mat_nodes: set[UOp], users_of: dict, buf_allocs: dict, tensors: set[UOp],
                       exclude: set[UOp]) -> dict[UOp, list[UOp]]:
-  """GPU scheduling rule: a row reduction with several readers is computed inside the first reader that works on the
-  same rows, which also stores it, once per row, for the others (Kernel.row_side).  Returns host -> reductions.
+  """GPU scheduling rule: a stored value with several readers -- a row reduction, or an elementwise value of the
+  reader's shape -- is computed inside the first reader that works on the same rows, which also stores it for the
+  others: a reduction once per row (Kernel.row_side), an elementwise value beside its own output.  Returns host ->
+  absorbed nodes.
 
-  A layernorm's mean and variance are read by its normalized output and again by the backward's kernels, so
-  _inline_row_reduces (one reader) keeps them: three kernels, each reading x from memory -- mean, variance, then the
-  normalized row.  Here the normalized row's kernel computes both in its block, reading x once, and stores them.
-  Legal when the host's reductions all vary with the same rows and it has columns of its own (a `row` kernel), each
-  absorbed reduction is one accumulator at one index, and no other reader is computed before the host (none is an
-  ancestor of it): the readers are ordered after it (see the order below)."""
+  A layernorm's mean and variance are read by its normalized output and again by the backward, so
+  _inline_row_reduces (one reader) keeps them: three kernels, each reading x from memory.  Here the kernel of the
+  bf16 row the next GEMM reads computes both, and also writes what the backward reads (the f32 normalized row, or the
+  residual stream x + a + b feeding it): one pass over x.  Legal when the host's reductions all vary with the same
+  rows and it has columns of its own (a `row` kernel), each absorbed reduction is one accumulator at one index, each
+  absorbed elementwise value is computed at the host's own index, and no other reader is an ancestor of the host
+  (the readers are ordered after it: _order_after_hosts).  An absorbed host passes its nodes on to its new host.
+  Repeated until nothing changes: a value may fit only once the reductions it needs are in the same kernel."""
   absorbed: dict[UOp, UOp] = {}
   hosts: dict[UOp, list[UOp]] = {}
 
@@ -568,20 +573,43 @@ def _row_side_reduces(mat_nodes: set[UOp], users_of: dict, buf_allocs: dict, ten
   def fits(host: UOp, inl: set[UOp]) -> bool:
     if host in exclude or (ctx := _row_fits(host, inl, mat_nodes, buf_allocs, tensors)) is None:
       return False
-    return all(len(ks := [k for k in ctx.memo if k[0] is r]) == 1 and ctx.memo[ks[0]].op is Ops.ACC for r in inl)
+    outs = next(k[1] for k in ctx.memo if k[0] is (host.src[0] if host.op is Ops.CONTIGUOUS else host))
+    for r in inl:
+      keys = [k for k in ctx.memo if k[0] is r]
+      if r.op is Ops.REDUCE:
+        if len(keys) != 1 or ctx.memo[keys[0]].op is not Ops.ACC:
+          return False
+      elif not any(k[1] == outs for k in keys):
+        return False
+    return True
 
-  for r in sorted((n for n in mat_nodes if n.op is Ops.REDUCE and n not in exclude), key=lambda u: -u._id):
-    users = readers(r)
-    if len(users) < 2:
-      continue
-    for host in sorted(users, key=lambda u: u._id):
-      before = set(host.toposort())
-      if any(w in before for w in users if w is not host):
+  def candidate(n: UOp) -> bool:
+    if n in exclude or n in absorbed:
+      return False
+    if n.op is Ops.REDUCE:
+      return True
+    return ROW_SIDE_FULL and n.op not in (Ops.CONTIGUOUS, Ops.SCATTER_ADD, Ops.ATTENTION, Ops.TENSOR) and bool(n.src)
+
+  changed = True
+  while changed:
+    changed = False
+    for r in sorted((n for n in mat_nodes if candidate(n)), key=lambda u: -u._id):
+      users = readers(r)
+      if len(users) < 2:
         continue
-      if fits(host, set(hosts.get(host, ())) | {r}):
-        hosts.setdefault(host, []).append(r)
-        absorbed[r] = host
-        break
+      for host in sorted(users, key=lambda u: u._id):
+        if r.op is not Ops.REDUCE and shape_of(host) != shape_of(r):
+          continue
+        before = set(host.toposort())
+        if any(w in before for w in users if w is not host):
+          continue
+        inl = set(hosts.get(host, ())) | {r} | set(hosts.get(r, ()))
+        if fits(host, inl):
+          for x in hosts.pop(r, []) + [r]:
+            hosts.setdefault(host, []).append(x)
+            absorbed[x] = host
+          changed = True
+          break
   return hosts
 
 
@@ -639,19 +667,24 @@ def _order_after_hosts(mat_order: list[UOp], mat_nodes: set[UOp], host_of: dict[
 
 
 def _row_side_item(ki: int, m: UOp, rs: list[UOp], buf_allocs: dict, mat_nodes: set[UOp], nodes: set[UOp]) -> ScheduleItem:
-  """m's kernel with the reductions rs inlined, each also stored at its own index (Kernel.row_side)."""
+  """m's kernel with the nodes rs inlined and also stored: a reduction at its own index once per row
+  (Kernel.row_side), an elementwise value beside m's own store."""
   ctx = _KernelCtx(buf_allocs=buf_allocs)
   shape = shape_of(m)
   out_ranges = tuple(ctx.new_range(d) for d in shape)
   others = (mat_nodes - set(rs) - {m}) | {n for n in nodes if n.op is Ops.TENSOR}
   val = _lower_expr(m.src[0] if m.op is Ops.CONTIGUOUS else m, out_ranges, ctx, others)
   out_alloc, flat_out = buf_allocs[m], _flat_index(out_ranges, shape)
-  row_side = []
+  row_side, beside = [], []
   for r in rs:
-    (key,) = [k for k in ctx.memo if k[0] is r]
-    row_side.append((buf_allocs[r], simplify(_flat_index(key[1], shape_of(r))), ctx.memo[key]))
+    if r.op is Ops.REDUCE:                 # once per row
+      (key,) = [k for k in ctx.memo if k[0] is r]
+      row_side.append((buf_allocs[r], simplify(_flat_index(key[1], shape_of(r))), ctx.memo[key]))
+    else:                                  # an elementwise value of m's shape, at m's own index
+      beside.append((buf_allocs[r], ctx.memo[(r, out_ranges)]))
   allocs = [out_alloc] + [buf_allocs[r] for r in rs]
-  k = _build_kernel(f"s2_k_{ki}", out_ranges, [val, flat_out], ctx, lambda: [StoreStmt(out_alloc, flat_out, val)],
+  k = _build_kernel(f"s2_k_{ki}", out_ranges, [val, flat_out] + [v for _, v in beside], ctx,
+                    lambda: [StoreStmt(out_alloc, flat_out, val)] + [StoreStmt(a, flat_out, v) for a, v in beside],
                     extra_params=allocs)
   k = replace(k, row_side=tuple(row_side))
   ids = {a.id for a in allocs}

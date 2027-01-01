@@ -76,3 +76,47 @@ def _record(fn, kinds):
     kinds.append(prog.kind)
     return prog
   return wrapped
+
+
+def _sm90():
+  from uc.runtime import cuda
+  try:
+    return cuda.device("CUDA").arch >= 90
+  except Exception:
+    return False
+
+
+def _uc_grads(q, k, v, w, causal):
+  uq, uk, uv = (Tensor(x, device="CUDA").cast(dtypes.bf16).realize() for x in (q, k, v))
+  for t in (uq, uk, uv): t.requires_grad = True
+  uw = Tensor(w, device="CUDA").cast(dtypes.bf16).realize()
+  (uq.scaled_dot_product_attention(uk, uv, is_causal=causal) * uw).cast(dtypes.f32).sum().backward()
+  return [t.grad.cast(dtypes.f32).numpy() for t in (uq, uk, uv)]
+
+
+@skip_if_shim
+@pytest.mark.skipif(not _sm90(), reason="needs an sm_90 GPU (wgmma has no emulator)")
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("B,H,Hk,T", [(2, 4, 4, 64), (2, 4, 4, 256), (1, 12, 12, 1024), (2, 8, 2, 192)])
+def test_wgmma_backward_matches_mma(monkeypatch, causal, B, H, Hk, T):
+  """UC_ATTN_WGMMA_BWD=1 on sm_90: the fused backward runs on wgmma (renderer_cuda._attention_wgmma_dkv), with the
+  same algorithm and roundings as the mma.sync kernel, so the gradients agree to f32 summation order."""
+  import uc.opt_gpu as opt_gpu
+  from uc.runtime import cuda
+  monkeypatch.setattr(opt_gpu, "ATTN_WGMMA_BWD", True)
+  rng = np.random.default_rng(T + causal)
+  q = rng.standard_normal((B, H, T, 64)).astype(np.float32)
+  k, v = (rng.standard_normal((B, Hk, T, 64)).astype(np.float32) for _ in range(2))
+  w = rng.standard_normal((B, H, T, 64)).astype(np.float32)
+  srcs, orig = [], cuda.render_launch
+  monkeypatch.setattr(cuda, "render_launch", lambda l: (srcs.append(orig(l)), srcs[-1])[1])
+  monkeypatch.setenv("UC_CACHE_DIR", "")
+  got = _uc_grads(q, k, v, w, causal)
+  # grouped-query attention sums dK/dV over each group and computes dq apart (no fused dq): mma.sync there
+  assert any("uc_stmatrix4(sb" in s for s in srcs) == (H == Hk), "the wgmma backward runs for the fused dq"
+  monkeypatch.setattr(opt_gpu, "ATTN_WGMMA", False)
+  ref = _uc_grads(q + 0.0, k, v, w, causal)
+  for name, a, b in zip(("dq", "dk", "dv"), got, ref):
+    err = np.abs(a - b).max() / (np.abs(b).max() + 1e-6)
+    assert err < 1e-2, f"{name}: max difference {err:.3g} of max |grad|"
+

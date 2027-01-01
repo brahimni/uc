@@ -116,6 +116,7 @@ class AttentionPlan:
   # dS K into dq_acc (f32, zeroed first) with atomics, then a map stores dq from it.  dq_acc is set when mapping.
   dq_out: tuple | None = None                 # (BufferAlloc, idx(vg, vt, vd), val(acc))
   dq_acc: BufferAlloc | None = None
+  wgmma: bool = False                         # sm_90 forward: renderer_cuda._attention_wgmma (TQ = 64 per warpgroup)
 
   @property
   def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
@@ -953,6 +954,47 @@ def attention_bwd_smem(p) -> int:
   rows, and (dkv) two stages of the 64 queries' lse and delta."""
   return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + \
     (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0)     # fused dq: dS^T tile
+ATTN_WGMMA = os.environ.get("UC_ATTN_WGMMA", "1") != "0"
+ATTN_WGMMA_TQ = int(os.environ.get("UC_ATTN_WGMMA_TQ", "64"))     # queries per block: 64 per warpgroup
+ATTN_WGMMA_KT = int(os.environ.get("UC_ATTN_WGMMA_KT", "128"))    # keys per tile (64 or 128)
+
+
+def attention_wgmma_plan(p: "AttentionPlan", arch: int) -> "AttentionPlan | None":
+  """The wgmma forward for plan p, or None: sm_90, q/k/v straight from half buffers, D = E = 64 (one 128-byte
+  swizzled row), whole query and key tiles."""
+  if not (ATTN_WGMMA and arch >= 90 and p.direct is not None and p.mode in ("fwd", "lse", "fwdlse")
+          and p.half in HALVES and p.D == 64 and p.E == 64):
+    return None
+  tq, kt = ATTN_WGMMA_TQ, ATTN_WGMMA_KT
+  if p.T % tq or p.S % kt:
+    tq, kt = 64, 64
+  if p.T % tq or p.S % kt:
+    return None
+  return replace(p, wgmma=True, TQ=tq, KT=kt, R=1)
+
+
+ATTN_WGMMA_BWD = os.environ.get("UC_ATTN_WGMMA_BWD", "0") == "1"    # off: slower than mma.sync so far (582 vs 481 us)
+
+
+def attention_wgmma_bwd_plan(p: "AttentionPlan", arch: int) -> "AttentionPlan | None":
+  """The wgmma fused backward (renderer_cuda._attention_wgmma_dkv) for a fused dkv plan, or None: sm_90, q/k/v/dO
+  straight from half buffers, D = E = 64, 64-row tiles."""
+  if not (ATTN_WGMMA and ATTN_WGMMA_BWD and arch >= 90 and p.direct is not None and p.mode == "dkv"
+          and p.dq_out is not None and p.half in HALVES and p.D == 64 and p.E == 64 and p.T % 64 == 0 and p.S % 64 == 0):
+    return None
+  return replace(p, wgmma=True, TQ=64, KT=64, R=1)
+
+
+def attention_wgmma_bwd_smem(p) -> int:
+  """K, V, Q[2], dO[2], dS^T (64 rows of 128 bytes each), lse/delta [2][64] f32 each, plus 1024 to align."""
+  return 7 * 8192 + 4 * 64 * 4 + 1024
+
+
+def attention_wgmma_smem(p) -> int:
+  """Q (TQ rows) and two stages of K and V (KT rows), 128 bytes a row, plus 1024 to align the base for the swizzle."""
+  return 128 * (p.TQ + 2 * p.KT * (1 if p.mode == "lse" else 2)) + 1024
+
+
 ATTN_PIPE_KT = 64           # keys per tile: Q 64 x 72 + two stages of K and V 64 x 72 halves = 45 KB of shared
 ATTN_FWD_KT = int(os.environ.get("UC_ATTN_KT", str(ATTN_PIPE_KT)))    # the pipelined forward's (64 or 128)
 
@@ -1033,7 +1075,7 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
   return Kernel(name, list(ctx.params), [], plan=p)
 
 
-def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
+def _attention_dqkv(k: Kernel, p: AttentionPlan, arch: int = 80) -> GpuProgram:
   """The fused backward: zero dq_acc; the dkv kernel, which also adds dS K / sqrt(D) into dq_acc with atomics (each
   query row gets one add per 64-key block); then dq = val(dq_acc) into dq's own buffer.  FlashAttention-2's shape:
   S and dP are computed once per (key block, query tile), not once for dK/dV and again for dQ."""
@@ -1042,8 +1084,12 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
   r = _range(p.G * p.T * p.D, ExecScope.SERIAL)
   zero = _map(Kernel(f"{k.name}_dq0", [acc], []), _Nest((r,), acc, r, UOp.const(dtypes.f32, 0.0))).launches
   kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc))
-  main = (Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p)) if p.half == dtypes.f32 else
-          Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(p)))
+  if (wp := attention_wgmma_bwd_plan(kd.plan, arch)) is not None:
+    main = Launch(replace(kd, plan=wp), p.G * (p.S // 64), 128, attention_wgmma_bwd_smem(wp))
+  elif p.half == dtypes.f32:
+    main = Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p))
+  else:
+    main = Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(p))
   vg, vt, vd = (_range(n, ExecScope.SERIAL) for n in (p.G, p.T, p.D))
   load = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (acc.id, acc.size)), _flat_index((vg, vt, vd), (p.G, p.T, p.D))))
   val = _subst(dq_val, {p.acc: load})
@@ -1063,8 +1109,11 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
     if p.dq_out is not None:
-      return _attention_dqkv(k, p)
+      return _attention_dqkv(k, p, arch)
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
+    if (wp := attention_wgmma_plan(p, arch)) is not None:
+      return GpuProgram([Launch(replace(k, plan=wp), p.G * (p.T // wp.TQ), 2 * wp.TQ, attention_wgmma_smem(wp))], [],
+                        f"attention {p.mode}")
     if p.half == dtypes.f32:
       return GpuProgram([Launch(k, p.G * -(-rows // 64), ATTN_F32_BLOCK, attention_f32_smem(p))], [], f"attention {p.mode}")
     smem = 0 if p.direct is None else attention_bwd_smem(p) if p.mode in ("dq", "dkv") else attention_fwd_smem(p)

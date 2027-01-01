@@ -228,15 +228,26 @@ UC_FN void uc_tile(int t, int gm, int gn, int mt, int nt, int &m0, int &n0) {
 """
 
 
-def _wgmma(N: int, half: str, ta: int, tb: int, scale_d: str = "1") -> str:
-  """d[0:N/2] += A(64x16, descriptor da) B(16xN, descriptor db): one warpgroup, f32 accumulators in registers.
+def _wgmma(N: int, half: str, ta: int, tb: int, scale_d: str = "1", acc=lambda i: f"d[{i}]") -> str:
+  """acc(0..N/2) += A(64x16, descriptor da) B(16xN, descriptor db): one warpgroup, f32 accumulators in registers.
   scale_d: an int expression; 0 makes this one d = A B (the accumulator restarts)."""
   n = N // 2
   regs = ", ".join(f"%{i}" for i in range(n))
-  outs = ", ".join(f'"+f"(d[{i}])' for i in range(n))
+  outs = ", ".join(f'"+f"({acc(i)})' for i in range(n))
   return (f'asm volatile("{{\\n.reg .pred p;\\nsetp.ne.b32 p, %{n + 2}, 0;\\n"'
           f' "wgmma.mma_async.sync.aligned.m64n{N}k16.f32.{half}.{half} {{{regs}}}, %{n}, %{n + 1}, p, 1, 1, {ta}, {tb};\\n}}\\n"'
           f' : {outs} : "l"(da), "l"(db), "r"({scale_d}));')
+
+
+def _wgmma_ra(N: int, half: str, tb: int, acc, a: str = "a", scale_d: str = "1") -> str:
+  """acc(0..N/2) += A(64x16) B(16xN, descriptor db) with A in registers a[0..3]: each warp's 16 rows in mma.sync's
+  A-fragment layout, which is also the layout of a 64 x 16 slice of a wgmma accumulator."""
+  n = N // 2
+  regs = ", ".join(f"%{i}" for i in range(n))
+  outs = ", ".join(f'"+f"({acc(i)})' for i in range(n))
+  return (f'asm volatile("{{\\n.reg .pred p;\\nsetp.ne.b32 p, %{n + 5}, 0;\\n"'
+          f' "wgmma.mma_async.sync.aligned.m64n{N}k16.f32.{half}.{half} {{{regs}}}, {{%{n}, %{n + 1}, %{n + 2}, %{n + 3}}}, %{n + 4}, p, 1, 1, {tb};\\n}}\\n"'
+          f' : {outs} : "r"({a}[0]), "r"({a}[1]), "r"({a}[2]), "r"({a}[3]), "l"(db), "r"({scale_d}));')
 
 
 _WRAP = {Ops.ADD: "uc_iadd", Ops.SUB: "uc_isub", Ops.MUL: "uc_imul"}
@@ -1052,6 +1063,142 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
 """
 
 
+def _attention_wgmma(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper forward (FlashAttention-3's core, without warp specialization): each warpgroup owns 64 query rows.
+  S = Q K^T is one chain of wgmma reading Q and K straight from shared memory; the online softmax runs on its
+  accumulators; O += P V is a chain of wgmma with P in registers (a 64 x 16 slice of S's accumulator layout is the
+  A-fragment layout) and V from shared memory as stored, [key][e] (MN-major: the instruction transposes).  With
+  mma.sync every warp re-read the whole K and V tiles through ldmatrix; wgmma reads each once per warpgroup.
+
+  Tiles are 64 halves wide (D = E = 64): one 128-byte row each, copied by cp.async in 16-byte chunks to the
+  128-byte swizzle wgmma and TMA use (chunk c of row r at r * 128 + (c ^ r % 8) * 16), two stages deep.  Shared
+  layout from a 1024-aligned base: Q (TQ rows), K[2], V[2] (KT rows each)."""
+  lse = p.mode == "lse"
+  KT, D, E, TQ = p.KT, p.D, p.E, p.TQ
+  assert D == 64 and E == 64 and TQ % 64 == 0 and KT % 64 == 0
+  nth, half = 2 * TQ, "bf16" if p.half == dtypes.bf16 else "f16"
+  to_half = _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs) = p.direct
+  bases = "\n".join(em.emit(expr_stmts([qb, kb] + ([] if lse else [vb]), params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda off, src, rs, rows, row0: f"""\
+    {_chunks(rows * 8, nth)}
+      const int r = c >> 3, q = c & 7;
+      uc_cp16(smem + {off} + r * 128 + ((q ^ (r & 7)) << 4), {src} + {rs}ll * ({row0} + r) + q * 8);
+    }}"""
+  ko, vo = TQ * 128, TQ * 128 + 2 * KT * 128
+  issue = lambda st, s0: copy(f"{ko} + {st} * {KT * 128}", "gk", krs, KT, s0) + \
+    ("" if lse else "\n" + copy(f"{vo} + {st} * {KT * 128}", "gv", vrs, KT, s0))
+  nkt = f"(t0 + {TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
+  order = (f"const int gt = {p.T // TQ}, vg = blockIdx.x % {p.G}, t0 = (gt - 1 - blockIdx.x / {p.G}) * {TQ};"
+           if p.causal else f"const int gt = {p.T // TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {TQ};")
+  c2 = _const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)     # softmax scale x log2(e)
+  sacc = lambda i: f"s[{i >> 2}][{i & 3}]"
+  oacc = lambda i: f"O[{i >> 2}][{i & 3}]"
+  pv = "" if lse else f"""\
+    unsigned pa[{KT // 16}][4];                   // P as A fragments: keys 16 j .. 16 j + 15
+    #pragma unroll
+    for (int j = 0; j < {KT // 16}; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) pa[j][r] = {to_half}x2(s[2 * j + (r >> 1)][2 * (r & 1)], s[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+    {{
+      const uc_u64 dv0 = uc_wdesc(sb + {vo} + st * {KT * 128}, {KT * 128}, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int j = 0; j < {KT // 16}; j++) {{       // O += P[:, 16 j..] V[16 j.., :]: 16 key rows = 2048 bytes
+        const uc_u64 db = dv0 + (uc_u64)(j * 128);
+        {_wgmma_ra(E, half, 1, oacc, "pa[j]")}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}
+"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_wgmma_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  {order}
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, wg = threadIdx.x >> 7;
+  const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}{"" if lse else f", *gv = {ptr(vid, vb)}"};
+  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}};   // m: in log2 units
+  float O[{E // 8}][4];
+  #pragma unroll
+  for (int i = 0; i < {E // 2}; i++) O[i >> 2][i & 3] = 0.0f;
+{copy("0", "gq", qrs, TQ, "t0")}
+{issue("0", "0")}
+  uc_cp_commit();
+  const uc_u64 dq0 = uc_wdesc(sb + wg * 8192, 16, 1024);    // this warpgroup's 64 query rows, K-major
+  const int nkt = {nkt};
+  for (int kt = 0; kt < nkt; kt++) {{
+    const int st = kt & 1, s0 = kt * {KT};
+    if (kt + 1 < nkt) {{
+{issue("(st ^ 1)", "s0 + " + str(KT))}
+      uc_cp_commit();
+      uc_cp_wait<1>();
+    }} else {{
+      uc_cp_wait<0>();
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // cp.async writes -> wgmma's (async proxy) reads
+    __syncthreads();
+    float s[{KT // 8}][4];                       // S = Q K^T (unscaled), then P
+    {{
+      const uc_u64 dk0 = uc_wdesc(sb + {ko} + st * {KT * 128}, 16, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < {D // 16}; kk++) {{      // k16 step: 32 bytes along the swizzled 128-byte rows
+        const uc_u64 da = dq0 + (uc_u64)(kk * 2), db = dk0 + (uc_u64)(kk * 2);
+        {_wgmma(KT, half, 0, 0, "kk", sacc)}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}
+    {{
+      float mx[2] = {{-INFINITY, -INFINITY}}, ms[2], sum[2] = {{0.0f, 0.0f}};
+      // causal: mask only tiles whose last key lies past this warp's first query row
+      const bool diag = {f"s0 + {KT - 1} > t0 + warp * 16" if p.causal else "false"};
+      if (diag) {{
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) {{
+          const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+          const float v = key <= row0 + 8 * r ? s[i >> 2][i & 3] : -INFINITY;
+          s[i >> 2][i & 3] = v;
+          mx[r] = fmaxf(mx[r], v);
+        }}
+      }} else {{
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) mx[(i >> 1) & 1] = fmaxf(mx[(i >> 1) & 1], s[i >> 2][i & 3]);
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{              // a row of S is spread over the 4 lanes that share g
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 1));
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 2));
+        mx[r] = fmaxf(m[r], mx[r] * {c2});        // the running max, in log2 units
+        ms[r] = mx[r] == -INFINITY ? 0.0f : mx[r];   // no key yet: 2^(-inf - 0) = 0, not 2^(-inf + inf)
+      }}
+      #pragma unroll
+      for (int i = 0; i < {KT // 2}; i++) {{
+        const int r = (i >> 1) & 1;
+        const float v = uc_ex2(fmaf(s[i >> 2][i & 3], {c2}, -ms[r]));
+        s[i >> 2][i & 3] = v;
+        sum[r] += v;
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{
+        sum[r] += uc_shfl(sum[r], 1);
+        sum[r] += uc_shfl(sum[r], 2);
+        const float scale = mx[r] == m[r] ? 1.0f : uc_ex2(m[r] - mx[r]);
+        l[r] = l[r] * scale + sum[r];
+        m[r] = mx[r];
+        {"" if lse else f"#pragma unroll" + chr(10) + f"        for (int i = 0; i < {E // 8}; i++) {{ O[i][2 * r] *= scale; O[i][2 * r + 1] *= scale; }}"}
+      }}
+    }}
+{pv}    __syncthreads();                             // every warpgroup is done with stage st before it is refilled
+  }}
+{_fwd_epilogue(em, p, params, E, log2=True)}"""
+
+
 # f32 attention: the same online-softmax algorithm and modes on the ordinary cores (f32 FMAs; PyTorch's f32 SDPA
 # runs xFormers' memory-efficient kernels the same way).  One block of 256 threads per 64 x 64 tile.  Thread
 # (ty, tx) = (tid / 16, tid % 16) owns 4 consecutive rows (ty*4 + r) and the 4 strided columns tx + 16 c, of the
@@ -1313,11 +1460,11 @@ def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
     return _attention_f32(em, p, params)
   if p.mode in ("dq", "dkv"):
     if p.direct is not None:
-      return _attention_bwd_pipe(em, p, params)
+      return (_attention_wgmma_dkv if p.wgmma else _attention_bwd_pipe)(em, p, params)
     return (_attention_dq if p.mode == "dq" else _attention_dkv)(em, p, params)
   if p.direct is not None:
     em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
-    return _attention_pipe(em, p, params)
+    return (_attention_wgmma if p.wgmma else _attention_pipe)(em, p, params)
   lse = p.mode == "lse"
   em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
   D, E = -(-p.D // 16) * 16, -(-p.E // 8) * 8
@@ -1560,10 +1707,14 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   # own rows (fixed) and streamed rows: (name, pitch, ptr, row stride, width)
   own = [("SA", pd, "gq", qrs, D), ("SB", pe, "go", ors, E)] if dq else [("SA", pd, "gk", krs, D), ("SB", pe, "gv", vrs, E)]
   strm = [("SX", pd, "gk", krs, D), ("SY", pe, "gv", vrs, E)] if dq else [("SX", pd, "gq", qrs, D), ("SY", pe, "go", ors, E)]
+  # timing experiments only (results invalid): UC_ATTN_BWD_SKIP=stats,atomics,dq,exp (any subset)
+  skip = set(os.environ.get("UC_ATTN_BWD_SKIP", "").split(","))
+  stats_body = ("      SL[ST][i] = 0.0f; SD[ST][i] = 0.0f;" if "stats" in skip else
+                _row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e)))
   stats = "" if dq else f"""
     for (int i = threadIdx.x; i < {KT}; i += {em.block}) {{
       const int vt = S0 + i;
-{_row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e))}
+{stats_body}
     }}"""
   issue = lambda st, s0: "\n".join(copy(f"{n}[{st}]", pt, g, rs, KT, w, s0) for n, pt, g, rs, w in strm) + stats.replace("ST", st).replace("S0", s0)
   row_own = "t0" if dq else "k0"
@@ -1586,6 +1737,8 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     pexpr = "uc_ex2(fmaf(s[i >> 2][i & 3], {sc2}, -SL[st][ql]))"      # SL: lse in log2 units, scaled when staged
     dsexpr = "pv * (dp[i >> 2][i & 3] - SD[st][ql])"
   pexpr = pexpr.replace("{sc2}", sc2)
+  if "exp" in skip:
+    pexpr = "s[i >> 2][i & 3]"
   def frag_mma(acc, n, src, tile, pitch):           # acc[i] += F (KT wide, from C fragments) x tile[k][n] (ldmatrix.trans)
     return f"""\
     #pragma unroll
@@ -1633,7 +1786,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     accs = f"float acc1[{D // 8}][4], acc2[{E // 8}][4];"
     zero = f"for (int i = 0; i < {D // 8 * 4}; i++) acc1[i >> 2][i & 3] = 0.0f;\n  for (int i = 0; i < {E // 8 * 4}; i++) acc2[i >> 2][i & 3] = 0.0f;"
     upd = frag_mma("acc2", E // 8, "s", "SY[st]", pe) + "\n" + frag_mma("acc1", D // 8, "dp", "SX[st]", pd)
-    if p.dq_acc is not None:
+    if p.dq_acc is not None and "dq" not in skip:
       dqa = em.buf[p.dq_acc.id]
       nq, W = KT // 16, TQ // 16                  # query slices of a tile; warps
       assert W % nq == 0 and D % (8 * (W // nq)) == 0, (TQ, KT, D)
@@ -1677,7 +1830,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
         #pragma unroll
         for (int rr = 0; rr < 2; rr++) {{
           const int q = s0 + qs + g + 8 * rr, d = c0 + i * 8 + 2 * t;
-          uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dqp[i][2 * rr], dqp[i][2 * rr + 1]);
+          {"if (__float_as_uint(dqp[i][2 * rr]) == 0x7fffffffu) " if "atomics" in skip else ""}uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dqp[i][2 * rr], dqp[i][2 * rr + 1]);
         }}
       }}
     }}"""
@@ -1764,6 +1917,167 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
 {softmax}
 {upd}
     __syncthreads();
+  }}
+{epi}
+"""
+
+
+def _attention_wgmma_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper fused backward (dkv + dq, FlashAttention-2's algorithm on wgmma): one warpgroup owns 64 keys (K, V
+  rows in shared memory) and streams 64-query tiles of Q, dO, lse and delta, two stages deep.  Per tile:
+    S^T = K Q^T, dP^T = V dO^T          wgmma, A = own rows, B = the tile (both K-major, straight from shared)
+    P^T = exp2(S^T c - L), dS^T = P^T (dP^T - delta)        on the accumulators
+    dV += P^T dO, dK += dS^T Q           wgmma, A = P^T / dS^T in registers, B = the tile MN-major (transposed)
+    dQ_part = dS K                       wgmma, A = dS^T written to shared by stmatrix (MN-major), B = own K rows
+  then dQ_part is added into dq_acc (f32) with atomics, one add per query row, column pair and 64 keys.  With
+  mma.sync each warp re-read the streamed tiles through ldmatrix for every product; wgmma reads them once per
+  warpgroup.  Shared (from a 1024-aligned base, 128-byte swizzled rows): K, V, Q[2], dO[2], dS^T, then lse/delta."""
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  KT, D, E, TQ = p.KT, p.D, p.E, p.TQ
+  assert D == 64 and E == 64 and TQ == 64 and KT == 64 and p.dq_acc is not None
+  half, h = ("bf16" if p.half == dtypes.bf16 else "f16"), _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs), (oid, ob, ors) = p.direct
+  l2e = 1.4426950408889634
+  sc2 = _const(dtypes.f32, p.D ** -0.5 * l2e)
+  bases = "\n".join(em.emit(expr_stmts([qb, kb, vb, ob], params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda off, src, rs, row0: f"""\
+    {_chunks(64 * 8, 128)}
+      const int r = c >> 3, q = c & 7;
+      uc_cp16(smem + {off} + r * 128 + ((q ^ (r & 7)) << 4), {src} + {rs}ll * ({row0} + r) + q * 8);
+    }}"""
+  OK_, OV, OQ, OO, OS, OL = 0, 8192, 16384, 32768, 49152, 57344       # byte offsets
+  stats = f"""
+    for (int i = threadIdx.x; i < 64; i += 128) {{
+      const int vt = S0 + i;
+{_row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e))}
+    }}"""
+  issue = lambda st, s0: (copy(f"{OQ} + {st} * 8192", "gq", qrs, s0) + "\n" + copy(f"{OO} + {st} * 8192", "go", ors, s0) +
+                          stats.replace("ST", st).replace("S0", s0))
+  keep = "row0 + 8 * r <= qq" if p.causal else "true"
+  def softmax_loop(keep: str, ind: str) -> str:
+    pv = f"uc_ex2(fmaf(s[i >> 2][i & 3], {sc2}, -SL[st][ql]))"
+    return f"""\
+{ind}#pragma unroll
+{ind}for (int i = 0; i < 32; i++) {{
+{ind}  const int r = (i >> 1) & 1, ql = (i >> 2) * 8 + 2 * t + (i & 1), qq = s0 + ql;
+{ind}  const float pv = {f"({keep}) ? {pv} : 0.0f" if keep != "true" else pv};
+{ind}  s[i >> 2][i & 3] = pv; dp[i >> 2][i & 3] = pv * (dp[i >> 2][i & 3] - SD[st][ql]);
+{ind}}}"""
+  softmax = (f"""\
+    if (k0 + warp * 16 + 15 <= s0) {{            // the whole tile lies at or after this warp's keys: no mask
+{softmax_loop("true", "      ")}
+    }} else {{
+{softmax_loop(keep, "      ")}
+    }}""" if p.causal else softmax_loop("true", "    "))
+  acc = lambda name: (lambda i: f"{name}[{i >> 2}][{i & 3}]")
+  dqa = em.buf[p.dq_acc.id]
+  order = (f"const int vg = blockIdx.x % {p.G}, k0 = blockIdx.x / {p.G} * 64;      // longest first: k0 = 0 has every query"
+           if p.causal else f"const int gb = {p.S // 64}, vg = blockIdx.x / gb, k0 = blockIdx.x % gb * 64;")
+  epi = f"""  #pragma unroll
+  for (int i = 0; i < 32; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)};
+{_store_at(em, p, params, p.idx, "    ")}
+  }}
+  #pragma unroll
+  for (int i = 0; i < 32; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, ve = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc2[i >> 2][i & 3];
+{_store_at(em, p, params, p.idx2, "    ")}
+  }}"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_wgmma_bwd_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  float (*SL)[64] = (float (*)[64])(smem + {OL}), (*SD)[64] = SL + 2;
+  {order}
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int row0 = k0 + warp * 16 + g;           // this thread's keys: row0 and row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}, *gv = {ptr(vid, vb)}, *go = {ptr(oid, ob)};
+  float acc1[8][4], acc2[8][4];                  // dK, dV
+  #pragma unroll
+  for (int i = 0; i < 32; i++) {{ acc1[i >> 2][i & 3] = 0.0f; acc2[i >> 2][i & 3] = 0.0f; }}
+{copy(OK_, "gk", krs, "k0")}
+{copy(OV, "gv", vrs, "k0")}
+  const int kt0 = {"k0 / 64" if p.causal else "0"}, nkt = {p.T // 64};
+{issue("0", "kt0 * 64")}
+  uc_cp_commit();
+  const uc_u64 dk_a = uc_wdesc(sb + {OK_}, 16, 1024), dv_a = uc_wdesc(sb + {OV}, 16, 1024);    // own rows, K-major
+  const uc_u64 dk_b = uc_wdesc(sb + {OK_}, 8192, 1024), ds_a = uc_wdesc(sb + {OS}, 8192, 1024);  // MN-major
+  for (int kt = kt0; kt < nkt; kt++) {{
+    const int st = (kt - kt0) & 1, s0 = kt * 64;
+    if (kt + 1 < nkt) {{
+{issue("(st ^ 1)", "s0 + 64")}
+      uc_cp_commit();
+      uc_cp_wait<1>();
+    }} else {{
+      uc_cp_wait<0>();
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // cp.async writes -> wgmma's (async proxy) reads
+    __syncthreads();
+    float s[8][4], dp[8][4];                     // S^T then P^T; dP^T then dS^T (rows: keys, columns: queries)
+    {{
+      const uc_u64 dq_b = uc_wdesc(sb + {OQ} + st * 8192, 16, 1024), do_b = uc_wdesc(sb + {OO} + st * 8192, 16, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{
+        const uc_u64 da = dk_a + (uc_u64)(kk * 2), db = dq_b + (uc_u64)(kk * 2);
+        {_wgmma(64, half, 0, 0, "kk", acc("s"))}
+      }}
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{
+        const uc_u64 da = dv_a + (uc_u64)(kk * 2), db = do_b + (uc_u64)(kk * 2);
+        {_wgmma(64, half, 0, 0, "kk", acc("dp"))}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}
+{softmax}
+    unsigned pa[4][4], sa[4][4];                 // P^T, dS^T as A fragments: queries 16 j .. 16 j + 15
+    #pragma unroll
+    for (int j = 0; j < 4; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) {{
+        pa[j][r] = {h}x2(s[2 * j + (r >> 1)][2 * (r & 1)], s[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+        sa[j][r] = {h}x2(dp[2 * j + (r >> 1)][2 * (r & 1)], dp[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+      }}
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {{               // dS^T -> shared [key][query]: a 16 x 16 block per stmatrix
+      const int mi = lane >> 3, rr = warp * 16 + 8 * (mi & 1) + (lane & 7), cc = 16 * j + 8 * (mi >> 1);
+      uc_stmatrix4(sb + {OS} + rr * 128 + (((cc >> 3) ^ (rr & 7)) << 4), sa[j]);
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // stmatrix writes -> wgmma's reads
+    __syncthreads();
+    float dq[8][4];                              // dS K over this block's 64 keys: 64 queries x D
+    {{
+      const uc_u64 do_m = uc_wdesc(sb + {OO} + st * 8192, 8192, 1024), dq_m = uc_wdesc(sb + {OQ} + st * 8192, 8192, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int j = 0; j < 4; j++) {{             // dV += P^T[:, 16 j..] dO[16 j.., :]: 16 query rows = 2048 bytes
+        const uc_u64 db = do_m + (uc_u64)(j * 128);
+        {_wgmma_ra(64, half, 1, acc("acc2"), "pa[j]")}
+      }}
+      #pragma unroll
+      for (int j = 0; j < 4; j++) {{             // dK += dS^T[:, 16 j..] Q[16 j.., :]
+        const uc_u64 db = dq_m + (uc_u64)(j * 128);
+        {_wgmma_ra(64, half, 1, acc("acc1"), "sa[j]")}
+      }}
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{          // dQ = dS[:, 16 kk..] K[16 kk.., :]: A = dS^T stored [key][query]
+        const uc_u64 da = ds_a + (uc_u64)(kk * 128), db = dk_b + (uc_u64)(kk * 128);
+        {_wgmma(64, half, 1, 1, "kk", acc("dq"))}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}
+    #pragma unroll
+    for (int i = 0; i < 32; i += 2) {{            // rows: the tile's queries; columns: D
+      const int q = s0 + warp * 16 + g + 8 * ((i >> 1) & 1), d = (i >> 2) * 8 + 2 * t;
+      uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dq[i >> 2][i & 3], dq[i >> 2][(i & 3) + 1]);
+    }}
+    __syncthreads();                             // stage st and the dS^T tile are free for the next tile
   }}
 {epi}
 """
@@ -1903,9 +2217,13 @@ def render_launch(launch: Launch) -> str:
     body, tc = "\n".join(em.emit(k.body, "  ", set(), False)) + "\n", False
   args = ", ".join([f"{_ctype(a.dtype)} *__restrict__ {em.buf[a.id]}" for a in k.params] +
                    [f"const __grid_constant__ uc_tmap tm{i}" for i in range(len(launch.tmaps))])
-  hopper = HOPPER_PREAMBLE if launch.tmaps else ""
+  wg_attn = isinstance(k.plan, AttentionPlan) and k.plan.wgmma
+  hopper = HOPPER_PREAMBLE if launch.tmaps or wg_attn else ""
   bounds_ = f" __launch_bounds__({launch.block}, 1)" if launch.tmaps else ""
-  if isinstance(k.plan, AttentionPlan) and k.plan.direct is not None:
+  if wg_attn:
+    minb = os.environ.get("UC_ATTN_WGMMA_BWD_MINB" if k.plan.mode == "dkv" else "UC_ATTN_WGMMA_MINB", "")
+    bounds_ = f" __launch_bounds__({launch.block}{', ' + minb if minb else ''})"
+  elif isinstance(k.plan, AttentionPlan) and k.plan.direct is not None:
     # cap registers for more blocks per SM: measured on the H100, dq 126 -> 136 TF/s at 3 blocks, the forward +2% at
     # 4; dkv is slower capped (248 registers uncapped).  UC_ATTN_MINB_<MODE>=n overrides.
     fwd_minb = "4" if k.plan.R == 1 else "2"         # R = 2: ~170 registers (two tiles' S and O)

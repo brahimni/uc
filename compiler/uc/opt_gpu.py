@@ -67,6 +67,25 @@ class GemmPlan:
 
 
 @dataclass(frozen=True)
+class RowStatsPlan:
+  """Softmax statistics of rows of a half buffer x (R rows of C, contiguous): m = max_k x[r, k] and
+  s = sum_k exp2((x[r, k] - m) * c), in one pass -- the online softmax: a running (max, sum) pair, the sum rescaled
+  by exp2((m_old - m_new) * c) when the max grows.  The max-then-sum pair of two row kernels read the row twice;
+  GPT-2's loss reads 16384 x 50304 logits.  One block of 256 threads per row, 16-byte loads."""
+  R: int
+  C: int
+  x: int                       # buffer ids
+  m: int
+  s: int
+  c: float                     # log2(e) for exp
+  half: str                    # "bf16" | "f16"
+
+  @property
+  def flops(self) -> int:
+    return 4 * self.R * self.C
+
+
+@dataclass(frozen=True)
 class AttentionPlan:
   """One block per 64 queries (or, for dkv, 64 keys) of one head; the other side streams through shared memory.
 
@@ -462,6 +481,7 @@ def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgra
   return GpuProgram([Launch(_build(k.name, k.params, outs, mapped), grid, block)], [])
 
 
+ROW_STATS_BLOCK = 256          # threads per row of RowStatsPlan
 WARP_ROWS = 8                  # rows per block in `warp_row`: one warp each, 256 threads
 WARP_ROW_MAX_RED = int(os.environ.get("UC_WARP_ROW_MAX_RED", "256"))
 
@@ -1004,6 +1024,8 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
 # ---------------------------------------------------------------------------
 def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram:
   """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
+  if isinstance(k.plan, RowStatsPlan):
+    return GpuProgram([Launch(k, k.plan.R, ROW_STATS_BLOCK)], [], "row_stats")
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
     if p.dq_out is not None:

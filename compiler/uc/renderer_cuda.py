@@ -16,7 +16,7 @@ from uc.legalize import HALVES
 from uc.linearize import (
   AccumStmt, ComputeStmt, IfStmt, LoadStmt, LoopStmt, ReduceStmt, ScatterAddStmt, StoreStmt,
 )
-from uc.opt_gpu import AttentionPlan, GemmPlan, Launch, expr_stmts, vec_rest
+from uc.opt_gpu import ROW_STATS_BLOCK, AttentionPlan, GemmPlan, Launch, RowStatsPlan, expr_stmts, vec_rest
 from uc.renderer_c import _c_const, _c_expr, _emit_accum
 from uc.symbolic import FULL_I32, bounds
 from uc.uop import Ops, UOp
@@ -1492,6 +1492,54 @@ def _attention_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
   return src.replace("{half}", str(p.half))
 
 
+def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
+  """RowStatsPlan: (max, sum of exp2((x - max) c)) of one row per block, one pass.  A pair (m, s) merges with
+  (m', s') as (M, s exp2((m - M) c) + s' exp2((m' - M) c)), M = max(m, m'); a side with no elements yet (m = -inf,
+  s = 0) contributes 0 -- guarded, since -inf - -inf is NaN.  Each thread folds 8 elements at a time: their own max,
+  then one rescale of its running sum."""
+  nw, c = ROW_STATS_BLOCK // 32, _const(dtypes.f32, p.c)
+  to_f32 = f"uc_{p.half}_to_f32"
+  merge = lambda m, s, mo, so: f"""{{ const float M_ = fmaxf({m}, {mo});
+      {s} = ({m} == -INFINITY ? 0.0f : {s} * exp2f(({m} - M_) * {c})) + ({mo} == -INFINITY ? 0.0f : {so} * exp2f(({mo} - M_) * {c}));
+      {m} = M_; }}"""
+  return f"""  const unsigned short *x = {em.buf[p.x]} + (long long)blockIdx.x * {p.C};
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  float m = -INFINITY, s = 0.0f;
+  for (int i = threadIdx.x * 8; i < {p.C}; i += {ROW_STATS_BLOCK * 8}) {{
+    uint4 u = *(const uint4 *)(x + i);
+    const unsigned short *h = (const unsigned short *)&u;
+    float v[8], mx = -INFINITY;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {{ v[j] = {to_f32}(h[j]); mx = fmaxf(mx, v[j]); }}
+    const float M = fmaxf(m, mx);
+    float t = 0.0f;
+    if (M != -INFINITY) {{
+      #pragma unroll
+      for (int j = 0; j < 8; j++) t += exp2f((v[j] - M) * {c});
+      s = (m == -INFINITY ? 0.0f : s * exp2f((m - M) * {c})) + t;
+    }}
+    m = M;
+  }}
+  #pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {{
+    const float mo = __shfl_xor_sync(0xffffffffu, m, o), so = __shfl_xor_sync(0xffffffffu, s, o);
+    {merge("m", "s", "mo", "so")}
+  }}
+  __shared__ float uc_sm[{nw}], uc_ss[{nw}];
+  if (lane == 0) {{ uc_sm[warp] = m; uc_ss[warp] = s; }}
+  __syncthreads();
+  if (warp == 0) {{
+    m = lane < {nw} ? uc_sm[lane] : -INFINITY; s = lane < {nw} ? uc_ss[lane] : 0.0f;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {{
+      const float mo = __shfl_xor_sync(0xffffffffu, m, o), so = __shfl_xor_sync(0xffffffffu, s, o);
+      {merge("m", "s", "mo", "so")}
+    }}
+    if (lane == 0) {{ {em.buf[p.m]}[blockIdx.x] = m; {em.buf[p.s]}[blockIdx.x] = s; }}
+  }}
+"""
+
+
 def render_launch(launch: Launch) -> str:
   k = launch.kernel
   em = _Emitter(launch)
@@ -1499,6 +1547,8 @@ def render_launch(launch: Launch) -> str:
     body, tc = _gemm(em, k.plan, k.params), k.plan.half is not None
   elif isinstance(k.plan, AttentionPlan):
     body, tc = _attention(em, k.plan, k.params), True
+  elif isinstance(k.plan, RowStatsPlan):
+    body, tc = _softmax_stats(em, k.plan), False
   else:
     body, tc = "\n".join(em.emit(k.body, "  ", set(), False)) + "\n", False
   args = ", ".join([f"{_ctype(a.dtype)} *__restrict__ {em.buf[a.id]}" for a in k.params] +

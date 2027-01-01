@@ -289,6 +289,80 @@ def _fused_attention_bwd(ki: int, dq: UOp, dkv: UOp, buf_allocs: dict, mat_nodes
   return ScheduleItem(dq, k, dq_alloc, inp, [(dkv, dkv_alloc)])
 
 
+def _strip(u: UOp, ops) -> UOp:
+  while u.op in ops:
+    u = u.src[0]
+  return u
+
+
+def _row_stats_pairs(mat_order: list[UOp]) -> dict[UOp, UOp]:
+  """m -> s for the two statistics of a softmax over the last axis, both materialized: m = max_k x[.., k] and
+  s = sum_k exp2((x[.., k] - m) * c) of the same x (log_softmax, logsumexp, cross-entropy).  See RowStatsPlan."""
+  maxes = {}
+  for m in mat_order:
+    if m.op is Ops.REDUCE and m.arg[0] == "max" and m.dtype == dtypes.f32:
+      xs = shape_of(m.src[0])
+      if len(xs) >= 2 and tuple(m.arg[1]) == (len(xs) - 1,):
+        maxes[(m.src[0], m)] = m
+  out = {}
+  for s_ in mat_order:
+    if not (s_.op is Ops.REDUCE and s_.arg[0] == "add" and s_.dtype == dtypes.f32 and s_.src[0].op is Ops.EXP2):
+      continue
+    mul = s_.src[0].src[0]
+    if mul.op is not Ops.MUL:
+      continue
+    for sub, cst in (mul.src, mul.src[::-1]):
+      cst = _strip(cst, (Ops.EXPAND, Ops.RESHAPE))
+      if sub.op is not Ops.SUB or cst.op is not Ops.CONST or not cst.arg > 0:
+        continue
+      x, e = sub.src
+      base = _strip(e, (Ops.EXPAND, Ops.RESHAPE, Ops.DETACH))
+      m = maxes.get((x, base))
+      xs = shape_of(x)
+      if m is None or tuple(s_.arg[1]) != (len(xs) - 1,) or shape_of(e) != xs:
+        continue
+      # e must broadcast m along the last axis alone: its views only add or expand a trailing 1
+      views, u = [], e
+      while u is not base:
+        views.append(u)
+        u = u.src[0]
+      if all(v.op is Ops.DETACH or shape_of(v) in (xs, xs[:-1] + (1,), xs[:-1]) for v in views):
+        out[m] = (s_, float(cst.arg))
+        break
+  return out
+
+
+def _row_stats_item(ki: int, m: UOp, s_: UOp, c: float, buf_allocs: dict, mat_nodes: set[UOp], nodes: set[UOp]) -> ScheduleItem | None:
+  """One RowStatsPlan kernel writing m and s, at m's place in the order (s reads only x and m, and comes later), or
+  None unless x is a half buffer read row by row (x[r, k] at r * C + k) with C a multiple of 8."""
+  from uc.opt_gpu import RowStatsPlan, _flatten_add, _linear_coef
+  xs = shape_of(m.src[0])
+  R, C = math.prod(xs[:-1]), xs[-1]
+  if C % 8:
+    return None
+  ctx = _KernelCtx(buf_allocs=buf_allocs)
+  ranges = tuple(ctx.new_range(d) for d in xs)
+  others = (mat_nodes - {m, s_}) | {n for n in nodes if n.op is Ops.TENSOR}
+  xv = simplify(_lower_expr(m.src[0], ranges, ctx, others))
+  if not (xv.op is Ops.CAST and xv.dtype == dtypes.f32 and xv.src[0].op is Ops.LOAD and xv.src[0].dtype in (dtypes.bf16, dtypes.f16)):
+    return None
+  ld = xv.src[0]
+  idx = simplify(ld.src[1])
+  flat = _flat_index(ranges, xs)
+  terms = _flatten_add(idx)
+  if _linear_coef(idx, ranges[-1]) != 1 or any(_linear_coef(idx, r) != _linear_coef(flat, r) for r in ranges) or \
+     any(not free_ranges(t) for t in terms):
+    return None
+  pid = ld.src[0].arg[0]
+  x_alloc = next(a for a in ctx.params if a.id == pid)
+  if x_alloc.size != R * C:
+    return None
+  m_alloc, s_alloc = buf_allocs[m], buf_allocs[s_]
+  half = "bf16" if ld.dtype == dtypes.bf16 else "f16"
+  k = Kernel(f"s2_stats_{ki}", [x_alloc, m_alloc, s_alloc], [], plan=RowStatsPlan(R, C, x_alloc.id, m_alloc.id, s_alloc.id, c, half))
+  return ScheduleItem(m, k, m_alloc, [x_alloc], [(s_, s_alloc)])
+
+
 ROW_FUSE_MAX = 4096   # a reduction with no parallel rows may be recomputed by at most this many threads
 
 
@@ -673,6 +747,7 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
   partner = {**pairs, **{m: s for s, m in pairs.items()}}
   done: set[UOp] = set()
   attn_pairs = _attention_bwd_pairs(mat_order) if gpu and os.environ.get("UC_ATTN_FUSED_BWD", "1") != "0" else {}
+  stats_pairs = _row_stats_pairs(mat_order) if gpu and os.environ.get("UC_ROW_STATS", "1") != "0" else {}
 
   # Build kernels for each non-empty materialized node
   schedule: list[ScheduleItem] = []
@@ -692,6 +767,12 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
       item = _fused_attention_bwd(ki, m, attn_pairs[m], buf_allocs, mat_nodes, nodes)
       if item is not None:
         done.add(attn_pairs[m])
+        schedule.append(item)
+        continue
+    if m in stats_pairs and stats_pairs[m][0] not in done:   # softmax's max and sum: one pass (RowStatsPlan)
+      item = _row_stats_item(ki, m, *stats_pairs[m], buf_allocs, mat_nodes, nodes)
+      if item is not None:
+        done.add(stats_pairs[m][0])
         schedule.append(item)
         continue
     if m.op is Ops.SCATTER_ADD:

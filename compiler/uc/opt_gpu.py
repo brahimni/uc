@@ -914,6 +914,22 @@ ATTN_TQ = int(os.environ.get("UC_ATTN_TQ", "64"))       # queries per block of t
 ATTN_R = int(os.environ.get("UC_ATTN_R", "1"))          # its 16-row query tiles per warp: TQ / (16 R) warps a block
 
 
+ATTN_F32_BLOCK = 256     # f32 attention (renderer_cuda._attention_f32): 16 x 16 threads, each 4 rows x 4 columns
+
+
+def attention_f32_ok(D: int, E: int) -> bool:
+  """Head widths the f32 kernel tiles: 16 lanes a row, up to 4 columns each."""
+  return D % 16 == 0 and E % 16 == 0 and D <= 64 and E <= 64
+
+
+def attention_f32_smem(p) -> int:
+  """[d][row] tiles pitch 68, [d][col] tiles pitch 65, f32 words (see renderer_cuda._attention_f32)."""
+  D, E = p.D, p.E
+  if p.mode in ("dq", "dkv"):
+    return 4 * (D * 68 + E * 68 + D * 65 + E * 65 + 64 * 68 + 128)
+  return 4 * (D * 68 + D * 65 + (0 if p.mode == "lse" else 64 * E + 64 * 68))
+
+
 def attention_fwd_smem(p) -> int:
   """The pipelined forward's dynamic shared memory: the Q tile and two stages of K (and V) tiles, rows padded by 8."""
   return 2 * (p.TQ * (p.D + 8) + 2 * p.KT * (p.D + 8) + (0 if p.mode == "lse" else 2 * p.KT * (p.E + 8)))
@@ -992,8 +1008,10 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
   tq = ATTN_TQ if fwd_pipe and T % ATTN_TQ == 0 else 64
   r = ATTN_R if fwd_pipe and tq % (16 * ATTN_R) == 0 else 1
   kt = ATTN_FWD_KT if fwd_pipe and S % ATTN_FWD_KT == 0 else ATTN_PIPE_KT
+  if half == dtypes.f32:
+    tq, kt, r = 64, 64, 1
   p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
-                    hole, out, idx, val, TQ=tq, KT=kt if direct else 32, R=r, mode=mode, do=do, lse=lse,
+                    hole, out, idx, val, TQ=tq, KT=kt if direct or half == dtypes.f32 else 32, R=r, mode=mode, do=do, lse=lse,
                     delta=delta, idx2=idx2, direct=direct)
   allocs = {a.id: a for a in ctx.params}
   exprs = [e for e in (qe, ke, ve_, do, lse, delta, idx, idx2) if e is not None]
@@ -1033,6 +1051,8 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
     if p.dq_out is not None:
       return _attention_dqkv(k, p)
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
+    if p.half == dtypes.f32:
+      return GpuProgram([Launch(k, p.G * -(-rows // 64), ATTN_F32_BLOCK, attention_f32_smem(p))], [], f"attention {p.mode}")
     smem = 0 if p.direct is None else attention_bwd_smem(p) if p.mode in ("dq", "dkv") else attention_fwd_smem(p)
     return GpuProgram([Launch(k, p.G * -(-rows // p.TQ), p.TQ // (16 * p.R) * 32, smem)], [], f"attention {p.mode}")
   n = _nest(k)

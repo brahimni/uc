@@ -965,9 +965,247 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
 """
 
 
+# f32 attention: the same online-softmax algorithm and modes on the ordinary cores (f32 FMAs; PyTorch's f32 SDPA
+# runs xFormers' memory-efficient kernels the same way).  One block of 256 threads per 64 x 64 tile.  Thread
+# (ty, tx) = (tid / 16, tid % 16) owns 4 consecutive rows (ty*4 + r) and the 4 strided columns tx + 16 c, of the
+# score tile and of its output tile: a row's 64 scores lie in 16 lanes of one half warp (shuffles over xor 1..8),
+# and the rows' operand comes from shared memory as one broadcast float4.  Shared layouts, f32 words:
+#   [d][row] pitch 68 -- read as float4 over 4 rows (16-byte aligned rows);
+#   [d][col] pitch 65 -- read as scalars at col = tx + 16 c, or at d = tx + 16 c, both conflict-free (65 = 1 mod 32);
+#   staged by em.stage with consecutive threads along d (coalesced global reads).
+# A tile product computes 16 FMAs per float4 and 4 scalar loads.  Shared bytes: opt_gpu.attention_f32_smem.
+
+def _attention_f32(em: _Emitter, p: AttentionPlan, params) -> str:
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  D, E, T, S = p.D, p.E, p.T, p.S
+  cd, ce = D // 16, E // 16
+  c2 = _const(dtypes.f32, D ** -0.5 * 1.4426950408889634)
+  st = lambda e, dst, slow, fast, lim, ns, nf: em.stage(params, e, "float", dst, slow, fast, lim, ns, nf)
+  head = f"""  extern __shared__ __align__(16) unsigned char uc_smem_raw[];
+  const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+"""
+  # s[r][c] += sum_k A[k][4 rows] (float4, pitch 68) * B[k][col c] (scalar, pitch 65)
+  def tile(acc, a, b, n, bidx):
+    return f"""    #pragma unroll 8
+    for (int k = 0; k < {n}; k++) {{
+      const float4 x = *(const float4 *)&{a}[k * 68 + ty * 4];
+      #pragma unroll
+      for (int c = 0; c < 4; c++) {{
+        const float y = {b}[{bidx}];
+        {acc}[0][c] = fmaf(x.x, y, {acc}[0][c]); {acc}[1][c] = fmaf(x.y, y, {acc}[1][c]);
+        {acc}[2][c] = fmaf(x.z, y, {acc}[2][c]); {acc}[3][c] = fmaf(x.w, y, {acc}[3][c]);
+      }}
+    }}"""
+  # acc[r][c] += sum_k F[k][4 rows] (float4, pitch 68) * G(k, column tx + 16 c) for c < nc
+  def outer(acc, f, g, nc):
+    return f"""    #pragma unroll 4
+    for (int k = 0; k < 64; k++) {{
+      const float4 x = *(const float4 *)&{f}[k * 68 + ty * 4];
+      #pragma unroll
+      for (int c = 0; c < {nc}; c++) {{
+        const float y = {g};
+        {acc}[0][c] = fmaf(x.x, y, {acc}[0][c]); {acc}[1][c] = fmaf(x.y, y, {acc}[1][c]);
+        {acc}[2][c] = fmaf(x.z, y, {acc}[2][c]); {acc}[3][c] = fmaf(x.w, y, {acc}[3][c]);
+      }}
+    }}"""
+  # column c of the 4 x 4 register tile -> shared [column tx + 16 c][4 rows], one float4
+  put4 = lambda dst, src: f"*(float4 *)&{dst}[(tx + 16 * c) * 68 + ty * 4] = float4{{{src}[0][c], {src}[1][c], {src}[2][c], {src}[3][c]}};"
+  zero = lambda name, n: f"float {name}[4][{n}];\n  #pragma unroll\n  for (int i = 0; i < {4 * n}; i++) {name}[i / {n}][i % {n}] = 0.0f;"
+  gt, gs = -(-T // 64), -(-S // 64)
+  if p.mode in ("fwd", "lse", "fwdlse"):
+    lse = p.mode == "lse"
+    order = (f"const int vg = blockIdx.x % {p.G}, t0 = ({gt} - 1 - blockIdx.x / {p.G}) * 64;" if p.causal else
+             f"const int vg = blockIdx.x / {gt}, t0 = blockIdx.x % {gt} * 64;")
+    pv = "" if lse else f"""
+    #pragma unroll
+    for (int c = 0; c < 4; c++) {put4("SPt", "s")}
+    __syncthreads();
+{outer("O", "SPt", f"SV[k * {E} + tx + 16 * c]", ce)}"""
+    o_store = "" if lse else f"""  #pragma unroll
+  for (int r = 0; r < 4; r++)
+    #pragma unroll
+    for (int c = 0; c < {ce}; c++) {{
+      const int vt = t0 + ty * 4 + r, ve = tx + 16 * c;
+      if (vt < {T}) {{
+        const float acc = O[r][c] / l[r];
+{_store(em, p, params, "        ")}
+      }}
+    }}
+"""
+    l_idx = p.idx if lse else p.idx2
+    l_store = "" if p.mode == "fwd" else f"""  if (tx == 0)
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {{
+      const int vt = t0 + ty * 4 + r;
+      if (vt < {T}) {{
+        const float acc = (m[r] + log2f(l[r])) * {_const(dtypes.f32, 0.6931471805599453)};
+{_store_at(em, p, params, l_idx, "        ")}
+      }}
+    }}
+"""
+    return head + f"""  float *SQt = (float *)uc_smem_raw, *SKt = SQt + {D * 68}{"" if lse else f", *SV = SKt + {D * 65}, *SPt = SV + {64 * E}"};
+  {order}
+  float m[4] = {{-INFINITY, -INFINITY, -INFINITY, -INFINITY}}, l[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  {"" if lse else zero("O", ce)}
+{st(p.q, "SQt[j * 68 + i]", "const int vt = t0 + i;", "const int vd = j;", f"vt < {T}", 64, D)}
+  for (int s0 = 0; s0 < {f"uc_imin({S}, t0 + 64)" if p.causal else S}; s0 += 64) {{
+    __syncthreads();
+{st(p.k, "SKt[j * 65 + i]", "const int vs = s0 + i;", "const int vd = j;", f"vs < {S}", 64, D)}
+{"" if lse else st(p.v, f"SV[i * {E} + j]", "const int vs = s0 + i;", "const int ve = j;", f"vs < {S}", 64, E)}
+    __syncthreads();
+    {zero("s", 4)}
+{tile("s", "SQt", "SKt", D, "k * 65 + tx + 16 * c")}
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {{
+      const int row = t0 + ty * 4 + r;
+      float mx = -INFINITY;
+      #pragma unroll
+      for (int c = 0; c < 4; c++) {{
+        const int key = s0 + tx + 16 * c;
+        const float v = key < {S}{f" && key <= row" if p.causal else ""} ? s[r][c] * {c2} : -INFINITY;
+        s[r][c] = v;
+        mx = fmaxf(mx, v);
+      }}
+      #pragma unroll
+      for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+      const float mn = fmaxf(m[r], mx), ms = mn == -INFINITY ? 0.0f : mn, sc = exp2f(m[r] - ms);
+      l[r] *= sc;
+      #pragma unroll
+      for (int c = 0; c < 4; c++) {{ const float e = exp2f(s[r][c] - ms); s[r][c] = e; l[r] += e; }}
+      {"" if lse else f"#pragma unroll" + chr(10) + f"      for (int c = 0; c < {ce}; c++) O[r][c] *= sc;"}
+      m[r] = mn;
+    }}{pv}
+  }}
+  #pragma unroll
+  for (int r = 0; r < 4; r++)                      // each lane holds a part of its row's sum (same scale)
+    #pragma unroll
+    for (int o = 1; o < 16; o <<= 1) l[r] += __shfl_xor_sync(0xffffffffu, l[r], o);
+{o_store}{l_store}"""
+  l2e = _const(dtypes.f32, 1.4426950408889634)
+  stats = lambda vt_expr, dst: f"""      {{
+        float x = 0.0f, y = 0.0f;
+        const int vt = {vt_expr};
+        if (vt < {T}) {{
+          {{
+{em.value(p.lse, params, "            ", "x")}
+          }}
+          {{
+{em.value(p.delta, params, "            ", "y")}
+          }}
+        }}
+        {dst}
+      }}"""
+  if p.mode == "dq":
+    order = (f"const int vg = blockIdx.x % {p.G}, t0 = ({gt} - 1 - blockIdx.x / {p.G}) * 64;" if p.causal else
+             f"const int vg = blockIdx.x / {gt}, t0 = blockIdx.x % {gt} * 64;")
+    return head + f"""  float *SQt = (float *)uc_smem_raw, *SdOt = SQt + {D * 68}, *SKt = SdOt + {E * 68}, *SVt = SKt + {D * 65}, *SdS = SVt + {E * 65};
+  {order}
+{st(p.q, "SQt[j * 68 + i]", "const int vt = t0 + i;", "const int vd = j;", f"vt < {T}", 64, D)}
+{st(p.do, "SdOt[j * 68 + i]", "const int vt = t0 + i;", "const int ve = j;", f"vt < {T}", 64, E)}
+  float L2[4], Dl[4];
+  #pragma unroll
+  for (int r = 0; r < 4; r++)
+{stats("t0 + ty * 4 + r", f"L2[r] = x * {l2e}; Dl[r] = y;")}
+  {zero("dQ", cd)}
+  for (int s0 = 0; s0 < {f"uc_imin({S}, t0 + 64)" if p.causal else S}; s0 += 64) {{
+    __syncthreads();
+{st(p.k, "SKt[j * 65 + i]", "const int vs = s0 + i;", "const int vd = j;", f"vs < {S}", 64, D)}
+{st(p.v, "SVt[j * 65 + i]", "const int vs = s0 + i;", "const int ve = j;", f"vs < {S}", 64, E)}
+    __syncthreads();
+    {zero("s", 4)}
+    {zero("dp", 4)}
+{tile("s", "SQt", "SKt", D, "k * 65 + tx + 16 * c")}
+{tile("dp", "SdOt", "SVt", E, "k * 65 + tx + 16 * c")}
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
+      #pragma unroll
+      for (int c = 0; c < 4; c++) {{
+        const int row = t0 + ty * 4 + r, key = s0 + tx + 16 * c;
+        const float pr = key < {S}{f" && key <= row" if p.causal else ""} ? exp2f(s[r][c] * {c2} - L2[r]) : 0.0f;
+        s[r][c] = pr * (dp[r][c] - Dl[r]);
+      }}
+    #pragma unroll
+    for (int c = 0; c < 4; c++) {put4("SdS", "s")}
+    __syncthreads();
+{outer("dQ", "SdS", "SKt[(tx + 16 * c) * 65 + k]", cd)}
+  }}
+  #pragma unroll
+  for (int r = 0; r < 4; r++)
+    #pragma unroll
+    for (int c = 0; c < {cd}; c++) {{
+      const int vt = t0 + ty * 4 + r, vd = tx + 16 * c;
+      if (vt < {T}) {{
+        const float acc = dQ[r][c] * {_const(dtypes.f32, D ** -0.5)};
+{_store(em, p, params, "        ")}
+      }}
+    }}
+"""
+  # dkv: one block per 64 keys; query tiles stream from the diagonal down
+  order = (f"const int vg = blockIdx.x / {gs}, s0 = blockIdx.x % {gs} * 64;")
+  qstart = "s0 / 64 * 64" if p.causal else "0"
+  return head + f"""  float *SKt = (float *)uc_smem_raw, *SVt = SKt + {D * 68}, *SQt = SVt + {E * 68}, *SdOt = SQt + {D * 65};
+  float *SP = SdOt + {E * 65}, *SL = SP + {64 * 68}, *SD = SL + 64;
+  {order}
+{st(p.k, "SKt[j * 68 + i]", "const int vs = s0 + i;", "const int vd = j;", f"vs < {S}", 64, D)}
+{st(p.v, "SVt[j * 68 + i]", "const int vs = s0 + i;", "const int ve = j;", f"vs < {S}", 64, E)}
+  {zero("dK", cd)}
+  {zero("dV", ce)}
+  for (int q0 = {qstart}; q0 < {T}; q0 += 64) {{
+    __syncthreads();
+{st(p.q, "SQt[j * 65 + i]", "const int vt = q0 + i;", "const int vd = j;", f"vt < {T}", 64, D)}
+{st(p.do, "SdOt[j * 65 + i]", "const int vt = q0 + i;", "const int ve = j;", f"vt < {T}", 64, E)}
+    if (tid < 64)
+{stats("q0 + tid", f"SL[tid] = x * {l2e}; SD[tid] = y;")}
+    __syncthreads();
+    {zero("s", 4)}
+    {zero("dp", 4)}
+{tile("s", "SKt", "SQt", D, "k * 65 + tx + 16 * c")}
+{tile("dp", "SVt", "SdOt", E, "k * 65 + tx + 16 * c")}
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
+      #pragma unroll
+      for (int c = 0; c < 4; c++) {{
+        const int key = s0 + ty * 4 + r, ql = tx + 16 * c, qq = q0 + ql;
+        const float pr = qq < {T} && key < {S}{" && key <= qq" if p.causal else ""} ? exp2f(s[r][c] * {c2} - SL[ql]) : 0.0f;
+        s[r][c] = pr;
+        dp[r][c] = pr * (dp[r][c] - SD[ql]);
+      }}
+    #pragma unroll
+    for (int c = 0; c < 4; c++) {put4("SP", "s")}
+    __syncthreads();
+{outer("dV", "SP", "SdOt[(tx + 16 * c) * 65 + k]", ce)}
+    __syncthreads();
+    #pragma unroll
+    for (int c = 0; c < 4; c++) {put4("SP", "dp")}
+    __syncthreads();
+{outer("dK", "SP", "SQt[(tx + 16 * c) * 65 + k]", cd)}
+  }}
+  #pragma unroll
+  for (int r = 0; r < 4; r++) {{
+    const int vs = s0 + ty * 4 + r;
+    if (vs < {S}) {{
+      #pragma unroll
+      for (int c = 0; c < {cd}; c++) {{
+        const int vd = tx + 16 * c;
+        const float acc = dK[r][c] * {_const(dtypes.f32, D ** -0.5)};
+{_store_at(em, p, params, p.idx, "        ")}
+      }}
+      #pragma unroll
+      for (int c = 0; c < {ce}; c++) {{
+        const int ve = tx + 16 * c;
+        const float acc = dV[r][c];
+{_store_at(em, p, params, p.idx2, "        ")}
+      }}
+    }}
+  }}
+"""
+
+
 def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
   """Online softmax.  Per warp: 16 queries.  m, l, O hold the running max, sum and output of both rows a thread owns.
   mode lse stops after the softmax statistics and writes m + log(l) per row: no V, no P V."""
+  if p.half == dtypes.f32:
+    return _attention_f32(em, p, params)
   if p.mode in ("dq", "dkv"):
     if p.direct is not None:
       return _attention_bwd_pipe(em, p, params)
@@ -1553,7 +1791,7 @@ def render_launch(launch: Launch) -> str:
   if isinstance(k.plan, GemmPlan):
     body, tc = _gemm(em, k.plan, k.params), k.plan.half is not None
   elif isinstance(k.plan, AttentionPlan):
-    body, tc = _attention(em, k.plan, k.params), True
+    body, tc = _attention(em, k.plan, k.params), k.plan.half != dtypes.f32
   elif isinstance(k.plan, RowStatsPlan):
     body, tc = _softmax_stats(em, k.plan), False
   else:

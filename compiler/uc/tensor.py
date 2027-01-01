@@ -966,10 +966,18 @@ class Tensor:
 
   def _fused_attention_ok(self, k: Tensor, v: Tensor) -> bool:
     """Week 9: one tensor-core kernel with online softmax.  With gradients, autodiff adds three more (uc.autodiff:
-    _attention_vjp), which stage more tiles: heads up to ATTENTION_BWD_MAX_DIM wide.  UC_FUSED_ATTN=0 turns it off."""
-    from uc.opt_gpu import ATTENTION_BWD_MAX_DIM, ATTENTION_MAX_DIM
+    _attention_vjp), which stage more tiles: heads up to ATTENTION_BWD_MAX_DIM wide.  UC_FUSED_ATTN=0 turns it off.
+    f32 runs the same kernels on the f32 cores (heads a multiple of 16, up to 64; UC_FUSED_ATTN_F32=0 turns it off)."""
+    from uc.opt_gpu import ATTENTION_BWD_MAX_DIM, ATTENTION_MAX_DIM, attention_f32_ok
     ts = (self, k, v)
-    if any(t._placement is not None or t.dtype != self.dtype for t in ts) or self.dtype not in (dtypes.bf16, dtypes.f16):
+    if any(t._placement is not None or t.dtype != self.dtype for t in ts):
+      return False
+    if self.dtype == dtypes.f32:            # f32: the same algorithm on the f32 cores (renderer_cuda._attention_f32)
+      dev = normalize_device(self._device)
+      return (dev.startswith("CUDA") and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_FUSED_ATTN") != "0"
+              and os.environ.get("UC_FUSED_ATTN_F32") != "0" and all(t.numel() for t in ts)
+              and attention_f32_ok(self.shape[3], v.shape[3]))
+    if self.dtype not in (dtypes.bf16, dtypes.f16):
       return False
     width = max(self.shape[3], v.shape[3])
     if Tensor._grad_enabled and any(t.requires_grad for t in ts) and width > ATTENTION_BWD_MAX_DIM:

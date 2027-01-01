@@ -957,7 +957,7 @@ def attention_bwd_smem(p) -> int:
   rows, and (dkv) two stages of the 64 queries' lse and delta."""
   return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + \
     (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0) + \
-    (attention_dq_stage_pad(p) + 2 * 4 * p.TQ * p.D if p.dq_bulk else 0)     # fused dq: dS^T tile, 2 staged dq slabs
+    (attention_dq_stage_pad(p) + 2 * 4 * p.KT * p.D if p.dq_bulk else 0)     # fused dq: dS^T tile, 2 dq slabs a slice
 
 
 ATTN_DQ_BULK = os.environ.get("UC_ATTN_DQ_BULK", "1") != "0"
@@ -971,10 +971,11 @@ def attention_dq_stage_pad(p) -> int:
 
 
 def attention_dq_bulk_ok(p, arch: int) -> bool:
-  """The bulk dq reduce applies on sm_90 when each warp owns whole 16-query rows of a tile (TQ == KT: the dS^T tile
-  splits into one 16-query slice per warp) and the slab is whole 16-byte chunks."""
+  """The bulk dq reduce applies on sm_90 when the warps split the tile's 16-query slices evenly (TQ a multiple of KT;
+  with more warps than slices, each takes a whole number of 8-column groups) and the slabs are whole 16-byte chunks."""
+  W, nq = p.TQ // 16, p.KT // 16
   return ATTN_DQ_BULK and arch >= 90 and p.mode == "dkv" and p.direct is not None and p.half in HALVES and \
-    p.TQ == p.KT and p.D % 8 == 0 and p.T % 16 == 0
+    W % nq == 0 and p.D % (8 * (W // nq)) == 0 and p.T % 16 == 0
 
 
 def attention_dq_bulk_index(vg: UOp, vt: UOp, vd: UOp, T: int, D: int) -> UOp:
@@ -1015,12 +1016,33 @@ def attention_wgmma_bwd_plan(p: "AttentionPlan", arch: int) -> "AttentionPlan | 
   if not (ATTN_WGMMA and ATTN_WGMMA_BWD and arch >= 90 and p.direct is not None and p.mode == "dkv"
           and p.dq_out is not None and p.half in HALVES and p.D == 64 and p.E == 64 and p.T % 64 == 0 and p.S % 64 == 0):
     return None
-  return replace(p, wgmma=True, TQ=64, KT=64, R=1)
+  # 128 keys a block, two warpgroups (renderer_cuda._attention_wgmma_dkv2): needs the bulk dq reduce
+  keys = 128 if ATTN_WGMMA_BWD2 and p.dq_bulk and p.S % 128 == 0 else 64
+  return replace(p, wgmma=True, TQ=keys, KT=64, R=1)
+
+
+ATTN_WGMMA_BWD2 = os.environ.get("UC_ATTN_WGMMA_BWD2", "0") == "1"    # off: 492 us vs 455 (one warpgroup) on the H100
+ATTN_WGMMA_BWD_STAGES = int(os.environ.get("UC_ATTN_WGMMA_BWD_STAGES", "2"))    # Q/dO tiles in flight (dkv2)
+
+
+def attention_wgmma_bwd2_layout(p) -> tuple:
+  """(stages, byte offsets of K, V, Q[NST], dO[NST], dS^T, lse/delta, the two dq buffers, the end) of
+  renderer_cuda._attention_wgmma_dkv2's shared memory, from a 1024-aligned base."""
+  nst = ATTN_WGMMA_BWD_STAGES
+  ok, ov, oq = 0, 16384, 32768
+  oo = oq + nst * 8192
+  os_ = oo + nst * 8192
+  ol = os_ + 16384
+  ob = -(-(ol + nst * 512) // 128) * 128
+  return nst, (ok, ov, oq, oo, os_, ol, ob, ob + 32768)
 
 
 def attention_wgmma_bwd_smem(p) -> int:
-  """K, V, Q[2], dO[2], dS^T (64 rows of 128 bytes each), lse/delta [2][64] f32 each, plus 1024 to align."""
-  return 7 * 8192 + 4 * 64 * 4 + 1024
+  """K, V, Q[2], dO[2], dS^T (64 rows of 128 bytes each), lse/delta [2][64] f32 each, (bulk dq) four 4 KB dq
+  slabs, plus 1024 to align."""
+  if p.TQ == 128:
+    return attention_wgmma_bwd2_layout(p)[1][-1] + 1024
+  return 7 * 8192 + 4 * 64 * 4 + (4 * 4096 if p.dq_bulk else 0) + 1024
 
 
 def attention_wgmma_smem(p) -> int:
@@ -1116,10 +1138,10 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan, arch: int = 80) -> GpuProgram:
   acc = BufferAlloc(-next(_tmp_ids), p.G * p.T * p.D, dtypes.f32, device=dq_alloc.device)
   r = _range(p.G * p.T * p.D, ExecScope.SERIAL)
   zero = _map(Kernel(f"{k.name}_dq0", [acc], []), _Nest((r,), acc, r, UOp.const(dtypes.f32, 0.0))).launches
-  bulk = attention_dq_bulk_ok(p, arch) and attention_wgmma_bwd_plan(replace(p, dq_acc=acc), arch) is None
+  bulk = attention_dq_bulk_ok(p, arch)         # both the mma.sync and the wgmma backward (64-key blocks)
   kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc, dq_bulk=bulk))
   if (wp := attention_wgmma_bwd_plan(kd.plan, arch)) is not None:
-    main = Launch(replace(kd, plan=wp), p.G * (p.S // 64), 128, attention_wgmma_bwd_smem(wp))
+    main = Launch(replace(kd, plan=wp), p.G * (p.S // wp.TQ), 2 * wp.TQ, attention_wgmma_bwd_smem(wp))
   elif p.half == dtypes.f32:
     main = Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p))
   else:

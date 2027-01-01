@@ -96,14 +96,18 @@ def _uc_grads(q, k, v, w, causal):
 
 @skip_if_shim
 @pytest.mark.skipif(not _sm90(), reason="needs an sm_90 GPU (wgmma has no emulator)")
+@pytest.mark.parametrize("keys", [64, 128])
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("B,H,Hk,T", [(2, 4, 4, 64), (2, 4, 4, 256), (1, 12, 12, 1024), (2, 8, 2, 192)])
-def test_wgmma_backward_matches_mma(monkeypatch, causal, B, H, Hk, T):
-  """UC_ATTN_WGMMA_BWD=1 on sm_90: the fused backward runs on wgmma (renderer_cuda._attention_wgmma_dkv), with the
-  same algorithm and roundings as the mma.sync kernel, so the gradients agree to f32 summation order."""
+def test_wgmma_backward_matches_mma(monkeypatch, causal, B, H, Hk, T, keys):
+  """UC_ATTN_WGMMA_BWD=1 on sm_90: the fused backward runs on wgmma, with the same algorithm and roundings as the
+  mma.sync kernel, so the gradients agree to f32 summation order.  keys = 64: one warpgroup a block
+  (renderer_cuda._attention_wgmma_dkv); 128: two, summing their dq partials in shared memory (_attention_wgmma_dkv2,
+  when the keys divide into 128s)."""
   import uc.opt_gpu as opt_gpu
   from uc.runtime import cuda
   monkeypatch.setattr(opt_gpu, "ATTN_WGMMA_BWD", True)
+  monkeypatch.setattr(opt_gpu, "ATTN_WGMMA_BWD2", keys == 128)
   rng = np.random.default_rng(T + causal)
   q = rng.standard_normal((B, H, T, 64)).astype(np.float32)
   k, v = (rng.standard_normal((B, Hk, T, 64)).astype(np.float32) for _ in range(2))
@@ -114,6 +118,8 @@ def test_wgmma_backward_matches_mma(monkeypatch, causal, B, H, Hk, T):
   got = _uc_grads(q, k, v, w, causal)
   # grouped-query attention sums dK/dV over each group and computes dq apart (no fused dq): mma.sync there
   assert any("uc_stmatrix4(sb" in s for s in srcs) == (H == Hk), "the wgmma backward runs for the fused dq"
+  two = any("bar.arrive 1, 256" in s for s in srcs)
+  assert two == (H == Hk and keys == 128 and T % 128 == 0), "two warpgroups for 128-key blocks"
   monkeypatch.setattr(opt_gpu, "ATTN_WGMMA", False)
   ref = _uc_grads(q + 0.0, k, v, w, causal)
   for name, a, b in zip(("dq", "dk", "dv"), got, ref):
@@ -121,14 +127,14 @@ def test_wgmma_backward_matches_mma(monkeypatch, causal, B, H, Hk, T):
     assert err < 1e-2, f"{name}: max difference {err:.3g} of max |grad|"
 
 
-def _dq_bulk_grads(monkeypatch, bulk, q, k, v, w, causal, force_arch=None):
+def _dq_bulk_grads(monkeypatch, bulk, q, k, v, w, causal, force_arch=None, keys=64):
   """Gradients with the sm_90 bulk dq reduce on or off; the sources of the fused backward kernels."""
   import uc.opt_gpu as opt_gpu
   from uc.runtime import cuda
   monkeypatch.setattr(opt_gpu, "ATTN_DQ_BULK", bulk)
   monkeypatch.setattr(opt_gpu, "ATTN_WGMMA_BWD", False)
   monkeypatch.setenv("UC_CACHE_DIR", "")
-  monkeypatch.setenv("UC_ATTN_BWD_TQ", "64")          # 64-key blocks: TQ == KT, one 16-query dq slab per warp
+  monkeypatch.setenv("UC_ATTN_BWD_TQ", str(keys))     # 64 keys a block: a 16-query slab per warp; 128: two warps a slab
   if force_arch is not None:                          # the emulator: plan attention as on sm_90 (mma.sync path only)
     monkeypatch.setattr(opt_gpu, "ATTN_WGMMA", False)
     orig_opt = cuda.optimize_kernel_gpu
@@ -146,16 +152,17 @@ def _dq_bulk_inputs(B, H, T, seed):
 
 @skip_if_shim
 @pytest.mark.skipif("os.environ.get('UC_CUDA_EMU') != '1'", reason="forces sm_90 plans: the emulator only")
+@pytest.mark.parametrize("keys", [64, 128])
 @pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("B,H,T", [(1, 2, 128), (2, 3, 192)])
-def test_dq_bulk_layout_emulated(monkeypatch, causal, B, H, T):
+@pytest.mark.parametrize("B,H,T", [(1, 2, 128), (2, 3, 256)])
+def test_dq_bulk_layout_emulated(monkeypatch, causal, B, H, T, keys):
   """The sm_90 bulk dq path lays dq_acc out in mma accumulator order (opt_gpu.attention_dq_bulk_index).  The
   emulator has no bulk copies, so it adds the same fragment-ordered slab with atomics: this checks the layout and
   the dq store's index against the row-major path.  dk and dv agree exactly; dq gets the same f32 addends, in an
   order that the emulator's threads decide (a misplaced element would be off by its whole value)."""
   q, k, v, w = _dq_bulk_inputs(B, H, T, T + causal)
-  ref, _ = _dq_bulk_grads(monkeypatch, False, q, k, v, w, causal, force_arch=90)
-  got, srcs = _dq_bulk_grads(monkeypatch, True, q + 0.0, k, v, w, causal, force_arch=90)
+  ref, _ = _dq_bulk_grads(monkeypatch, False, q, k, v, w, causal, force_arch=90, keys=keys)
+  got, srcs = _dq_bulk_grads(monkeypatch, True, q + 0.0, k, v, w, causal, force_arch=90, keys=keys)
   assert any("cp.reduce.async.bulk" in s for s in srcs), "the bulk dq path should be chosen"
   np.testing.assert_array_equal(got[1], ref[1], err_msg="dk")
   np.testing.assert_array_equal(got[2], ref[2], err_msg="dv")
@@ -165,14 +172,15 @@ def test_dq_bulk_layout_emulated(monkeypatch, causal, B, H, T):
 
 @skip_if_shim
 @pytest.mark.skipif(not _sm90(), reason="needs an sm_90 GPU (cp.reduce.async.bulk)")
+@pytest.mark.parametrize("keys", [64, 128])
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("B,H,T", [(2, 4, 64), (2, 4, 256), (1, 12, 1024), (2, 3, 192)])
-def test_dq_bulk_matches_atomics(monkeypatch, causal, B, H, T):
+def test_dq_bulk_matches_atomics(monkeypatch, causal, B, H, T, keys):
   """On sm_90 each warp adds its 16 x 64 dq slab with one bulk reduce per key block instead of 2048 red.global.v2
   per block: the same f32 addends in another order, so dq agrees to summation order and dk/dv exactly."""
   q, k, v, w = _dq_bulk_inputs(B, H, T, T + causal)
-  ref, _ = _dq_bulk_grads(monkeypatch, False, q, k, v, w, causal)
-  got, srcs = _dq_bulk_grads(monkeypatch, True, q + 0.0, k, v, w, causal)
+  ref, _ = _dq_bulk_grads(monkeypatch, False, q, k, v, w, causal, keys=keys)
+  got, srcs = _dq_bulk_grads(monkeypatch, True, q + 0.0, k, v, w, causal, keys=keys)
   assert any("cp.reduce.async.bulk" in s for s in srcs), "the bulk dq path should be chosen"
   for name, a, b in zip(("dq", "dk", "dv"), got, ref):
     err = np.abs(a - b).max() / (np.abs(b).max() + 1e-6)

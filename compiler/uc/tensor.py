@@ -591,15 +591,18 @@ class Tensor:
   def silu(self): return self * self.sigmoid()
   _GELU_C, _GELU_K = math.sqrt(2.0 / math.pi), 0.044715
   def _gelu(self):
-    # tanh approximation (GPT-2)
-    return 0.5 * self * (1.0 + (Tensor._GELU_C * (self + Tensor._GELU_K * (self ** 3)))._tanh())
+    # tanh approximation (GPT-2): 0.5 x (1 + tanh(u)), u = c (x + k x^3), computed as x sigmoid(2u) -- the same
+    # function (0.5 (1 + tanh u) = sigmoid 2u) in fewer operations, and without 1 + tanh(u) cancelling for x < 0
+    c, k = Tensor._GELU_C, Tensor._GELU_K
+    return self * ((2.0 * c) * (self + k * (self * self * self)))._sigmoid()
   @staticmethod
   def _gelu_grad(x, y):
-    # PyTorch's GeluBackward (tanh): 0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2), t = tanh(c (x + k x^3))
+    # PyTorch's GeluBackward (tanh): 0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2), t = tanh(u); with s = sigmoid(2u),
+    # 0.5 (1 + t) = s and 1 - t^2 = 4 s (1 - s): s (1 + 2 x (1 - s) c (1 + 3 k x^2))
     c, k = Tensor._GELU_C, Tensor._GELU_K
     x2 = x * x
-    t = (c * (x + k * (x2 * x)))._tanh()
-    return 0.5 * (1.0 + t) + (0.5 * x) * (1.0 - t * t) * (c * (1.0 + (3.0 * k) * x2))
+    s = ((2.0 * c) * (x + k * (x2 * x)))._sigmoid()
+    return s * (1.0 + (2.0 * c) * x * (1.0 - s) * (1.0 + (3.0 * k) * x2))
   def gelu(self): return self._with_vjp(Tensor._gelu, Tensor._gelu_grad)
   def clip(self, lo, hi): return self.maximum(lo).minimum(hi)
 

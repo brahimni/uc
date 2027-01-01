@@ -287,6 +287,7 @@ API int cuMemFree_v2(uint64_t p) {
   return OK;
 }
 API int cuMemcpyHtoD_v2(uint64_t d, const void *s, size_t n) { if (!in_bounds(d, n)) return INVALID_VALUE; memcpy((void *)d, s, n); return OK; }
+API int cuMemcpyHtoDAsync_v2(uint64_t d, const void *s, size_t n, void *) { return cuMemcpyHtoD_v2(d, s, n); }   // the emulator runs everything at once
 API int cuMemcpyDtoH_v2(void *d, uint64_t s, size_t n) { if (!in_bounds(s, n)) return INVALID_VALUE; if (!canaries_ok()) return LAUNCH_FAILED; memcpy(d, (void *)s, n); return OK; }
 
 API int cuModuleLoadData(void **m, const char *image) {

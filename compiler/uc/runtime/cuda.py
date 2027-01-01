@@ -43,6 +43,7 @@ _CUDA_API = {
   "cuMemFree_v2": [c_uint64],
   "cuMemcpyHtoD_v2": [c_uint64, c_void_p, c_size_t],
   "cuMemcpyDtoH_v2": [c_void_p, c_uint64, c_size_t],
+  "cuMemcpyHtoDAsync_v2": [c_uint64, c_void_p, c_size_t, c_void_p],
   "cuModuleLoadData": [POINTER(c_void_p), c_char_p],
   "cuModuleGetFunction": [POINTER(c_void_p), c_void_p, c_char_p],
   "cuLaunchKernel": [c_void_p] + [c_uint] * 7 + [c_void_p, POINTER(c_void_p), POINTER(c_void_p)],
@@ -358,8 +359,10 @@ def alloc(size: int, np_dtype, device_name: str) -> CudaArray:
 
 def upload(arr: np.ndarray, device_name: str) -> CudaArray:
   out, arr = alloc(arr.size, arr.dtype, device_name), np.ascontiguousarray(arr)
-  out.dev.wait()      # `out` may be pooled memory that a queued kernel still uses
-  out.dev.activate()("cuMemcpyHtoD_v2", out.ptr, arr.ctypes.data, arr.nbytes)
+  # On uc's stream, in order: after any queued kernel that still uses `out` (pooled memory), before the kernels that
+  # read it.  From pageable memory the call returns once the driver has staged `arr`, without waiting for the
+  # device; the synchronous cuMemcpyHtoD waited for every queued kernel first, a whole micro-step of training.
+  out.dev.activate()("cuMemcpyHtoDAsync_v2", out.ptr, arr.ctypes.data, arr.nbytes, out.dev.stream)
   return out
 
 

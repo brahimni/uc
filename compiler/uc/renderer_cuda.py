@@ -111,11 +111,9 @@ template <class Op, class T> static __device__ T uc_block_reduce(T v, T identity
 # ldmatrix returns exactly those registers when lane i points at row i%8 of 8x8 tile i/8.
 TENSOR_CORE_PREAMBLE = r"""
 #ifndef UC_CUDA_EMU
-UC_FN unsigned uc_smem(const void *p) {   // generic pointer -> shared-window address
-  unsigned a;
-  asm("{ .reg .u64 q; cvta.to.shared.u64 q, %1; cvt.u32.u64 %0, q; }" : "=r"(a) : "l"(p));
-  return a;
-}
+// generic pointer -> shared-window address.  The builtin, not inline cvta: the compiler then folds the address
+// arithmetic into 32-bit shared offsets (inline asm made every ldmatrix and cp.async rebuild a 64-bit pointer).
+UC_FN unsigned uc_smem(const void *p) { return (unsigned)__cvta_generic_to_shared(p); }
 UC_FN void uc_ldmatrix4(unsigned *r, const unsigned short *p) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(uc_smem(p)) : "memory");
@@ -457,13 +455,13 @@ def _gemm_pipe(em: _Emitter, p: GemmPlan, params) -> str:
     base = f"(const unsigned short *){buf} + {c0}ll + {cb}ll * vb + {cx}ll * {X0}"
     if kfast:                                    # XT rows of KT halves: KT / 8 chunks per row
       per = KT // 8
-      copy = f"""    for (int c = threadIdx.x; c < {XT * per}; c += {em.block}) {{
+      copy = f"""    {_chunks(XT * per, em.block)}
       const int r = c / {per}, q = c % {per} * 8;
       uc_cp16(S{name}[ST] + r * {pitch} + q, g{name} + {cx}ll * r + (K0) + q);
     }}"""
     else:                                        # KT rows of XT halves
       per = XT // 8
-      copy = f"""    for (int c = threadIdx.x; c < {KT * per}; c += {em.block}) {{
+      copy = f"""    {_chunks(KT * per, em.block)}
       const int r = c / {per}, q = c % {per} * 8;
       uc_cp16(S{name}[ST] + r * {pitch} + q, g{name} + {ck}ll * ((K0) + r) + q);
     }}"""
@@ -834,7 +832,7 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   bases = "\n".join(em.emit(expr_stmts([qb, kb] + ([] if lse else [vb]), params), "  ", set(), True))
   ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
   copy = lambda dst, pitch, src, rs, rows, w, row0: f"""\
-    for (int c = threadIdx.x; c < {rows * (w // 8)}; c += {em.block}) {{
+    {_chunks(rows * (w // 8), em.block)}
       const int r = c / {w // 8}, q = c % {w // 8} * 8;
       uc_cp16({dst} + r * {pitch} + q, {src} + {rs}ll * ({row0} + r) + q);
     }}"""
@@ -928,17 +926,17 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
           const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
           const float v = key <= row0 + 8 * r ? s[mt][i >> 2][i & 3] : -INFINITY;
           s[mt][i >> 2][i & 3] = v;
-          mx[r] = uc_fmaxf(mx[r], v);
+          mx[r] = fmaxf(mx[r], v);
         }}
       }} else {{
         #pragma unroll
-        for (int i = 0; i < {KT // 2}; i++) mx[(i >> 1) & 1] = uc_fmaxf(mx[(i >> 1) & 1], s[mt][i >> 2][i & 3]);
+        for (int i = 0; i < {KT // 2}; i++) mx[(i >> 1) & 1] = fmaxf(mx[(i >> 1) & 1], s[mt][i >> 2][i & 3]);
       }}
       #pragma unroll
       for (int r = 0; r < 2; r++) {{              // a row of S is spread over the 4 lanes that share g
-        mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 1));
-        mx[r] = uc_fmaxf(mx[r], uc_shfl(mx[r], 2));
-        mx[r] = uc_fmaxf(mm[mt][r], mx[r] * {c2});   // the running max, in log2 units
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 1));
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 2));
+        mx[r] = fmaxf(mm[mt][r], mx[r] * {c2});   // the running max, in log2 units
         ms[r] = mx[r] == -INFINITY ? 0.0f : mx[r];   // no key yet: 2^(-inf - 0) = 0, not 2^(-inf + inf)
       }}
       #pragma unroll
@@ -1212,7 +1210,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   bases = "\n".join(em.emit(expr_stmts([qb, kb, vb, ob], params), "  ", set(), True))
   ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
   copy = lambda dst, pitch, src, rs, rows, w, row0: f"""\
-    for (int c = threadIdx.x; c < {rows * (w // 8)}; c += {em.block}) {{
+    {_chunks(rows * (w // 8), em.block)}
       const int r = c / {w // 8}, q = c % {w // 8} * 8;
       uc_cp16({dst} + r * {pitch} + q, {src} + {rs}ll * ({row0} + r) + q);
     }}"""
@@ -1490,6 +1488,15 @@ def _attention_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
   }}
 """
   return src.replace("{half}", str(p.half))
+
+
+def _chunks(n: int, block: int) -> str:
+  """The header of a loop over chunks c < n shared out among `block` threads.  When block divides n: that many
+  passes, fully unrolled, c = threadIdx.x + pass * block -- the compiler then knows the trip count and folds each
+  pass's address into constant offsets (the strided loop cost ~17 instructions per 16-byte copy)."""
+  if n % block == 0:
+    return f"#pragma unroll\n    for (int it = 0; it < {n // block}; it++) {{ const int c = threadIdx.x + it * {block};"
+  return f"for (int c = threadIdx.x; c < {n}; c += {block}) {{"
 
 
 def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:

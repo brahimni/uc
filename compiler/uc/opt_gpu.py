@@ -925,6 +925,7 @@ def attention_bwd_smem(p) -> int:
   return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + \
     (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0)     # fused dq: dS^T tile
 ATTN_PIPE_KT = 64           # keys per tile: Q 64 x 72 + two stages of K and V 64 x 72 halves = 45 KB of shared
+ATTN_FWD_KT = int(os.environ.get("UC_ATTN_KT", str(ATTN_PIPE_KT)))    # the pipelined forward's (64 or 128)
 
 
 def _row_operand(e: UOp, vg: UOp, vrow: UOp, vcol: UOp) -> tuple | None:
@@ -990,8 +991,9 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
   fwd_pipe = direct is not None and mode in ("fwd", "lse", "fwdlse")
   tq = ATTN_TQ if fwd_pipe and T % ATTN_TQ == 0 else 64
   r = ATTN_R if fwd_pipe and tq % (16 * ATTN_R) == 0 else 1
+  kt = ATTN_FWD_KT if fwd_pipe and S % ATTN_FWD_KT == 0 else ATTN_PIPE_KT
   p = AttentionPlan(B * H, T, S, D, E, vg, vt, vs, vd, ve, qe, ke, ve_, node.arg[0], half,
-                    hole, out, idx, val, TQ=tq, KT=ATTN_PIPE_KT if direct else 32, R=r, mode=mode, do=do, lse=lse,
+                    hole, out, idx, val, TQ=tq, KT=kt if direct else 32, R=r, mode=mode, do=do, lse=lse,
                     delta=delta, idx2=idx2, direct=direct)
   allocs = {a.id: a for a in ctx.params}
   exprs = [e for e in (qe, ke, ve_, do, lse, delta, idx, idx2) if e is not None]

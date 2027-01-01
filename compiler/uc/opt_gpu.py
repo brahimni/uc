@@ -59,9 +59,11 @@ class GemmPlan:
   vs: UOp | None = None
   pingpong: bool = False        # consumer warpgroups take whole 64 x NT tiles in turn: one's epilogue overlaps the
                                 # other's mainloop (cooperative: both share each 128 x NT tile, 64 rows each)
+  f32_terms: int = 1            # an f32 GEMM as bf16 terms (_gemm_f32_split): K counts them, the work does not
+  promote: bool = False         # TMA: two-level accumulation, each k-tile's MMAs summed into registers by FADDs
 
   @property
-  def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K
+  def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K // self.f32_terms
 
 
 @dataclass(frozen=True)
@@ -612,12 +614,13 @@ def _out_map(p: GemmPlan) -> TensorMap | None:
 
 # flop/s of one block alone on an SM, by tile (measured at GPT-2's weight-gradient shapes, H100); all the blocks
 # together top out near TMA_TOTAL_RATE, so a part-filled wave runs each block faster than a full one
-TMA_BLOCK_RATE = {(128, 256): 6.2e12, (128, 192): 5.9e12, (128, 128): 5.2e12, (192, 192): 6.3e12, (192, 128): 5.6e12}
+TMA_BLOCK_RATE = {(128, 256): 6.2e12, (128, 192): 5.9e12, (128, 128): 5.2e12, (192, 192): 6.3e12, (192, 128): 5.6e12,
+                  (128, 64): 3.6e12}
 TMA_TOTAL_RATE = 700e12
 TMA_MT192 = os.environ.get("UC_GEMM_MT192", "1") != "0"
 
 
-def _tma_shape(p: GemmPlan, sms: int, pingpong: bool = False) -> tuple[int, int, int]:
+def _tma_shape(p: GemmPlan, sms: int, pingpong: bool = False, allow_split: bool = True) -> tuple[int, int, int]:
   """(MT, NT, splits) by a model of the time: waves of work units, each block at min(its rate alone, the total rate
   / blocks running), plus the split-K partials' trip through memory (written and read once, f32).
   UC_GEMM_FORCE=NT,S or MT,NT,S overrides (experiments)."""
@@ -628,6 +631,8 @@ def _tma_shape(p: GemmPlan, sms: int, pingpong: bool = False) -> tuple[int, int,
       return mt, nt, s_
   best = None
   for (MT, NT), rate in TMA_BLOCK_RATE.items():
+    if getattr(p, "promote", False) and NT > (192 if MT == 128 else 128):   # two accumulator arrays per thread
+      continue
     if pingpong:
       if MT != 128:
         continue
@@ -636,7 +641,7 @@ def _tma_shape(p: GemmPlan, sms: int, pingpong: bool = False) -> tuple[int, int,
       continue
     tiles = p.B * (p.M // MT) * (p.N // NT)
     for S in range(1, 17):
-      if S > 1 and (p.K // 64 // S < 4 or not GEMM_SPLIT_K or S * p.B * p.M * p.N >= 2**31):
+      if S > 1 and (p.K // 64 // S < 4 or not GEMM_SPLIT_K or not allow_split or S * p.B * p.M * p.N >= 2**31):
         break
       units = tiles * S
       waves = -(-units // sms)
@@ -647,11 +652,12 @@ def _tma_shape(p: GemmPlan, sms: int, pingpong: bool = False) -> tuple[int, int,
   return best[1], best[2], best[3]
 
 
-def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuProgram:
+def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple, allow_split: bool = True) -> GpuProgram:
   """flat: (vb, vm, vn) as expressions of the nest's output ranges, for split-K's final pass."""
-  MT, NT, S = _tma_shape(p, sms, GEMM_PINGPONG)
+  pingpong = GEMM_PINGPONG and not p.promote
+  MT, NT, S = _tma_shape(p, sms, pingpong, allow_split)
   m_fast = _linear_coef(simplify(p.idx), p.vm) == 1 and _linear_coef(simplify(p.idx), p.vn) != 1
-  p = replace(p, MT=MT, NT=NT, KT=64, tma=True, m_fast=m_fast, pingpong=GEMM_PINGPONG)
+  p = replace(p, MT=MT, NT=NT, KT=64, tma=True, m_fast=m_fast, pingpong=pingpong)
   temps, final = [], []
   if S > 1:                     # partial sums in tmp[vs, vb, vm, vn]; a map adds them in order and runs the epilogue
     vs = _range(S, ExecScope.SERIAL)
@@ -676,7 +682,7 @@ def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple) -> GpuPro
   p = replace(p, stages=stages, store_tma=out is not None)
   units = p.B * (p.M // MT) * (p.N // NT) * S
   maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, MT), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())
-  block = 128 * (1 + (2 if GEMM_PINGPONG else MT // 64))       # a producer warpgroup + a consumer per 64 rows
+  block = 128 * (1 + (2 if pingpong else MT // 64))            # a producer warpgroup + a consumer per 64 rows
   return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), min(units, sms), block,
                             tma_smem(MT, NT, stages, out is not None), maps)] + final, temps)
 
@@ -699,6 +705,9 @@ def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int, sms: int = 1) ->
   B, M, N, K = _bound(bs), _bound(ms), _bound(ns), _bound(ks)
   if M < 16 or N < 16 or K < 4:
     return None
+  if M % 128 and N % 128 == 0 and M % 64 == 0 and arch >= 90:
+    # the tiles take 128 rows of M: C = A B as C^T = B^T A^T, the same outputs with the operands' roles swapped
+    x, y, ms, ns, M, N = y, x, ns, ms, N, M
   strip = lambda e: e.src[0] if e.op is Ops.CAST and e.src[0].dtype in HALVES else None
   hx, hy = strip(x), strip(y)
   half = hx.dtype if hx is not None and hy is not None and hx.dtype == hy.dtype and arch >= 80 else None
@@ -709,6 +718,10 @@ def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int, sms: int = 1) ->
   mk = {**m, **_unravel(ks, vk)}
   hole = UOp(Ops.ACC, dtypes.f32, (), ("add", 0))      # the finished sum, bound by the renderer
   a, b = _subst(x, mk), _subst(y, mk)
+  if (half is None and F32_SPLIT and GEMM_TMA and arch >= 90 and M % 128 == 0 and N % 64 == 0
+      and M * N >= F32_SPLIT_MIN_HM * (M + N) and _f32_chunks(B, M, N, K) is not None):
+    fl = lambda rs: simplify(_flat_index(tuple(rs), tuple(r.arg[0] for r in rs))) if rs else _c(0)
+    return _gemm_f32_split(k, n, B, M, N, K, vb, vm, vn, vk, a, b, hole, m, sms, (fl(bs), fl(ms), fl(ns)))
   MT, NT, KT, direct = 128 if M > 64 else 64, 128 if N > 64 else 64, 64 if half else 32, None
   if half is not None and GEMM_PIPE and M % MT == 0 and N % NT == 0 and K % GEMM_PIPE_KT == 0:
     da, db = _direct_operand(a, vb, vm, vk), _direct_operand(b, vb, vn, vk)
@@ -718,13 +731,127 @@ def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int, sms: int = 1) ->
                MT, NT, KT, hole, n.alloc, _subst(n.idx, m), _subst(n.val, {**m, acc: hole}), direct)
   _verify_stmts(expr_stmts([p.a, p.b, p.idx, p.val], k.params), {q.id: q for q in k.params}, {})
   _verify_stmts([StoreStmt(p.alloc, p.idx, p.val)], {q.id: q for q in k.params}, {})
-  if (GEMM_TMA and arch >= 90 and direct is not None and M % 128 == 0 and N % 128 == 0 and K % 64 == 0
+  if (GEMM_TMA and arch >= 90 and direct is not None and M % 128 == 0 and N % 64 == 0 and K % 64 == 0
       and all(d[1] < 2**31 for d in direct)):
     fl = lambda rs: simplify(_flat_index(tuple(rs), tuple(r.arg[0] for r in rs))) if rs else _c(0)
     return _gemm_tma(k, n, p, sms, (fl(bs), fl(ms), fl(ns)))
   grid = B * -(-M // p.MT) * -(-N // p.NT)
   block = (p.MT // 64) * (p.NT // 32) * 32 if half else (p.MT // 8) * (p.NT // 8)
   return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), grid, block)], [])
+
+
+# f32 GEMMs on the bf16 tensor cores.  An f32 value is the sum of three bf16 values, x = h + m + l (8 + 8 + 8
+# mantissa bits: f32 has 24), each the rounding of what the previous ones leave.  Of the nine products the six down
+# to 2^-24 of the leading one are kept -- the same order as f32's own rounding -- and the three smaller dropped:
+#   a b ~ am bm + al bh + ah bl + am bh + ah bm + ah bh          (smallest first: they are summed in this order)
+# Every product of two bf16 values is exact in f32, and the tensor cores accumulate in f32, so the result has
+# f32-class error (not bit-equal to a sequential f32 sum: no two f32 GEMM libraries are).  As one GEMM: the six terms
+# become a seventh, innermost axis t of K -- A'[.., k, t] = (term of A for product t), B' alike -- and the bf16 TMA
+# GEMM sums over K' = 6 K.  UC_F32_GEMM=simt keeps the f32 GEMMs on the ordinary cores.
+F32_SPLIT = os.environ.get("UC_F32_GEMM", "bf16x6") == "bf16x6"
+F32_TERMS = 6
+F32_SPLIT_MAX = 2**31              # elements per split operand (int32 indices); larger GEMMs run in K chunks
+# Writing and reading the splits moves ~24 (M + N) K bytes; the bf16 GEMM does 12 M N K flops at ~400 TF/s; SIMT
+# does 2 M N K at ~12 TF/s.  The splits pay off when M N / (M + N) is past ~100: all of GPT-2's weight GEMMs and
+# attention's Q K^T (512), not its 64-wide P V (60: measured 30k -> 26k tok/s of f32 training with it split).
+F32_SPLIT_MIN_HM = 100
+F32_A_TERM = (1, 2, 0, 1, 0, 0)     # per product t: which of (h, m, l) of A, and of B
+F32_B_TERM = (1, 0, 2, 0, 1, 0)
+
+
+def gemm_plan(prog: GpuProgram) -> GemmPlan:
+  """The GEMM launch's plan (an f32 GEMM on bf16 terms runs its operand splits first)."""
+  return next(l.kernel.plan for l in prog.launches if isinstance(l.kernel.plan, GemmPlan))
+
+
+def _bf16_terms(x: UOp) -> tuple[UOp, UOp, UOp]:
+  """x = h + m + l in bf16, each the round-to-nearest of the remainder so far (the subtractions are exact)."""
+  cast = lambda v, dt: UOp(Ops.CAST, dt, (v,))
+  h = cast(x, dtypes.bf16)
+  r1 = UOp(Ops.SUB, dtypes.f32, (x, cast(h, dtypes.f32)))
+  mid = cast(r1, dtypes.bf16)
+  r2 = UOp(Ops.SUB, dtypes.f32, (r1, cast(mid, dtypes.f32)))
+  return h, mid, cast(r2, dtypes.bf16)
+
+
+def _split_operand(k: Kernel, e: UOp, vb: UOp, vx: UOp, vk: UOp, B: int, X: int, K: int, terms: tuple, device: str,
+                   buf: BufferAlloc | None = None):
+  """A map writing the bf16 terms of operand e(vb, vx, vk) to a new buffer, in e's own contiguous order (k-fast:
+  [b][x][k][t]; else [b][k][t][x], so a weight gradient's x^T reads and writes coalesce).  Returns (launches, the
+  buffer, the operand as a load of it in (vb, vx, vk2), vk2 the GEMM's range over K' = 6 K)."""
+  T = F32_TERMS
+  buf = buf or BufferAlloc(-next(_tmp_ids), B * X * K * T, dtypes.bf16, device=device)
+  rb, rx, rk, rt = (_range(d, ExecScope.SERIAL) for d in (B, X, K, T))
+  kfast = _reads_contiguously(e, vk) or not _reads_contiguously(e, vx)
+  val = _subst(e, {vb: rb, vx: rx, vk: rk})
+  parts = _bf16_terms(val)
+  sel = parts[terms[-1]]
+  for t in range(T - 2, -1, -1):               # t == 0 ? term(0) : t == 1 ? term(1) : ...
+    sel = UOp(Ops.WHERE, dtypes.bf16, (UOp(Ops.CMPEQ, dtypes.bool, (rt, _c(t))), parts[terms[t]], sel))
+  if kfast:
+    outs, idx = (rb, rx, rk, rt), _add(_mul(_add(_mul(_add(_mul(rb, X), rx), K), rk), T), rt)
+  else:
+    outs, idx = (rb, rk, rt, rx), _add(_mul(_add(_mul(_add(_mul(rb, K), rk), T), rt), X), rx)
+  launches = _map(Kernel(f"{k.name}_split", k.params + [buf], k.body), _Nest(outs, buf, simplify(idx), sel)).launches
+  vk2 = _range(K * T, ExecScope.SERIAL)
+  ld_idx = (_add(_mul(_add(_mul(vb, X), vx), K * T), vk2) if kfast else _add(_mul(_add(_mul(vb, K * T), vk2), X), vx))
+  op = UOp(Ops.LOAD, dtypes.bf16, (UOp(Ops.PARAM, dtypes.bf16, (), (buf.id, buf.size)), simplify(ld_idx)))
+  return launches, buf, op, vk2
+
+
+def _f32_chunks(B: int, M: int, N: int, K: int) -> int | None:
+  """How many K chunks keep each split operand under 2^31 elements (int32 indices), each chunk's K' a multiple of
+  64; None if no count up to 16 does."""
+  for C in range(1, 17):
+    if K % C == 0 and (F32_TERMS * K // C) % 64 == 0 and F32_TERMS * B * max(M, N) * (K // C) < F32_SPLIT_MAX:
+      return C
+  return None
+
+
+def _gemm_f32_split(k: Kernel, n: _Nest, B: int, M: int, N: int, K: int, vb: UOp, vm: UOp, vn: UOp, vk: UOp,
+                    a: UOp, b: UOp, hole: UOp, m: dict, sms: int, flat: tuple) -> GpuProgram:
+  """Operand splits then one bf16 TMA GEMM.  When a split operand would pass 2^31 elements (lm_head's gradients:
+  6 x 50304 x 16384), K is cut into C chunks: each chunk's splits and GEMM write f32 partials tmp[c], and a map adds
+  the C partials in order and runs the epilogue (as split-K's final pass)."""
+  C = _f32_chunks(B, M, N, K)
+  Kc, acc = K // C, _nodes([n.val], Ops.ACC)[0]
+  launches, temps, tmp = [], [], None
+  if C > 1:
+    tmp = BufferAlloc(-next(_tmp_ids), C * B * M * N, dtypes.f32, device=n.alloc.device)
+    temps.append(tmp)
+  flat_bmn = simplify(_add(_mul(_add(_mul(vb, M), vm), N), vn))
+  # one pair of split buffers for every chunk: launches run in order, so a chunk's splits overwrite them only after
+  # the previous chunk's GEMM has read them
+  ba = BufferAlloc(-next(_tmp_ids), B * M * Kc * F32_TERMS, dtypes.bf16, device=n.alloc.device)
+  bb = BufferAlloc(-next(_tmp_ids), B * N * Kc * F32_TERMS, dtypes.bf16, device=n.alloc.device)
+  temps += [ba, bb]
+  for c in range(C):
+    vkc = _range(Kc, ExecScope.SERIAL)
+    at = {vk: _add(vkc, _c(c * Kc))} if C > 1 else {vk: vkc}
+    la, _, a2, vk2 = _split_operand(k, simplify(_subst(a, at)), vb, vm, vkc, B, M, Kc, F32_A_TERM, n.alloc.device, ba)
+    lb, _, b2, vk2b = _split_operand(k, simplify(_subst(b, at)), vb, vn, vkc, B, N, Kc, F32_B_TERM, n.alloc.device, bb)
+    b2 = _subst(b2, {vk2b: vk2})
+    da, db = _direct_operand(a2, vb, vm, vk2), _direct_operand(b2, vb, vn, vk2)
+    assert da is not None and db is not None, "split operands are plain loads"
+    if C > 1:     # this chunk's bare sum into tmp[c] (no split-K of its own: the chunks are the splits)
+      kc = Kernel(f"{k.name}_c{c}", k.params + [ba, bb, tmp], k.body)
+      alloc, idx, val = tmp, simplify(_add(_c(c * B * M * N), flat_bmn)), hole
+    else:
+      kc = Kernel(k.name, k.params + [ba, bb], k.body)
+      alloc, idx, val = n.alloc, _subst(n.idx, m), _subst(n.val, {**m, acc: hole})
+    p = GemmPlan(B, M, N, Kc * F32_TERMS, vb, vm, vn, vk2, a2, b2, da[4] == 1, db[4] == 1, dtypes.bf16, 128, 128, 64,
+                 hole, alloc, idx, val, (da, db), f32_terms=F32_TERMS, promote=True)
+    prog = _gemm_tma(kc, n, p, sms, flat, allow_split=C == 1)
+    launches += la + lb + prog.launches
+    temps += prog.temps
+  if C > 1:                     # the chunks' partials, added in order, then the epilogue
+    rc = _range(C, ExecScope.SERIAL)
+    fb, fm, fn = flat
+    ld = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (tmp.id, tmp.size)),
+                                   simplify(_add(_mul(rc, B * M * N), _add(_mul(_add(_mul(fb, M), fm), N), fn)))))
+    summed = UOp(Ops.ACC, dtypes.f32, (ld, rc), ("add", 0))
+    launches += _map(Kernel(k.name, k.params + [tmp], k.body), _Nest(n.outs, n.alloc, n.idx, _subst(n.val, {acc: summed}))).launches
+  return GpuProgram(launches, temps)
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +1009,8 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
     return replace(legal[choice](), kind=choice)
 
   if gemm is not None:
-    return replace(gemm, kind=f"gemm {gemm.launches[0].kernel.plan.half or 'f32'}")
+    g = gemm_plan(gemm)
+    return replace(gemm, kind=f"gemm {'bf16x6' if g.f32_terms > 1 else g.half or 'f32'}")
   if columns and (row is None or _bound(row) == outs):
     return replace(_split(k, n, accs), kind="split+store" if n.side else "split")
   if n.side:                     # only `split` writes side stores: store them with their own map, then map the rest

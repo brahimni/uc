@@ -35,7 +35,7 @@ def test_tma_not_chosen(monkeypatch):
   a, b = ints(256, 128), ints(128, 256)
   assert not _launches(monkeypatch, lambda: (half(a, "CPU") @ half(b, "CPU")).cast(dtypes.f32), arch=80)
   assert not _launches(monkeypatch, lambda: (half(a[:, :96], "CPU") @ half(b[:96], "CPU")).cast(dtypes.f32))  # K % 64
-  assert not _launches(monkeypatch, lambda: (half(a, "CPU") @ half(b[:, :192], "CPU")).cast(dtypes.f32))      # N % 128
+  assert not _launches(monkeypatch, lambda: (half(a, "CPU") @ half(b[:, :160], "CPU")).cast(dtypes.f32))      # N % 64
   monkeypatch.setattr(opt_gpu, "GEMM_TMA", False)
   assert not _launches(monkeypatch, lambda: (half(a, "CPU") @ half(b, "CPU")).cast(dtypes.f32))
 

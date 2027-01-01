@@ -204,14 +204,15 @@ UC_FN void uc_tile(int t, int gm, int gn, int mt, int nt, int &m0, int &n0) {
 """
 
 
-def _wgmma(N: int, half: str, ta: int, tb: int) -> str:
-  """d[0:N/2] += A(64x16, descriptor da) B(16xN, descriptor db): one warpgroup, f32 accumulators in registers."""
+def _wgmma(N: int, half: str, ta: int, tb: int, scale_d: str = "1") -> str:
+  """d[0:N/2] += A(64x16, descriptor da) B(16xN, descriptor db): one warpgroup, f32 accumulators in registers.
+  scale_d: an int expression; 0 makes this one d = A B (the accumulator restarts)."""
   n = N // 2
   regs = ", ".join(f"%{i}" for i in range(n))
   outs = ", ".join(f'"+f"(d[{i}])' for i in range(n))
   return (f'asm volatile("{{\\n.reg .pred p;\\nsetp.ne.b32 p, %{n + 2}, 0;\\n"'
           f' "wgmma.mma_async.sync.aligned.m64n{N}k16.f32.{half}.{half} {{{regs}}}, %{n}, %{n + 1}, p, 1, 1, {ta}, {tb};\\n}}\\n"'
-          f' : {outs} : "l"(da), "l"(db), "r"(1));')
+          f' : {outs} : "l"(da), "l"(db), "r"({scale_d}));')
 
 
 _WRAP = {Ops.ADD: "uc_iadd", Ops.SUB: "uc_isub", Ops.MUL: "uc_imul"}
@@ -590,7 +591,8 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
     float d[{NT // 2}];
     #pragma unroll
     for (int i = 0; i < {NT // 2}; i++) d[i] = 0.0f;
-    for (int kt = kb; kt < ke; kt++, it++) {{
+{_promoted_mainloop(p, S, KT, NT, half, ak, bk, da0, dast, db0, dbst) if p.promote else ""}
+    for (int kt = kb; kt < ke && {"false" if p.promote else "true"}; kt++, it++) {{
       const int st = it % {S};
       uc_mb_wait(FULL + 8 * st, (it / {S}) & 1);
       asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
@@ -603,14 +605,43 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
       asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");
       if (kt > kb && tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));
     }}
-    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
-    if (tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));
+    {"" if p.promote else 'asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");'}
+    {"" if p.promote else f"if (tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));"}
     {_PINGPONG_DONE if p.pingpong else ""}
     const int warp = tid >> 5, g = (tid & 31) >> 2, t = tid & 3;
 {_tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}
   }}
 {"  if (tid == 0) asm volatile(\"cp.async.bulk.wait_group 0;\" ::: \"memory\");" if p.store_tma else ""}
 """
+
+
+def _promoted_mainloop(p: GemmPlan, S, KT, NT, half, ak, bk, da0, dast, db0, dbst) -> str:
+  """Two-level accumulation (an f32 GEMM on bf16 terms): the tensor cores add each MMA's products into their f32
+  accumulator with truncation, a bias of up to 2^-23 of the running sum per MMA, which over K'/16 MMAs grows past
+  f32's own error.  Here each k-tile's 4 MMAs start from zero (scale-d 0) and their sum is added into acc2 by
+  ordinary round-to-nearest FADDs, so truncation only ever spans one k-tile."""
+  fence = "asm volatile(\"\" : " + ", ".join(f'"+f"(d[{i}])' for i in range(NT // 2)) + ");"
+  return f"""    float acc2[{NT // 2}];
+    #pragma unroll
+    for (int i = 0; i < {NT // 2}; i++) acc2[i] = 0.0f;
+    for (int kt = kb; kt < ke; kt++, it++) {{
+      const int st = it % {S};
+      uc_mb_wait(FULL + 8 * st, (it / {S}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < {KT // 16}; kk++) {{
+        const uc_u64 da = {da0} + (uc_u64)(kk * {dast} >> 4), db = {db0} + (uc_u64)(kk * {dbst} >> 4);
+        {_wgmma(NT, half, 0 if ak else 1, 0 if bk else 1, "kk")}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      {fence}
+      if (tid == 0) uc_mb_arrive(EMPTY + 8 * st);
+      #pragma unroll
+      for (int i = 0; i < {NT // 2}; i++) acc2[i] += d[i];
+    }}
+    #pragma unroll
+    for (int i = 0; i < {NT // 2}; i++) d[i] = acc2[i];"""
 
 
 # Ping-pong: the groups' mainloops run strictly in turn (named barriers 3: group 1 done, 4: group 2 done).  Besides

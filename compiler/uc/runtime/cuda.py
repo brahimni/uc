@@ -367,11 +367,13 @@ def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
   prog = optimize_kernel_gpu(kernel, dev.arch, dev.sms)
   steps = tuple(_Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem, l.tmaps)
                 for l in prog.launches)
-  flops = prog.launches[0].kernel.plan.flops if prog.kind.startswith(("gemm", "attention")) else kernel.est_flops()
+  from uc.opt_gpu import gemm_plan
+  flops = (gemm_plan(prog).flops if prog.kind.startswith("gemm") else prog.launches[0].kernel.plan.flops
+           if prog.kind.startswith("attention") else kernel.est_flops())
   name = kernel.name
   if prog.kind.startswith("gemm"):        # for profiles: shape, which operand axis is contiguous, ops per operand load
     from uc.uop import ALU1_OPS, ALU2_OPS
-    g = prog.launches[0].kernel.plan
+    g = gemm_plan(prog)
     ops = lambda e: sum(1 for u in e.toposort() if u.op in ALU1_OPS or u.op in ALU2_OPS)
     name = (f"{kernel.name} B{g.B} M{g.M} N{g.N} K{g.K} a:{'k' if g.a_fast_k else 'm'}-fast b:{'k' if g.b_fast_k else 'n'}-fast"
             f" ops a{ops(g.a)} b{ops(g.b)}")

@@ -73,6 +73,22 @@ class CudaError(RuntimeError):
   pass
 
 
+# Programmatic dependent launch (sm_90): launched with PROGRAMMATIC_STREAM_SERIALIZATION, a kernel may start while
+# the one before it in the stream finishes; every kernel uc renders waits for its predecessor with
+# griddepcontrol.wait before it touches memory (renderer_cuda.PDL_PROLOGUE), so only the launch overlaps.
+_PDL = os.environ.get("UC_PDL", "1") != "0"
+_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION = 6
+
+
+class _LaunchAttr(ctypes.Structure):
+  _fields_ = [("id", c_uint), ("pad", ctypes.c_char * 4), ("value", c_int), ("rest", ctypes.c_char * 60)]
+
+
+class _LaunchConfig(ctypes.Structure):
+  _fields_ = [("gx", c_uint), ("gy", c_uint), ("gz", c_uint), ("bx", c_uint), ("by", c_uint), ("bz", c_uint),
+              ("smem", c_uint), ("stream", c_void_p), ("attrs", POINTER(_LaunchAttr)), ("nattrs", c_uint)]
+
+
 def _load(names: list[str], api: dict, what: str) -> ctypes.CDLL:
   errs = []
   for n in names:
@@ -174,6 +190,10 @@ class _Driver:
   def __init__(self):
     path = os.environ.get("UC_LIBCUDA")
     self.lib = _load([path] if path else ["libcuda.so.1", "libcuda.so"], _CUDA_API, "the CUDA driver")
+    self.has_launch_ex = hasattr(self.lib, "cuLaunchKernelEx")     # CUDA 12; not in the emulator
+    if self.has_launch_ex:
+      self.lib.cuLaunchKernelEx.argtypes = [POINTER(_LaunchConfig), c_void_p, POINTER(c_void_p), POINTER(c_void_p)]
+      self.lib.cuLaunchKernelEx.restype = c_int
     self("cuInit", 0)
     n = c_int()
     self("cuDeviceGetCount", byref(n))
@@ -502,6 +522,7 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
     e0 = _event(ck.dev)
     drv("cuEventRecord", e0, ck.dev.stream)
   launch, stream = drv.lib.cuLaunchKernel, ck.dev.stream
+  pdl = _PDL and ck.dev.arch >= 90 and drv.has_launch_ex
   for st in ck.steps:
     # one kernel-argument block per step, rewritten only when a buffer address changes: cuLaunchKernel copies the
     # values at the call, so the block is reused at once.  Replays mostly pass the same buffers.
@@ -510,7 +531,10 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
       n = len(st.params)
       vals = (c_uint64 * max(n, 1))()
       argv = (c_void_p * (n + len(st.tmaps)))(*(ctypes.addressof(vals) + 8 * j for j in range(n)), *([None] * len(st.tmaps)))
-      blk = _ARGS[id(st)] = [vals, argv, None, [None] * len(st.tmaps), st]      # st: its id is not reused meanwhile
+      blk = _ARGS[id(st)] = [vals, argv, None, [None] * len(st.tmaps), st, None]  # st: its id is not reused meanwhile
+      if pdl:
+        attr = _LaunchAttr(id=_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION, value=1)
+        blk[5] = (_LaunchConfig(st.grid, 1, 1, st.block, 1, 1, st.smem, stream, ctypes.pointer(attr), 1), attr)
     ptrs = [bufs[i].ptr for i in st.params]
     if ptrs != blk[2]:
       LAUNCH_TIME[3] += 1
@@ -522,9 +546,12 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
       blk[2] = ptrs
     args = blk[1]
     LAUNCH_TIME[2] += 1
-    rc = launch(st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, stream, args, None)
+    if pdl:
+      rc = drv.lib.cuLaunchKernelEx(byref(blk[5][0]), st.fn, args, None)
+    else:
+      rc = launch(st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, stream, args, None)
     if rc != 0:
-      raise CudaError(f"cuLaunchKernel: {drv.describe(rc)}")
+      raise CudaError(f"cuLaunchKernel{'Ex' if pdl else ''}: {drv.describe(rc)}")
   if _PROFILING:
     rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])
     rec[0] += 1; rec[2] += ck.flops; rec[3] += ck.nbytes

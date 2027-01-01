@@ -2746,6 +2746,18 @@ def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
 """
 
 
+# Programmatic dependent launch (runtime/cuda.py _PDL): a kernel is launched before the kernel ahead of it in the
+# stream has finished, so it first waits for that grid (complete, its writes visible): griddepcontrol.wait, before
+# any memory access.  Nothing calls griddepcontrol.launch_dependents, so each grid releases the next as its last
+# block exits, and the next one's launch overlaps the end of this one.  H100, GPT-2 bf16 training: 400.4k/401.0k
+# tok/s without PDL, 407.9k/409.5k with it.  Releasing the next grid earlier, at the start of every block (start) or
+# after the wait (after), let waiting blocks sit on SMs for a whole kernel: 396.7k/396.0k and 400.0k/399.2k.
+# sm_90 only; elsewhere, and in the emulator, nothing.  UC_PDL=0: off (here and in the runtime).
+PDL_PROLOGUE = ("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900\n"
+                '  asm volatile("griddepcontrol.wait;" ::: "memory");\n'
+                "#endif\n") if os.environ.get("UC_PDL", "1") != "0" else ""
+
+
 def render_launch(launch: Launch) -> str:
   k = launch.kernel
   em = _Emitter(launch)
@@ -2772,7 +2784,7 @@ def render_launch(launch: Launch) -> str:
     minb = os.environ.get(f"UC_ATTN_MINB_{k.plan.mode.upper()}", {"dq": "3", "fwd": fwd_minb, "fwdlse": fwd_minb}.get(k.plan.mode))
     if minb:
       bounds_ = f" __launch_bounds__({launch.block}, {int(minb)})"
-  src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}{hopper}\nextern "C" __global__ void{bounds_} kernel({args}) {{\n{body}}}\n'
+  src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}{hopper}\nextern "C" __global__ void{bounds_} kernel({args}) {{\n{PDL_PROLOGUE}{body}}}\n'
   if int(os.environ.get("DEBUG", "0")) >= 2:
     print(f"=== DEBUG=2 CUDA {k.name}: grid {launch.grid}, block {launch.block} ===\n{src}", file=sys.stderr)
   return src

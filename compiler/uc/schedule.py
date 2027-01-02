@@ -7,6 +7,7 @@ Turns a Stage 1 functional tensor DAG into an ordered schedule of `Kernel` launc
 """
 from __future__ import annotations
 from dataclasses import dataclass, field, replace
+import heapq
 import itertools
 import math
 import os
@@ -189,6 +190,13 @@ def _column_sum_source(s: UOp) -> tuple[UOp, int] | None:
   """(Y, k) when S (through reshapes) = sum of Y over Y's first k axes, the rest kept in order -- Y possibly seen
   through one permute (the bias gradient sums dpre^T over its last axis).  Otherwise None."""
   r = _peel_reshape(s)
+  if r.op is Ops.ADD:                  # acc + sum(Y): a gradient accumulated over micro-batches (no other reduce)
+    red = [x for x in map(_peel_reshape, r.src) if x.op is Ops.REDUCE]
+    rest = [x for x in r.src if _peel_reshape(x).op is not Ops.REDUCE]
+    if len(red) != 1 or len(rest) != 1 or any(u.op in (Ops.REDUCE, Ops.SCATTER_ADD, Ops.ATTENTION)
+                                              for u in rest[0].toposort()):
+      return None
+    r = red[0]
   if r.op is not Ops.REDUCE or r.arg[0] != "add" or not r.arg[1]:
     return None
   y, axes = r.src[0], tuple(sorted(r.arg[1]))
@@ -284,11 +292,67 @@ def _fused_attention_bwd(ki: int, dq: UOp, dkv: UOp, buf_allocs: dict, mat_nodes
   idx = _flat_index((p.vg, p.vt, p.vd), (B * H, T, D))
   scaled = UOp(Ops.MUL, dtypes.f32, (p.acc, UOp.const(dtypes.f32, D ** -0.5)))
   val = scaled if dq.dtype == dtypes.f32 else UOp(Ops.CAST, dq.dtype, (scaled,))
-  bt = int(os.environ.get("UC_ATTN_BWD_TQ", "128"))          # keys per block: dq gets one atomic add per key block
+  # keys per block (dq gets one atomic add per key block): 64 on Hopper (660 vs 686 us a GPT-2 layer's attention,
+  # forward and backward), 128 on Ada (640 vs 906 us)
+  from uc.runtime import cuda as _rt
+  bt = int(os.environ.get("UC_ATTN_BWD_TQ") or (64 if _rt.device(dq_alloc.device).arch >= 90 else 128))
   tq = 64 if f32 else bt if shape_of(dkv)[2] % bt == 0 and bt % p.KT == 0 else p.TQ
   k = replace(k, params=k.params + [dq_alloc], plan=replace(p, dq_out=(dq_alloc, idx, val), TQ=tq))
   inp = [a for a in k.params if a.id not in (dq_alloc.id, dkv_alloc.id)]
   return ScheduleItem(dq, k, dq_alloc, inp, [(dkv, dkv_alloc)])
+
+
+# GPU: materialized elementwise values of one shape that are computed near each other in the schedule share one map
+# kernel with one store each -- AdamW's m, v and parameter (3 kernels per parameter re-reading g, m and v), and other
+# siblings.  UC_MAP_GROUP=0 turns it off.
+MAP_GROUP = os.environ.get("UC_MAP_GROUP", "1") != "0"
+MAP_GROUP_WINDOW = 8                   # how far ahead in the schedule to look for members
+
+
+def _map_frontier(n: UOp, mat_nodes: set[UOp], members: set[UOp]) -> tuple[set[UOp], bool]:
+  """The materialized values n's kernel reads (members are computed in the same kernel: looked through), and
+  whether lowering it would build a reduction (then it is not a map)."""
+  reads, reduces, seen = set(), False, set()
+  stack = list(n.src[:1] if n.op is Ops.CONTIGUOUS else n.src)
+  while stack:
+    x = stack.pop()
+    if x in seen:
+      continue
+    seen.add(x)
+    if x in mat_nodes and x not in members:
+      reads.add(x)
+      continue
+    if x.op is Ops.TENSOR:
+      continue
+    if x.op in (Ops.REDUCE, Ops.SCATTER_ADD, Ops.ATTENTION, Ops.GATHER):
+      reduces = True
+    stack.extend(x.src)
+  return reads, reduces
+
+
+def _map_group(ki: int, m: UOp, mat_order: list[UOp], pos: dict[UOp, int], mat_nodes: set[UOp],
+               skip) -> list[UOp]:
+  """m and the later materialized values that can join its map kernel: elementwise (no reduction), the same shape
+  and element size (so the vector map still applies), and ready at m's place -- every value one reads is computed
+  before m or is a member.  The kernel runs at m's place: what it reads is there, and its members' users come later
+  (the order is topological).  Members read each other in registers: each is lowered with the others inlined."""
+  shape, size = shape_of(m), m.dtype.itemsize
+  if not m.dtype.is_float or size not in (2, 4):
+    return [m]
+  members = {m}
+  reads, red = _map_frontier(m, mat_nodes, members)
+  if red:
+    return [m]
+  group = [m]
+  for n in mat_order[ki + 1: ki + 1 + MAP_GROUP_WINDOW]:
+    if skip(n) or not n.dtype.is_float or n.dtype.itemsize != size or shape_of(n) != shape:
+      continue
+    r, red = _map_frontier(n, mat_nodes, members | {n})
+    if red or any(pos[x] >= pos[m] for x in r):
+      continue
+    group.append(n)
+    members.add(n)
+  return group
 
 
 def _strip(u: UOp, ops) -> UOp:
@@ -365,6 +429,43 @@ def _row_stats_item(ki: int, m: UOp, s_: UOp, c: float, buf_allocs: dict, mat_no
   return ScheduleItem(m, k, m_alloc, [x_alloc], [(s_, s_alloc)])
 
 
+def _pair_vocab_grad(schedule: list[ScheduleItem]) -> None:
+  """Keep half logits in registers across the row reduction and its gradient.
+
+  Move a pointwise consumer up only if every other input is already available.
+  The original map expression is reused, including upstream scaling and casts.
+  """
+  from uc.opt_gpu import RowStatsPlan, _nest
+  produced = {a.id: i for i, item in enumerate(schedule) for a in item.outs()}
+  remove = set()
+  for i, stats in enumerate(schedule):
+    p = stats.kernel.plan
+    if not isinstance(p, RowStatsPlan) or not 4096 <= p.C <= 65536: continue
+    for j in range(i+1, min(i+9, len(schedule))):
+      item = schedule[j]
+      if (item.extra or item.kernel.plan or item.kernel.side or item.kernel.row_side
+          or item.out_alloc.size != p.R*p.C or item.out_alloc.dtype != dtypes.bf16): continue
+      ids = {a.id for a in item.input_allocs}
+      if not {p.x, p.m, p.s} <= ids or any(produced.get(a, -1) > i for a in ids): continue
+      n = _nest(item.kernel)
+      shape = tuple(r.arg[0] for r in n.outs)
+      if (not shape or shape[-1] != p.C or math.prod(shape) != p.R*p.C or n.cond is not None
+          or n.scatter or n.more or n.idx is not _flat_index(n.outs, shape)): continue
+      row = _flat_index(n.outs[:-1], shape[:-1])
+      loads = [u for u in n.val.toposort() if u.op is Ops.LOAD]
+      if any(u.op is Ops.ACC for u in n.val.toposort()): continue
+      if any(len(u.src) != 2 or u.src[0].op is not Ops.PARAM or
+             u.src[1] is not (n.idx if u.src[0].arg[0] == p.x else row) for u in loads): continue
+      extra = [a for a in item.input_allocs if a.id not in (p.x, p.m, p.s)]
+      stats.input_allocs.extend(extra)
+      stats.extra.append((item.node, item.out_alloc))
+      stats.kernel = replace(stats.kernel, params=stats.kernel.params + extra + [item.out_alloc],
+                             plan=replace(p, gradient=n))
+      remove.add(j)
+      break
+  schedule[:] = [item for i, item in enumerate(schedule) if i not in remove]
+
+
 ROW_FUSE_MAX = 4096   # a reduction with no parallel rows may be recomputed by at most this many threads
 
 
@@ -410,6 +511,221 @@ def _inline_row_reduces(mat_nodes: set[UOp], target_set: set[UOp], users_of: dic
       if len(roots) == 1 and fits(next(iter(roots)), r):
         mat_nodes.discard(r)
         changed = True
+
+
+ROW_LOCAL = os.environ.get("UC_ROW_LOCAL", "1") != "0"
+
+
+def _row_fits(host: UOp, inl: set[UOp], mat_nodes: set[UOp], buf_allocs: dict, tensors: set[UOp]) -> object:
+  """The lowering context of host with the nodes inl computed inside it, if that is a `row` kernel: its reductions all
+  vary with the same rows, which are output ranges, and it has output columns of its own.  Else None."""
+  shape = shape_of(host)
+  if host.op in (Ops.SCATTER_ADD, Ops.ATTENTION, Ops.REDUCE) or math.prod(shape) == 0:
+    return None
+  ctx = _KernelCtx(buf_allocs=buf_allocs)
+  outs = tuple(ctx.new_range(d) for d in shape)
+  _lower_expr(host.src[0] if host.op is Ops.CONTIGUOUS else host, outs, ctx, (mat_nodes - inl - {host}) | tensors)
+  memo: dict = {}
+  rows = {frozenset(x for x in free_ranges(ri.acc_uop, memo) if x.arg[0] > 1) for ri in ctx.reduces}
+  if len(rows) != 1:
+    return None
+  row = next(iter(rows))
+  if not row or not row <= set(outs) or row == {x for x in outs if x.arg[0] > 1}:
+    return None
+  return ctx
+
+
+def _unstore_row_locals(mat_nodes: set[UOp], target_set: set[UOp], users_of: dict, buf_allocs: dict,
+                        tensors: set[UOp], keep: set[UOp]) -> bool:
+  """GPU scheduling rule: an elementwise value given a buffer for having several uses (_materialize_expensive_pointwise)
+  whose uses all sit in one `row` kernel -- inside its reductions and in its output -- is recomputed there instead.
+  A layernorm backward's variance term, coef(row) * (x - mean), is read by the sum that gives the mean's gradient and
+  again by dx: one block per row does both, reading x from L1 the second time, where the buffer cost a write and a
+  read of the whole tensor and a second kernel.  Returns whether anything changed (_inline_row_reduces may then find
+  reductions with one reader left)."""
+  def readers(t: UOp) -> set[UOp]:
+    out, seen, stack = set(), set(), list(users_of.get(t, ()))
+    while stack:
+      u = stack.pop()
+      if u in seen:
+        continue
+      seen.add(u)
+      if u in mat_nodes:
+        out.add(u)
+      else:
+        stack.extend(users_of.get(u, ()))
+    return out
+  changed = False
+  for t in sorted(mat_nodes, key=lambda u: -u._id):
+    if (t in target_set or t in keep or t.op in (Ops.REDUCE, Ops.CONTIGUOUS, Ops.SCATTER_ADD, Ops.ATTENTION)
+        or t.op is Ops.TENSOR or not t.src):
+      continue
+    rs = readers(t)
+    if len(rs) != 1:
+      continue
+    host = next(iter(rs))
+    if shape_of(host) != shape_of(t) or host in keep:
+      continue
+    if _row_fits(host, {t}, mat_nodes, buf_allocs, tensors) is not None:
+      mat_nodes.discard(t)
+      changed = True
+  return changed
+
+
+ROW_SIDE = os.environ.get("UC_ROW_SIDE", "1") != "0"
+ROW_SIDE_FULL = os.environ.get("UC_ROW_SIDE_FULL", "1") != "0"    # 0: absorb reductions only, not elementwise values
+
+
+def _row_side_reduces(mat_nodes: set[UOp], users_of: dict, buf_allocs: dict, tensors: set[UOp],
+                      exclude: set[UOp]) -> dict[UOp, list[UOp]]:
+  """GPU scheduling rule: a stored value with several readers -- a row reduction, or an elementwise value of the
+  reader's shape -- is computed inside the first reader that works on the same rows, which also stores it for the
+  others: a reduction once per row (Kernel.row_side), an elementwise value beside its own output.  Returns host ->
+  absorbed nodes.
+
+  A layernorm's mean and variance are read by its normalized output and again by the backward, so
+  _inline_row_reduces (one reader) keeps them: three kernels, each reading x from memory.  Here the kernel of the
+  bf16 row the next GEMM reads computes both, and also writes what the backward reads (the f32 normalized row, or the
+  residual stream x + a + b feeding it): one pass over x.  Legal when the host's reductions all vary with the same
+  rows and it has columns of its own (a `row` kernel), each absorbed reduction is one accumulator at one index, each
+  absorbed elementwise value is computed at the host's own index, and no other reader is an ancestor of the host
+  (the readers are ordered after it: _order_after_hosts).  An absorbed host passes its nodes on to its new host.
+  Repeated until nothing changes: a value may fit only once the reductions it needs are in the same kernel."""
+  absorbed: dict[UOp, UOp] = {}
+  hosts: dict[UOp, list[UOp]] = {}
+
+  def readers(r: UOp) -> set[UOp]:
+    out, seen, stack = set(), set(), list(users_of.get(r, ()))
+    while stack:
+      u = stack.pop()
+      if u in seen:
+        continue
+      seen.add(u)
+      if u in mat_nodes and u not in absorbed:
+        out.add(u)
+      else:
+        stack.extend(users_of.get(u, ()))
+    return out
+
+  def fits(host: UOp, inl: set[UOp]) -> bool:
+    if host in exclude or (ctx := _row_fits(host, inl, mat_nodes, buf_allocs, tensors)) is None:
+      return False
+    outs = next(k[1] for k in ctx.memo if k[0] is (host.src[0] if host.op is Ops.CONTIGUOUS else host))
+    for r in inl:
+      keys = [k for k in ctx.memo if k[0] is r]
+      if r.op is Ops.REDUCE:
+        if len(keys) != 1 or ctx.memo[keys[0]].op is not Ops.ACC:
+          return False
+      elif not any(k[1] == outs for k in keys):
+        return False
+    return True
+
+  def candidate(n: UOp) -> bool:
+    if n in exclude or n in absorbed:
+      return False
+    if n.op is Ops.REDUCE:
+      return True
+    return ROW_SIDE_FULL and n.op not in (Ops.CONTIGUOUS, Ops.SCATTER_ADD, Ops.ATTENTION, Ops.TENSOR) and bool(n.src)
+
+  changed = True
+  while changed:
+    changed = False
+    for r in sorted((n for n in mat_nodes if candidate(n)), key=lambda u: -u._id):
+      users = readers(r)
+      if len(users) < 2:
+        continue
+      for host in sorted(users, key=lambda u: u._id):
+        if r.op is not Ops.REDUCE and shape_of(host) != shape_of(r):
+          continue
+        before = set(host.toposort())
+        if any(w in before for w in users if w is not host):
+          continue
+        inl = set(hosts.get(host, ())) | {r} | set(hosts.get(r, ()))
+        if fits(host, inl):
+          for x in hosts.pop(r, []) + [r]:
+            hosts.setdefault(host, []).append(x)
+            absorbed[x] = host
+          changed = True
+          break
+  return hosts
+
+
+def _order_after_hosts(mat_order: list[UOp], mat_nodes: set[UOp], host_of: dict[UOp, UOp]) -> list[UOp]:
+  """mat_order, re-sorted so that every kernel reading an absorbed reduction's buffer runs after the reduction's host
+  (which writes it); otherwise in the same order.  An absorbed reduction has no kernel: it is placed after its host,
+  and the host takes over its inputs.  _row_side_reduces checked no other reader is an ancestor of the host, so the
+  order exists."""
+  def frontier(m: UOp) -> set[UOp]:
+    found, seen, stack = set(), set(), list(m.src) if m.op is not Ops.TENSOR else []
+    while stack:
+      u = stack.pop()
+      if u in seen:
+        continue
+      seen.add(u)
+      if u in mat_nodes:
+        found.add(u)
+      elif u.op is not Ops.TENSOR:
+        stack.extend(u.src)
+    return found
+  front = {m: frontier(m) for m in mat_order}
+  deps: dict[UOp, set[UOp]] = {}
+  for m in mat_order:
+    if m in host_of:
+      deps[m] = {host_of[m]}
+      continue
+    ds, todo = set(), list(front[m])
+    while todo:                           # the host reads what its absorbed reductions read
+      d = todo.pop()
+      if host_of.get(d) is m:
+        todo.extend(x for x in front.get(d, ()) if x not in ds)
+      else:
+        ds.add(d)
+    deps[m] = ds
+  pos = {m: i for i, m in enumerate(mat_order)}
+  users: dict[UOp, list[UOp]] = {m: [] for m in mat_order}
+  indeg = {m: 0 for m in mat_order}
+  for m, ds in deps.items():
+    for d in ds:
+      if d in users:
+        users[d].append(m)
+        indeg[m] += 1
+  ready = [(pos[m], m._id, m) for m in mat_order if indeg[m] == 0]
+  heapq.heapify(ready)
+  out = []
+  while ready:
+    _, _, m = heapq.heappop(ready)
+    out.append(m)
+    for u in users[m]:
+      indeg[u] -= 1
+      if indeg[u] == 0:
+        heapq.heappush(ready, (pos[u], u._id, u))
+  assert len(out) == len(mat_order), "row-side reductions: cyclic order"
+  return out
+
+
+def _row_side_item(ki: int, m: UOp, rs: list[UOp], buf_allocs: dict, mat_nodes: set[UOp], nodes: set[UOp]) -> ScheduleItem:
+  """m's kernel with the nodes rs inlined and also stored: a reduction at its own index once per row
+  (Kernel.row_side), an elementwise value beside m's own store."""
+  ctx = _KernelCtx(buf_allocs=buf_allocs)
+  shape = shape_of(m)
+  out_ranges = tuple(ctx.new_range(d) for d in shape)
+  others = (mat_nodes - set(rs) - {m}) | {n for n in nodes if n.op is Ops.TENSOR}
+  val = _lower_expr(m.src[0] if m.op is Ops.CONTIGUOUS else m, out_ranges, ctx, others)
+  out_alloc, flat_out = buf_allocs[m], _flat_index(out_ranges, shape)
+  row_side, beside = [], []
+  for r in rs:
+    if r.op is Ops.REDUCE:                 # once per row
+      (key,) = [k for k in ctx.memo if k[0] is r]
+      row_side.append((buf_allocs[r], simplify(_flat_index(key[1], shape_of(r))), ctx.memo[key]))
+    else:                                  # an elementwise value of m's shape, at m's own index
+      beside.append((buf_allocs[r], ctx.memo[(r, out_ranges)]))
+  allocs = [out_alloc] + [buf_allocs[r] for r in rs]
+  k = _build_kernel(f"s2_k_{ki}", out_ranges, [val, flat_out] + [v for _, v in beside], ctx,
+                    lambda: [StoreStmt(out_alloc, flat_out, val)] + [StoreStmt(a, flat_out, v) for a, v in beside],
+                    extra_params=allocs)
+  k = replace(k, row_side=tuple(row_side))
+  ids = {a.id for a in allocs}
+  return ScheduleItem(m, k, out_alloc, [p for p in k.params if p.id not in ids], [(r, buf_allocs[r]) for r in rs])
 
 
 RECOMPUTE_MAX = int(os.environ.get("UC_RECOMPUTE_MAX", "24"))   # fused ALU ops a value may cost before it gets a buffer
@@ -702,7 +1018,20 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     for n in nodes:                         # placeholders: the rule only looks at loop structure
       if n in mat_nodes and n not in buf_allocs:
         buf_allocs[n] = BufferAlloc(-n._id - 1, max(1, math.prod(shape_of(n))), n.dtype, device=dev)
-    _inline_row_reduces(mat_nodes, target_set, users_of, buf_allocs, {n for n in nodes if n.op is Ops.TENSOR})
+    tensors = {n for n in nodes if n.op is Ops.TENSOR}
+    _inline_row_reduces(mat_nodes, target_set, users_of, buf_allocs, tensors)
+    if ROW_LOCAL:       # attention's operands and statistics keep their buffers (read per tile by its kernels)
+      attn_in = {x for n in mat_nodes if n.op is Ops.ATTENTION for x in n.src}
+      attn_in |= {y for x in list(attn_in) for y in [_strip(x, (Ops.RESHAPE, Ops.PERMUTE, Ops.SHRINK, Ops.EXPAND, Ops.CONTIGUOUS, Ops.DETACH))]}
+      while _unstore_row_locals(mat_nodes, target_set, users_of, buf_allocs, tensors, attn_in):
+        _inline_row_reduces(mat_nodes, target_set, users_of, buf_allocs, tensors)
+  row_hosts: dict[UOp, list[UOp]] = {}
+  if gpu and ROW_SIDE and os.environ.get("UC_OPT") != "0":
+    # softmax statistics keep their one-pass kernel (RowStatsPlan); attention reads its statistics per tile
+    keep = {n for pair in _row_stats_pairs(sorted(mat_nodes, key=lambda u: u._id)).items() for n in (pair[0], pair[1][0])}
+    keep |= {x for n in mat_nodes if n.op is Ops.ATTENTION for x in n.src}
+    row_hosts = _row_side_reduces(mat_nodes, users_of, buf_allocs, {n for n in nodes if n.op is Ops.TENSOR}, keep)
+  row_host_of = {r: h for h, rs in row_hosts.items() for r in rs}
 
   # Topologically order materialized nodes (O(V+E))
   mat_order: list[UOp] = []
@@ -726,6 +1055,9 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
           if s not in seen_m:
             stk.append((s, False))
 
+  if row_host_of:
+    mat_order = _order_after_hosts(mat_order, mat_nodes, row_host_of)
+
   # Create BufferAllocs for materialized nodes (skipping 0-sized)
   intermediate_ids: set[int] = set()
   target_bufs: dict[UOp, Buffer] = {}
@@ -746,16 +1078,26 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
   # GPU: a column sum and a stored copy of the same unstored value share one kernel (see _column_sum_pairs)
   pairs = (_column_sum_pairs(mat_order, mat_nodes, users_of)
            if gpu and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_COLSUM_STORE", "1") != "0" else {})
+  pairs = {s: m for s, m in pairs.items() if not {s, m} & (set(row_hosts) | set(row_host_of))}
   partner = {**pairs, **{m: s for s, m in pairs.items()}}
   done: set[UOp] = set()
-  attn_pairs = _attention_bwd_pairs(mat_order) if gpu and os.environ.get("UC_ATTN_FUSED_BWD", "1") != "0" else {}
+  # Fused dQ uses unordered floating-point reductions across key blocks. The
+  # separate dQ kernel owns a query tile and visits keys in a fixed order.
+  fused_bwd = os.environ.get("UC_ATTN_FUSED_BWD", "1") != "0" and os.environ.get("UC_DETERMINISTIC") != "1"
+  attn_pairs = _attention_bwd_pairs(mat_order) if gpu and fused_bwd else {}
   stats_pairs = _row_stats_pairs(mat_order) if gpu and os.environ.get("UC_ROW_STATS", "1") != "0" else {}
 
   # Build kernels for each non-empty materialized node
   schedule: list[ScheduleItem] = []
+  pos = {n: i for i, n in enumerate(mat_order)}
+  special = lambda n: (n in done or n in partner or n in attn_pairs or n in stats_pairs or n in row_hosts or
+                       n in row_host_of or n.op in (Ops.SCATTER_ADD, Ops.ATTENTION) or math.prod(shape_of(n)) == 0)
   for ki, m in enumerate(mat_order):
     shape = shape_of(m)
-    if math.prod(shape) == 0 or m in done:
+    if math.prod(shape) == 0 or m in done or m in row_host_of:    # absorbed: its host's kernel writes it
+      continue
+    if m in row_hosts:                     # a row kernel that also stores the row statistics it computes
+      schedule.append(_row_side_item(ki, m, row_hosts[m], buf_allocs, mat_nodes, nodes))
       continue
     if m in partner:                       # the first of a pair: build the sum, with the copy as its side store
       s_node = m if m in pairs else partner[m]
@@ -782,6 +1124,26 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     elif m.op is Ops.ATTENTION:
       k = build_attention_kernel(f"s2_attn_{ki}", m, out_alloc, buf_allocs, other_mats)
     else:
+      group = ([m] if not (gpu and MAP_GROUP and os.environ.get("UC_OPT") != "0" and m.op is not Ops.CONTIGUOUS)
+               else _map_group(ki, m, mat_order, pos, mat_nodes, lambda n: special(n) or n.op is Ops.CONTIGUOUS))
+      if len(group) > 1:                   # one map kernel, one store per member (see _map_group)
+        ctx = _KernelCtx(buf_allocs=buf_allocs)
+        out_ranges = tuple(ctx.new_range(d) for d in shape)
+        inner = (mat_nodes - set(group)) | {n for n in nodes if n.op is Ops.TENSOR}
+        vals = [_lower_expr(g, out_ranges, ctx, inner) for g in group]
+        if not ctx.reduces:
+          flat_out = _flat_index(out_ranges, shape)
+          allocs = [buf_allocs[g] for g in group]
+          k = _build_kernel(f"s2_k_{ki}", out_ranges, vals + [flat_out], ctx,
+                            lambda: [StoreStmt(a, flat_out, v) for a, v in zip(allocs, vals)], extra_params=allocs)
+          done.update(group[1:])
+          ids = {a.id for a in allocs}
+          # members are inlined into each other: the kernel never reads a buffer it writes (that would race)
+          assert not any(u.op is Ops.LOAD and u.src[0].op is Ops.PARAM and u.src[0].arg[0] in ids
+                         for u in {x for v in vals for x in v.toposort()}), f"map group {ki} reads its own output"
+          schedule.append(ScheduleItem(m, k, out_alloc, [p for p in k.params if p.id not in ids],
+                                       [(g, a) for g, a in zip(group[1:], allocs[1:])]))
+          continue
       ctx = _KernelCtx(buf_allocs=buf_allocs)
       out_ranges = tuple(ctx.new_range(d) for d in shape)
       src_node = m.src[0] if m.op is Ops.CONTIGUOUS else m
@@ -797,6 +1159,9 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     inp_allocs = [p for p in k.params if p.id != out_alloc.id]
     schedule.append(ScheduleItem(m, k, out_alloc, inp_allocs))
 
+  if gpu and os.getenv("UC_VOCAB_FUSE") == "1":
+    _pair_vocab_grad(schedule)
+
   # Stage 2 Memory Planner: pool offsets for intermediates + Stage 2 verifier
   offsets, lifespans, arena_size = _plan_arena(schedule, intermediate_ids)
   if offsets:
@@ -811,7 +1176,8 @@ def _realize(targets: list[UOp], device: str) -> dict[UOp, Buffer]:
     for item in schedule:
       item.input_allocs = [patched.get(p.id, p) for p in item.input_allocs]
       item.kernel = replace(item.kernel, params=[patched.get(p.id, p) for p in item.kernel.params],
-                            side=tuple((patched.get(a.id, a), i, v, r) for a, i, v, r in item.kernel.side))
+                            side=tuple((patched.get(a.id, a), i, v, r) for a, i, v, r in item.kernel.side),
+                            row_side=tuple((patched.get(a.id, a), i, v) for a, i, v in item.kernel.row_side))
 
   verify_stage2(schedule, live_input_ids, lifespans)
 

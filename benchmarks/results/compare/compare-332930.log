@@ -1,0 +1,27 @@
+snapshot taken 13:08:38
+== GPU suite 13:08:38
+728 passed, 20 skipped, 7 deselected in 247.68s (0:04:07)
+== f32: 3 rounds of uc, PyTorch eager, torch.compile 13:12:48
+round 1: uc 59357 (val 7.8111)  eager 52909 (val 7.8114)  compile 54864 (val 7.8113)
+round 2: uc 59210 (val 7.8111)  eager 52849 (val 7.8114)  compile 54999 (val 7.8114)
+round 3: uc 59212 (val 7.8111)  eager 52864 (val 7.8113)  compile 54906 (val 7.8113)
+== bf16: benchmarks/compare.sh 13:20:13
+name, clocks.max.sm [MHz], power.limit [W], driver_version
+NVIDIA H100 80GB HBM3, 1980 MHz, 700.00 W, 560.35.03
+torch 2.9.1+cu128 cuda 12.8
+== stage 1: torch.compile configurations, 12 steps
+torch_compile_fwd_default: 316690 tok/s
+torch_compile_loss_default: 403548 tok/s
+torch_compile_loss_max-autotune-no-cudagraphs: 416356 tok/s
+torch_compile_loss_max-autotune: 409546 tok/s
+best: loss:max-autotune-no-cudagraphs (416356 tok/s)
+== stage 2: 5 alternating rounds, 30 steps
+round 1: uc 418601  torch.compile(loss:max-autotune-no-cudagraphs) 411508  val@30 uc 7.8147 torch 7.8146
+round 2: uc 419135  torch.compile(loss:max-autotune-no-cudagraphs) 410754  val@30 uc 7.7953 torch 7.8142
+round 3: uc 418568  torch.compile(loss:max-autotune-no-cudagraphs) 410530  val@30 uc 7.8148 torch 7.8147
+round 4: uc 420304  torch.compile(loss:max-autotune-no-cudagraphs) 410820  val@30 uc 7.7954 torch 7.8040
+round 5: uc 418579  torch.compile(loss:max-autotune-no-cudagraphs) 412533  val@30 uc 7.8155 torch 7.8146
+uc bf16            mean 419.0k  sd 0.7k  runs [418.6, 419.1, 418.6, 420.3, 418.6]
+torch.compile best mean 411.2k  sd 0.8k  runs [411.5, 410.8, 410.5, 410.8, 412.5]  (loss:max-autotune-no-cudagraphs)
+uc / torch - 1 per round: ['+1.7%', '+2.0%', '+2.0%', '+2.3%', '+1.5%']  mean +1.9%  sd 0.3%  uc ahead in 5/5
+done 13:31:09

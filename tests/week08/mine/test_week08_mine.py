@@ -7,6 +7,7 @@ from uc import Tensor, dtypes, stats
 from uc.errors import CompileError
 from uc.jit import jit
 from uc.renderer_cuda import render_launch
+from uc.uop import Ops
 from helpers import close, gpu_launches, needs_cuda, run_cuda, skip_if_shim
 
 pytestmark = [skip_if_shim]
@@ -89,6 +90,71 @@ def test_row_reductions_share_one_kernel(shape, axis):
   close(out, e / e.sum(axis=axis, keepdims=True))
   mu, var = x.mean(axis=axis, keepdims=True), x.var(axis=axis, keepdims=True)
   close(Tensor(x, device="CUDA").layernorm(axis), (x - mu) / np.sqrt(var + 1e-5), atol=1e-3)
+
+
+@gpu
+@pytest.mark.parametrize("R,C", [(64, 768), (33, 128)])
+def test_layernorm_rows_in_one_kernel_each_way(monkeypatch, R, C):
+  """Training reads a layernorm's mean and variance twice: the normalized output, then the backward.  The normalizing
+  kernel computes both in its block and stores them (schedule._row_side_reduces): one read of x instead of three, two
+  kernels fewer.  The backward's variance term, read by the mean's gradient and by dx, is recomputed in that one row
+  kernel instead of stored (schedule._unstore_row_locals): one kernel fewer.  The numbers do not change."""
+  import uc.schedule as sch
+  x, g, b, w = f32(R, C), f32(C), f32(C), f32(R, C)
+  def step(side, local):
+    monkeypatch.setattr(sch, "ROW_SIDE", side)
+    monkeypatch.setattr(sch, "ROW_LOCAL", local)
+    X, G, B = (Tensor(a, device="CUDA", requires_grad=True) for a in (x, g, b))
+    stats.reset()
+    ((X.layernorm() * G + B) * Tensor(w, device="CUDA")).sum().backward()
+    out = [t.grad.numpy() for t in (X, G, B)]
+    return stats.kernels, out
+  seen, orig = [], sch._row_side_item
+  monkeypatch.setattr(sch, "_row_side_item", lambda *a: (seen.append(orig(*a)), seen[-1])[1])
+  n_both, both = step(True, True)
+  assert [len(it.kernel.row_side) for it in seen] == [2]
+  n_side, side = step(True, False)
+  n_none, none = step(False, False)
+  assert n_side == n_none - 2 and n_both == n_side - 1, (n_both, n_side, n_none)
+  for got in (both, side):
+    for a, c in zip(got, none):
+      np.testing.assert_array_equal(a, c)
+  mu, var = x.mean(-1, keepdims=True), x.var(-1, keepdims=True)
+  xh = (x - mu) / np.sqrt(var + 1e-5)
+  dxh = w * g
+  close(both[0], (dxh - dxh.mean(-1, keepdims=True) - xh * (dxh * xh).mean(-1, keepdims=True)) / np.sqrt(var + 1e-5), atol=1e-3)
+  close(both[1], (w * xh).sum(0), atol=1e-3)
+  close(both[2], w.sum(0), atol=1e-3)
+
+
+@gpu
+def test_layernorm_kernel_also_stores_the_residual_stream(monkeypatch):
+  """A residual stream r = x + a + b + c + d (stored: it reads five buffers and has several readers) feeding a
+  layernorm: the layernorm's one kernel computes r, its statistics and its bf16 output, and stores r beside the
+  output for the other readers (schedule._row_side_reduces): no separate pass over r, the same numbers."""
+  import uc.schedule as sch
+  R, C = 48, 256
+  ins = [f32(R, C) for _ in range(5)]
+  g, bb, w, w2 = f32(C), f32(C), f32(R, C), f32(R, C)
+  def step(on):
+    monkeypatch.setattr(sch, "ROW_SIDE", on)
+    X = [Tensor(a, device="CUDA", requires_grad=True) for a in ins]
+    G = Tensor(g, device="CUDA", requires_grad=True)
+    r = X[0] + X[1] + X[2] + X[3] + X[4]
+    y = (r.layernorm() * G + Tensor(bb, device="CUDA")).cast(dtypes.bf16).cast(dtypes.f32)
+    stats.reset()
+    ((y * Tensor(w, device="CUDA")).sum() + (r * r * Tensor(w2, device="CUDA")).sum()).backward()
+    return stats.kernels, [t.grad.numpy() for t in X + [G]]
+  seen, orig = [], sch._row_side_item
+  monkeypatch.setattr(sch, "_row_side_item", lambda *a: (seen.append((a[2], orig(*a))), seen[-1][1])[1])
+  n_on, on = step(True)
+  assert any(any(r.op is not Ops.REDUCE for r in rs) for rs, _ in seen)        # r itself went into a host
+  n_off, off = step(False)
+  assert n_on < n_off
+  # the same arithmetic in the same order; the CUDA compiler contracts a * b + c into one FMA across statements
+  # (fmad=true), so recomputing r inline instead of loading it may move a value by an ulp
+  for a, c in zip(on, off):
+    np.testing.assert_allclose(a, c, rtol=1e-5, atol=1e-6)
 
 
 @gpu

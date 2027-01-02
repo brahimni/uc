@@ -9,7 +9,7 @@
 from __future__ import annotations
 import ctypes
 from ctypes import POINTER, byref, c_char_p, c_float, c_int, c_size_t, c_uint, c_uint64, c_void_p
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import glob
 import re
 import time as _time
@@ -71,6 +71,35 @@ _NVRTC_API = {
 
 class CudaError(RuntimeError):
   pass
+
+
+# Programmatic dependent launch (sm_90): launched with PROGRAMMATIC_STREAM_SERIALIZATION, a kernel may start while
+# the one before it in the stream finishes; every kernel uc renders waits for its predecessor with
+# griddepcontrol.wait before it touches memory (renderer_cuda.PDL_PROLOGUE), so only the launch overlaps.
+_PDL = os.environ.get("UC_PDL", "1") != "0"
+_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION = 6
+_ATTR_CLUSTER_DIMENSION = 4
+
+
+class _LaunchAttr(ctypes.Structure):
+  _fields_ = [("id", c_uint), ("pad", ctypes.c_char * 4), ("val", c_uint * 16)]      # CUlaunchAttributeValue: 64 bytes
+
+
+def _launch_config(st, stream, pdl: bool):
+  """CUlaunchConfig for cuLaunchKernelEx, with its attributes (kept alive with it): programmatic stream
+  serialization (PDL), a thread block cluster of st.cluster blocks along x."""
+  attrs = []
+  if pdl:
+    a = _LaunchAttr(id=_ATTR_PROGRAMMATIC_STREAM_SERIALIZATION); a.val[0] = 1; attrs.append(a)
+  if st.cluster > 1:
+    a = _LaunchAttr(id=_ATTR_CLUSTER_DIMENSION); a.val[0], a.val[1], a.val[2] = st.cluster, 1, 1; attrs.append(a)
+  arr = (_LaunchAttr * max(1, len(attrs)))(*attrs)
+  return _LaunchConfig(st.grid, 1, 1, st.block, 1, 1, st.smem, stream, ctypes.cast(arr, POINTER(_LaunchAttr)), len(attrs)), arr
+
+
+class _LaunchConfig(ctypes.Structure):
+  _fields_ = [("gx", c_uint), ("gy", c_uint), ("gz", c_uint), ("bx", c_uint), ("by", c_uint), ("bz", c_uint),
+              ("smem", c_uint), ("stream", c_void_p), ("attrs", POINTER(_LaunchAttr)), ("nattrs", c_uint)]
 
 
 def _load(names: list[str], api: dict, what: str) -> ctypes.CDLL:
@@ -174,6 +203,13 @@ class _Driver:
   def __init__(self):
     path = os.environ.get("UC_LIBCUDA")
     self.lib = _load([path] if path else ["libcuda.so.1", "libcuda.so"], _CUDA_API, "the CUDA driver")
+    self.has_launch_ex = hasattr(self.lib, "cuLaunchKernelEx")     # CUDA 12; not in the emulator
+    if self.has_launch_ex:
+      self.lib.cuLaunchKernelEx.argtypes = [POINTER(_LaunchConfig), c_void_p, POINTER(c_void_p), POINTER(c_void_p)]
+      self.lib.cuLaunchKernelEx.restype = c_int
+    if hasattr(self.lib, "cuOccupancyMaxActiveClusters"):
+      self.lib.cuOccupancyMaxActiveClusters.argtypes = [POINTER(c_int), c_void_p, POINTER(_LaunchConfig)]
+      self.lib.cuOccupancyMaxActiveClusters.restype = c_int
     self("cuInit", 0)
     n = c_int()
     self("cuDeviceGetCount", byref(n))
@@ -214,6 +250,7 @@ class _Device:
     self.ctx, self.arch = drv.context(self.ordinal)
     self._set_ctx = drv.lib.cuCtxSetCurrent
     self.pool: dict[int, list[int]] = {}
+    self.live_bytes = self.peak_bytes = self.reserved_bytes = 0
     self.functions: dict[str, c_void_p] = {}
     self.stream = c_void_p()
     self.activate()("cuStreamCreate", byref(self.stream), 0)
@@ -237,13 +274,22 @@ class _Device:
         for p in ptrs:
           drv("cuMemFree_v2", p)
       self.pool.clear()
+      self.reserved_bytes = self.live_bytes
       rc = drv.lib.cuMemAlloc_v2(byref(ptr), nbytes)
     if rc != 0:
       raise CudaError(f"allocating {nbytes / 1e6:.1f} MB: {drv.describe(rc)}")
+    self.reserved_bytes += nbytes
     return ptr.value
 
   def wait(self) -> None:
     self.activate()("cuStreamSynchronize", self.stream)
+
+  def max_clusters(self, fn: c_void_p, st) -> int:
+    """How many clusters of st's shape can run at once (a persistent grid must not ask for more)."""
+    cfg, _keep = _launch_config(st, self.stream, False)
+    n = c_int()
+    self.drv("cuOccupancyMaxActiveClusters", byref(n), fn, byref(cfg))
+    return n.value
 
   def function(self, src: str, smem: int = 0) -> c_void_p:
     if src not in self.functions:
@@ -278,12 +324,17 @@ class CudaArray:
   def __init__(self, dev: _Device, ptr: int, size: int, dtype, owner: CudaArray | None = None):
     self.dev, self.ptr, self.size, self.dtype, self.owner = dev, ptr, size, np.dtype(dtype), owner
 
+    if owner is None:
+      dev.live_bytes += self.nbytes
+      dev.peak_bytes = max(dev.peak_bytes, dev.live_bytes)
+
   @property
   def nbytes(self) -> int:
     return self.size * self.dtype.itemsize
 
   def __del__(self):
     if self.owner is None:
+      self.dev.live_bytes -= self.nbytes
       self.dev.pool.setdefault(self.nbytes, []).append(self.ptr)
 
 
@@ -301,6 +352,18 @@ def device(name: str) -> _Device:
   return _devices[name]
 
 
+def memory_stats(name: str = "CUDA", *, reset_peak: bool = False) -> dict[str, int]:
+  """UC array storage on this device, excluding driver and external allocations.
+  Return the observed interval before optionally resetting its peak to current live bytes.
+  Arena views share their owner's allocation and do not count twice.
+  """
+  dev = device(name)
+  result = dict(live_bytes=dev.live_bytes, peak_bytes=dev.peak_bytes, reserved_bytes=dev.reserved_bytes)
+  if reset_peak:
+    dev.peak_bytes = dev.live_bytes
+  return result
+
+
 # ---------------------------------------------------------------------------
 # Backend interface (see runtime/__init__.py)
 # ---------------------------------------------------------------------------
@@ -312,6 +375,7 @@ class _Step:
   params: tuple[int, ...]
   smem: int = 0
   tmaps: tuple = ()          # opt_gpu.TensorMap: kernel arguments after the buffers, encoded per launch
+  cluster: int = 1           # blocks per thread block cluster (along x)
 
 
 class _TMap(ctypes.Structure):
@@ -380,8 +444,17 @@ def view(arena: CudaArray, np_dtype, size: int, byte_offset: int) -> CudaArray:
 def compile_kernel(kernel: Kernel, device_name: str) -> CompiledKernel:
   dev = device(device_name)
   prog = optimize_kernel_gpu(kernel, dev.arch, dev.sms)
-  steps = tuple(_Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem, l.tmaps)
-                for l in prog.launches)
+  steps = []
+  for l in prog.launches:
+    st = _Step(dev.function(render_launch(l), l.smem), l.grid, l.block, tuple(p.id for p in l.kernel.params), l.smem,
+               l.tmaps, l.cluster)
+    if l.cluster > 1:                     # a persistent grid of clusters: only as many as fit at once
+      fit = dev.max_clusters(st.fn, st)
+      if fit < 1:
+        raise CudaError(f"{kernel.name}: no cluster of {l.cluster} blocks with {l.smem} bytes of shared memory fits")
+      st = replace(st, grid=min(l.grid, l.cluster * fit))
+    steps.append(st)
+  steps = tuple(steps)
   from uc.opt_gpu import gemm_plan
   flops = (gemm_plan(prog).flops if prog.kind.startswith("gemm") else kernel.plan.flops
            if prog.kind.startswith("attention") else kernel.est_flops())
@@ -488,12 +561,23 @@ def exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
     _exec_kernel(ck, bufs)
 
 
+class _Overlay(dict):
+  __slots__ = ("base",)
+
+  def __init__(self, top: dict, base: dict):
+    super().__init__(top)
+    self.base = base
+
+  def __missing__(self, k):
+    return self.base[k]
+
+
 def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
   stats.kernels += 1
   stats.flops += ck.flops
   stats.bytes += ck.nbytes
-  if ck.temps:
-    bufs = {**bufs, **{i: CudaArray(ck.dev, ck.dev.malloc(n * np.dtype(dt).itemsize), n, dt) for i, n, dt in ck.temps}}
+  if ck.temps:                 # the kernel's scratch over the caller's map (which may resolve entries lazily)
+    bufs = _Overlay({i: CudaArray(ck.dev, ck.dev.malloc(n * np.dtype(dt).itemsize), n, dt) for i, n, dt in ck.temps}, bufs)
   drv = ck.dev.activate()
   if _PROFILING and _PROFILE_SYNC:
     ck.dev.wait()
@@ -502,6 +586,7 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
     e0 = _event(ck.dev)
     drv("cuEventRecord", e0, ck.dev.stream)
   launch, stream = drv.lib.cuLaunchKernel, ck.dev.stream
+  pdl = _PDL and ck.dev.arch >= 90 and drv.has_launch_ex
   for st in ck.steps:
     # one kernel-argument block per step, rewritten only when a buffer address changes: cuLaunchKernel copies the
     # values at the call, so the block is reused at once.  Replays mostly pass the same buffers.
@@ -510,7 +595,9 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
       n = len(st.params)
       vals = (c_uint64 * max(n, 1))()
       argv = (c_void_p * (n + len(st.tmaps)))(*(ctypes.addressof(vals) + 8 * j for j in range(n)), *([None] * len(st.tmaps)))
-      blk = _ARGS[id(st)] = [vals, argv, None, [None] * len(st.tmaps), st]      # st: its id is not reused meanwhile
+      blk = _ARGS[id(st)] = [vals, argv, None, [None] * len(st.tmaps), st, None]  # st: its id is not reused meanwhile
+      if pdl or st.cluster > 1:
+        blk[5] = _launch_config(st, stream, pdl)
     ptrs = [bufs[i].ptr for i in st.params]
     if ptrs != blk[2]:
       LAUNCH_TIME[3] += 1
@@ -522,9 +609,12 @@ def _exec_kernel(ck: CompiledKernel, bufs: dict[int, CudaArray]) -> None:
       blk[2] = ptrs
     args = blk[1]
     LAUNCH_TIME[2] += 1
-    rc = launch(st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, stream, args, None)
+    if blk[5] is not None:
+      rc = drv.lib.cuLaunchKernelEx(byref(blk[5][0]), st.fn, args, None)
+    else:
+      rc = launch(st.fn, st.grid, 1, 1, st.block, 1, 1, st.smem, stream, args, None)
     if rc != 0:
-      raise CudaError(f"cuLaunchKernel: {drv.describe(rc)}")
+      raise CudaError(f"cuLaunchKernel{'Ex' if blk[5] is not None else ''}: {drv.describe(rc)}")
   if _PROFILING:
     rec = PROFILE.setdefault((ck.kind, ck.name), [0, 0.0, 0, 0])
     rec[0] += 1; rec[2] += ck.flops; rec[3] += ck.nbytes

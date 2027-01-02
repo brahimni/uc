@@ -107,6 +107,9 @@ def _uop_expand_to(u: UOp, target: tuple[int, ...]) -> UOp:
   return UOp(Ops.EXPAND, u.dtype, (u,), target)
 
 
+CUSTOM_VJP = os.environ.get("UC_CUSTOM_VJP", "1") != "0"      # Tensor._with_vjp; 0: autodiff through the pieces
+
+
 class Tensor:
   training: bool = False
   _grad_enabled: bool = True
@@ -561,19 +564,46 @@ class Tensor:
   def cos(self): return (self + (math.pi / 2.0)).sin()
   def abs(self): return (self < 0.0).where(-self, self) if self.dtype.is_float else (self < 0).where(-self, self)
   def relu(self): return (self > (0.0 if self.dtype.is_float else 0)).where(self, 0.0 if self.dtype.is_float else 0)
-  def sigmoid(self):
+  def _with_vjp(self, fwd, dfdx) -> Tensor:
+    """fwd(x) with the gradient g * dfdx(x, y) (y = fwd's output) instead of autodiff through fwd's pieces: both
+    are built from self without gradient tracking, and the result's one parent is self.  The pieces' own chain
+    rule is exact too, but long: GELU's through the overflow-safe tanh was ~80 instructions an element on the GPU,
+    enough to make its backward kernel compute-bound."""
+    if self._placement is not None or not (Tensor._grad_enabled and self.requires_grad) or not CUSTOM_VJP:
+      return fwd(self)
+    with Tensor.no_grad():
+      y = fwd(self)
+      d = dfdx(self, y)
+    out = Tensor._from_uop(y._uop, (self,), self._device)
+    du = d._uop
+    out._vjp = lambda g: (UOp(Ops.MUL, du.dtype, (g, du)),)
+    return out
+  def _sigmoid(self):
     # from z = e^-|x| in (0, 1]: 1 / (1 + e^-x) overflows to inf for x < -88, and its gradient to 0 * inf = nan
     z = (-self.abs()).exp()
     r = (1.0 + z).reciprocal()
     return (self < 0.0).where(z * r, r)
-  def tanh(self):
+  def sigmoid(self): return self._with_vjp(Tensor._sigmoid, lambda x, y: y * (1.0 - y))
+  def _tanh(self):
     # 2 sigmoid(2x) - 1: (e^2x - 1) / (e^2x + 1) is inf / inf = nan once e^2x overflows (x > 44)
-    return 2.0 * (2.0 * self).sigmoid() - 1.0
+    return 2.0 * (2.0 * self)._sigmoid() - 1.0
+  def tanh(self): return self._with_vjp(Tensor._tanh, lambda x, y: 1.0 - y * y)
   def silu(self): return self * self.sigmoid()
-  def gelu(self):
-    # tanh approximation (GPT-2)
-    c = math.sqrt(2.0 / math.pi)
-    return 0.5 * self * (1.0 + (c * (self + 0.044715 * (self ** 3))).tanh())
+  _GELU_C, _GELU_K = math.sqrt(2.0 / math.pi), 0.044715
+  def _gelu(self):
+    # tanh approximation (GPT-2): 0.5 x (1 + tanh(u)), u = c (x + k x^3), computed as x sigmoid(2u) -- the same
+    # function (0.5 (1 + tanh u) = sigmoid 2u) in fewer operations, and without 1 + tanh(u) cancelling for x < 0
+    c, k = Tensor._GELU_C, Tensor._GELU_K
+    return self * ((2.0 * c) * (self + k * (self * self * self)))._sigmoid()
+  @staticmethod
+  def _gelu_grad(x, y):
+    # PyTorch's GeluBackward (tanh): 0.5 (1 + t) + 0.5 x (1 - t^2) c (1 + 3 k x^2), t = tanh(u); with s = sigmoid(2u),
+    # 0.5 (1 + t) = s and 1 - t^2 = 4 s (1 - s): s (1 + 2 x (1 - s) c (1 + 3 k x^2))
+    c, k = Tensor._GELU_C, Tensor._GELU_K
+    x2 = x * x
+    s = ((2.0 * c) * (x + k * (x2 * x)))._sigmoid()
+    return s * (1.0 + (2.0 * c) * x * (1.0 - s) * (1.0 + (3.0 * k) * x2))
+  def gelu(self): return self._with_vjp(Tensor._gelu, Tensor._gelu_grad)
   def clip(self, lo, hi): return self.maximum(lo).minimum(hi)
 
   # ------------------------------------------------------------------ reductions
@@ -954,6 +984,32 @@ class Tensor:
     if self._placement is not None or labels._placement is not None:
       from uc.multi import multi_cross_entropy
       return multi_cross_entropy(self, labels)
+    # Keep the projection in bf16. Read one target per row and reuse the
+    # online max/sum pair directly in the projection gradient.
+    if (os.environ.get("UC_VOCAB_CE", "1") == "1" and CUSTOM_VJP and self.dtype == dtypes.f32
+        and self.ndim == 2 and self.shape[1] >= 4096 and labels.shape == (self.shape[0],)
+        and 0 < self.numel() < 2**31 and labels._placement is None and self._device.startswith("CUDA")):
+      n, width = self.shape
+      with Tensor.no_grad():
+        target = labels.cast(dtypes.i32)
+        safe = target.maximum(0).minimum(width - 1)
+        valid = safe == target
+        pos = Tensor.iota((n,), 0, device=self._device) * width + safe
+        selected = self.reshape(-1).gather(pos)
+        maximum = self.max(axis=1, keepdim=True)
+        numer = (self - maximum).exp()
+        denom = numer.sum(axis=1, keepdim=True)
+        loss = valid.where(denom.log().reshape(n) - (selected - maximum.reshape(n)), 0.0).mean()
+      out = Tensor._from_uop(loss._uop, (self, labels), self._device)
+      if out.requires_grad:
+        def backward(g):
+          with Tensor.no_grad():
+            scale = Tensor._from_uop(g, (), self._device) / n
+            hit = Tensor.iota((1, width), 1, device=self._device) == target.reshape(n, 1)
+            coeff = valid.reshape(n, 1).where(scale / denom, 0.0)
+            return ((numer * coeff - hit.where(scale, 0.0))._uop, None)
+        out._vjp = backward
+      return out
     # logits: (N, C), labels: (N,).  The target's log-probability is picked with a one-hot select, not a gather:
     # its gradient is then elementwise and fuses into the softmax backward, where a gather's is a scatter-add into a
     # zeroed (N, C) buffer (3.3 GB for GPT-2's logits, twice that as UC_DETERMINISTIC's int64 accumulator).
@@ -986,12 +1042,44 @@ class Tensor:
     return (dev.startswith("CUDA") and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_FUSED_ATTN") != "0"
             and all(t.numel() for t in ts) and width <= ATTENTION_MAX_DIM and backend_for(dev).has_tensor_cores(dev))
 
-  def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False) -> Tensor:
+  def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False, *,
+                                   window_left: int = -1, query_block_size: int | None = None) -> Tensor:
+    """A causal window includes the current token and up to window_left earlier keys.
+    Finite windows align the query chunk to the end of the key sequence. -1 keeps the original mask.
+    For a finite window, query_block_size=C limits each score tile to C x (window_left + C)
+    per head. Autodiff can retain tiles, so the total score volume is O(T * (window_left + C)).
+    """
+    if type(window_left) is not int or window_left < -1:
+      raise ValueError("window_left must be -1 or a nonnegative integer")
+    if window_left >= 0 and (not is_causal or self.shape[2] > k.shape[2]):
+      raise ValueError("window_left requires causal attention with at least as many keys as queries")
+    if query_block_size is not None:
+      if type(query_block_size) is not int or query_block_size <= 0 or window_left < 0:
+        raise ValueError("query_block_size requires a positive integer and a finite window_left")
+      T, Tk = self.shape[2], k.shape[2]
+      if query_block_size < T:
+        def span(x, lo, hi):
+          b, h, _, d = x.shape
+          return x.shrink(((0, b), (0, h), (lo, hi), (0, d)))
+
+        # Each local key range ends at the last query's absolute position. The
+        # right-aligned mask below handles both the clipped prefix and cached K/V.
+        # Overlapping K/V gradients add through the shrink operations' adjoints.
+        chunks = []
+        for start in range(0, T, query_block_size):
+          end = min(start + query_block_size, T)
+          lo, hi = max(0, Tk - T + start - window_left), Tk - T + end
+          chunks.append(span(self, start, end).scaled_dot_product_attention(
+            span(k, lo, hi), span(v, lo, hi), is_causal=True, window_left=window_left))
+        return Tensor.cat(*chunks, dim=2)
     if (ac := Tensor._autocast) is not None and all(t.dtype.is_float for t in (self, k, v)):
       self, k, v = self.cast(ac), k.cast(ac), v.cast(ac)
     B, H, T, D = self.shape
     Hk = k.shape[1]
-    if self._fused_attention_ok(k, v):
+    # Fused kernels only implement full causal masks. Elide a redundant window for equal-length inputs.
+    if self.shape[2] == k.shape[2] and window_left >= T - 1:
+      window_left = -1
+    if window_left < 0 and self._fused_attention_ok(k, v):
       if Tensor._grad_enabled and any(t.requires_grad for t in (self, k, v)) and os.environ.get("UC_ATTN_FWDLSE") != "0":
         # Training: one kernel writes [O | logsumexp] in f32, so the backward does not recompute the statistic.
         E = v.shape[3]
@@ -1009,6 +1097,9 @@ class Tensor:
       Tk = k.shape[2]
       rows = Tensor.arange(T, dtype=dtypes.i32, device=self._device).reshape(1, 1, T, 1).expand(B, H, T, Tk)
       cols = Tensor.arange(Tk, dtype=dtypes.i32, device=self._device).reshape(1, 1, 1, Tk).expand(B, H, T, Tk)
+      if window_left >= 0:
+        rows = rows + (Tk - T)
+        s = (cols >= rows - min(window_left, Tk)).where(s, float("-inf"))
       mask = (cols <= rows)
       s = mask.where(s, float("-inf"))
     p = s.softmax(axis=-1)

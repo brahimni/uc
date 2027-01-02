@@ -1,0 +1,103 @@
+name,kind,program,launches,seconds
+Memcpy HtoD (Pageable -> Device),?,,498,0.041744
+uc_0ba8b512,row,s2_k_0 #0ba8b512,2,0.000057
+uc_86b6b190,map,s2_k_39 #86b6b190,264,0.004045
+uc_b75a3649,map,s2_k_37 #b75a3649,88,0.000520
+uc_358e3ed4,map,s2_k_53 #358e3ed4,22,0.001718
+uc_56da69ab,gemm bf16,s2_k_252 B1 M16384 N2304 K768 a:k-fast b:n-fast ops a2 b2 #56da69ab,264,0.025614
+uc_ab3d05e9,map,s2_k_253 #ab3d05e9,264,0.014274
+uc_4ce5c36b,attention fwd,s2_attn_197 #4ce5c36b,24,0.003630
+uc_510db76d,map,s2_k_198 #510db76d,24,0.000379
+uc_83251368,gemm bf16,s2_k_258 B1 M16384 N768 K768 a:k-fast b:n-fast ops a2 b2 #83251368,264,0.009698
+uc_a94cb7a3,map,s2_k_61 #a94cb7a3,22,0.000791
+uc_b4465bf0,row,s2_k_201 #b4465bf0,24,0.000767
+uc_0e81f60c,gemm bf16,s2_k_263 B1 M16384 N3072 K768 a:k-fast b:n-fast ops a2 b2 #0e81f60c,264,0.033525
+uc_02169327,map,s2_k_264 #02169327,264,0.021101
+uc_b19f6c08,gemm bf16,s2_k_265 B1 M16384 N768 K3072 a:k-fast b:n-fast ops a2 b2 #b19f6c08,264,0.029303
+uc_4bddb069,row,s2_k_205 #4bddb069,24,0.000853
+uc_f5af6152,map,s2_k_259 #f5af6152,242,0.012941
+uc_d771c026,gemm bf16,s2_k_270 B1 M16384 N50304 K768 a:k-fast b:k-fast ops a2 b2 #d771c026,22,0.043189
+uc_8127012f,row,s2_k_207 #8127012f,2,0.002128
+uc_68054206,two_stage,s2_k_274 #cb24d9e6,22,0.000045
+uc_31a69981,two_stage,s2_k_208 #346dc97e,2,0.000004
+Memcpy DtoH (Device -> Pageable),?,,22,0.000056
+uc_c27bd60a,row,s2_k_48 #c27bd60a,20,0.000395
+uc_79f69af8,split,s2_k_49 #c44fb99e,20,0.002637
+uc_85297dc0,split,s2_k_49 #c44fb99e,20,0.000075
+uc_fc3027e0,map,s2_k_50 #fc3027e0,20,0.000451
+uc_c68eeb8e,map,s2_k_269 #c68eeb8e,260,0.006957
+uc_965ba25e,map,s2_k_52 #965ba25e,20,0.000040
+uc_338d766f,attention fwdlse,s2_attn_256 #338d766f,240,0.041349
+uc_050d8edb,map,s2_k_257 #050d8edb,240,0.006309
+uc_198be3f4,row,s2_k_260 #198be3f4,240,0.006062
+uc_32591c5c,row,s2_k_261 #32591c5c,240,0.005630
+uc_05b25719,map,s2_k_262 #05b25719,240,0.005654
+uc_fb3def28,row,s2_k_266 #fb3def28,240,0.006946
+uc_ab7fa108,row,s2_k_267 #ab7fa108,240,0.007163
+uc_01062225,map,s2_k_268 #01062225,240,0.009518
+uc_db9998eb,row_stats,s2_stats_271 #db9998eb,20,0.010811
+uc_82591b2b,map,s2_k_273 #82591b2b,20,0.000066
+uc_be5cf4ed,two_stage,s2_k_274 #cb24d9e6,20,0.000041
+uc_280b3c2a,map,s2_k_275 #280b3c2a,20,0.022003
+uc_15b02bd8,gemm bf16,s2_k_276 B1 M16384 N768 K50304 a:k-fast b:n-fast ops a2 b2 #15b02bd8,20,0.032424
+uc_1601826a,split,s2_k_601 #59e357a6,500,0.004386
+uc_d81beb88,split,s2_k_602 #f77b3200,740,0.008565
+uc_ea6dadd5,split,s2_k_602 #419b584c,260,0.007404
+uc_6686adfd,row,s2_k_576 #6686adfd,240,0.011434
+uc_bbba083b,row,s2_k_280 #bbba083b,20,0.000896
+uc_6d5440bb,split,s2_k_578 #66fc713b,240,0.004734
+uc_e830b037,map,s2_k_579 #e830b037,240,0.004535
+uc_de87ec6f,gemm bf16,s2_k_580 B1 M768 N3072 K16384 a:m-fast b:n-fast ops a2 b2 #34167c78,120,0.012884
+uc_f2422a95,gemm bf16,s2_k_580 B1 M768 N3072 K16384 a:m-fast b:n-fast ops a2 b2 #34167c78,120,0.000751
+uc_d65aef6a,gemm bf16,s2_k_581 B1 M16384 N3072 K768 a:k-fast b:k-fast ops a2 b2 #d65aef6a,240,0.030378
+uc_aa079337,split+store,s2_k_582 #47386d48,240,0.032195
+uc_513b9499,split+store,s2_k_582 #f6472034,120,0.000576
+uc_457bb7b1,gemm bf16,s2_k_584 B1 M3072 N768 K16384 a:m-fast b:n-fast ops a2 b2 #b8d2fce2,120,0.012710
+uc_48bbe129,gemm bf16,s2_k_584 B1 M3072 N768 K16384 a:m-fast b:n-fast ops a2 b2 #b8d2fce2,120,0.000752
+uc_979e0fd5,gemm bf16,s2_k_585 B1 M16384 N768 K3072 a:k-fast b:k-fast ops a2 b2 #979e0fd5,240,0.027781
+uc_e00c9a49,split,s2_k_587 #04c207b8,240,0.007734
+uc_93696ee3,row,s2_k_588 #93696ee3,240,0.009720
+uc_bca53ee0,row,s2_k_589 #bca53ee0,240,0.006001
+uc_67a69b38,split+store,s2_k_590 #0b8b477c,240,0.010062
+uc_4835ea55,gemm bf16,s2_k_592 B1 M768 N768 K16384 a:m-fast b:n-fast ops a2 b2 #a6e99e14,120,0.003940
+uc_47c480f8,gemm bf16,s2_k_592 B1 M768 N768 K16384 a:m-fast b:n-fast ops a2 b2 #a6e99e14,120,0.000478
+uc_aa7fcf44,gemm bf16,s2_k_593 B1 M16384 N768 K768 a:k-fast b:k-fast ops a2 b2 #aa7fcf44,240,0.008713
+uc_a7a3c981,warp_row,s2_k_594 #a7a3c981,240,0.009004
+uc_31c0f34b,scatter,s2_sa_606 #3c0315c3,260,0.004528
+uc_a4ba37f6,attention dqkv,s2_attn_595 #815de794,240,0.112465
+uc_7f5c6bad,attention dqkv,s2_attn_595 #815de794,240,0.006207
+uc_48454ced,split+store,s2_k_597 #379f2402,240,0.018977
+uc_887b1f9a,split+store,s2_k_597 #034c630c,120,0.000830
+uc_01cdb3cc,gemm bf16,s2_k_599 B1 M2304 N768 K16384 a:m-fast b:n-fast ops a2 b2 #01cdb3cc,120,0.010905
+uc_8b99c9ba,gemm bf16,s2_k_600 B1 M16384 N768 K2304 a:k-fast b:k-fast ops a2 b2 #8b99c9ba,240,0.020582
+uc_7867e218,row,s2_k_604 #7867e218,240,0.018473
+uc_d493cd30,row,s2_k_603 #d493cd30,20,0.000716
+uc_84cb1f84,map+reduce,s2_k_605 #84cb1f84,10,0.000213
+uc_fa65454f,scatter,s2_sa_606 #3c0315c3,20,0.000977
+uc_5c10d3b4,gemm bf16,s2_k_607 B1 M50304 N768 K16384 a:m-fast b:n-fast ops a2 b2 #5c10d3b4,10,0.019875
+uc_2f916d74,split,s2_k_602 #419b584c,740,0.008761
+uc_0ee4622d,gemm bf16,s2_k_580 B1 M768 N3072 K16384 a:m-fast b:n-fast ops a2 b2 #c69bc260,120,0.012883
+uc_4da4a7bd,gemm bf16,s2_k_580 B1 M768 N3072 K16384 a:m-fast b:n-fast ops a2 b2 #c69bc260,120,0.001120
+uc_a018b9e9,split+store,s2_k_582 #47386d48,120,0.000629
+uc_4a4e0088,gemm bf16,s2_k_584 B1 M3072 N768 K16384 a:m-fast b:n-fast ops a2 b2 #0981ba2b,120,0.012711
+uc_7c73f80e,gemm bf16,s2_k_584 B1 M3072 N768 K16384 a:m-fast b:n-fast ops a2 b2 #0981ba2b,120,0.001108
+uc_0a86e107,gemm bf16,s2_k_592 B1 M768 N768 K16384 a:m-fast b:n-fast ops a2 b2 #c9b370d6,120,0.003941
+uc_bed9dc47,gemm bf16,s2_k_592 B1 M768 N768 K16384 a:m-fast b:n-fast ops a2 b2 #c9b370d6,120,0.000563
+uc_dcbbeeb3,split+store,s2_k_597 #379f2402,120,0.000851
+uc_08d5826d,gemm bf16,s2_k_599 B1 M2304 N768 K16384 a:m-fast b:n-fast ops a2 b2 #08d5826d,120,0.012898
+uc_5da89931,map+reduce,s2_k_605 #5da89931,10,0.000227
+uc_5c67125c,gemm bf16,s2_k_607 B1 M50304 N768 K16384 a:m-fast b:n-fast ops a2 b2 #5c67125c,10,0.020495
+uc_283f95bc,two_stage,s2_k_0 #4da2e394,10,0.000582
+uc_a505da42,two_stage,s2_k_0 #4da2e394,10,0.000021
+uc_b6f490b1,two_stage,s2_k_49 #06d0eb3e,490,0.002188
+uc_038523e8,two_stage,s2_k_1 #916b724f,10,0.000019
+uc_6b5b358f,two_stage,s2_k_46 #7aba1593,120,0.000229
+uc_34fc2777,two_stage,s2_k_47 #9bb1b1dc,120,0.000222
+uc_7a640453,two_stage,s2_k_49 #06d0eb3e,240,0.000475
+uc_8a32d7f8,row,s2_k_50 #8a32d7f8,10,0.000933
+uc_a9818520,map,s2_k_198 #a9818520,250,0.009415
+uc_a48f1c8d,map,s2_k_192 #a48f1c8d,130,0.001127
+uc_1eb445fd,map,s2_k_195 #1eb445fd,120,0.003086
+uc_e0914a46,map,s2_k_201 #e0914a46,10,0.000035
+uc_8a68dd49,map,s2_k_483 #8a68dd49,240,0.000541
+uc_958cfaa0,map,s2_k_486 #958cfaa0,240,0.000777

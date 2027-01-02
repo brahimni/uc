@@ -1,0 +1,7 @@
+step 0/30  val 10.8878
+step     0  loss 10.8859  3k tok/s  MFU 0.2%
+step 10/30  val 8.2024
+step    10  loss 8.0813  317k tok/s  MFU 27.4%
+step 20/30  val 7.8983
+step    20  loss 7.5028  316k tok/s  MFU 27.3%
+step 30/30  val 7.8147

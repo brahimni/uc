@@ -64,3 +64,41 @@ def test_gpu_backend_row_stats_and_f32_attention():
   res = gpu.run("F")
   bad = [r for r in res if r[1] != "PROVED"]
   assert not bad, bad
+
+
+def test_gpu_backend_staged_output_rows():
+  import gpu
+  res = gpu.run("G")
+  bad = [r for r in res if r[1] != "PROVED"]
+  assert not bad, bad
+
+
+def test_stream_certificates_reject_wrong_plans(monkeypatch):
+  import numpy as np
+  import streams
+  from dataclasses import replace
+  from uc import Tensor, opt, dtypes
+  from uc.uop import UOp
+  captured = []
+  def record(k):
+    captured.append(k)
+    return k
+  monkeypatch.setattr(opt, "optimize_kernel", record)
+  x = Tensor(np.ones((64,64), dtype=np.float32))
+  (x @ Tensor(np.ones((64,64), dtype=np.float32))).realize()
+  k = captured[-1]
+  tile = opt.reg_tile(k)
+  assert streams.certify(k, tile)[0] == "exact"
+  wrong = replace(tile, reg_tile=replace(tile.reg_tile, a_sm=1))
+  assert streams.certify(k, wrong)[0] != "exact"
+  Tensor(np.arange(10003, dtype=np.int32)).sum().realize()
+  k = captured[-1]
+  partial = opt.parallel_reduce(k)
+  assert streams.certify(k, partial)[0] == "exact"
+  wrong = replace(partial, par_reduce=replace(partial.par_reduce, init=UOp.const(dtypes.i32, 1)))
+  assert streams.certify(k, wrong)[0] != "exact"
+
+
+def test_streaming_backward_and_vocab():
+  import gpu
+  assert all(status == "PROVED" for _, status, _ in gpu.run("H"))

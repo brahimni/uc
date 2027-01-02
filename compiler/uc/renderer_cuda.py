@@ -203,9 +203,42 @@ UC_FN void uc_tma_store2(const uc_tmap *m, int c0, int c1, unsigned src) {
   asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];" :: "l"(m), "r"(c0), "r"(c1), "r"(src) : "memory"); }
 UC_FN void uc_tma_store3(const uc_tmap *m, int c0, int c1, int c2, unsigned src) {
   asm volatile("cp.async.bulk.tensor.3d.global.shared::cta.bulk_group [%0, {%1, %2, %3}], [%4];" :: "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(src) : "memory"); }
+// TMA multicast: the box lands at the same offset in the shared memory of every block of the cluster in mask, and
+// signals the mbarrier at the same offset in each
+UC_FN void uc_tma2_mc(unsigned dst, const uc_tmap *m, int c0, int c1, unsigned bar, unsigned short mask) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%2, %3}], [%4], %5;"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(bar), "h"(mask) : "memory"); }
+UC_FN void uc_tma3_mc(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, unsigned bar, unsigned short mask) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%2, %3, %4}], [%5], %6;"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(bar), "h"(mask) : "memory"); }
+// arrive on the mbarrier at offset b in block `rank` of this cluster (release at CTA scope, as CUTLASS's
+// ClusterBarrier::arrive: .release.cluster added ~0.5 us to every k-step of the GEMM)
+UC_FN void uc_mb_arrive_peer(unsigned b, unsigned rank) {
+  asm volatile("{\n.reg .b32 ra;\nmapa.shared::cluster.u32 ra, %0, %1;\nmbarrier.arrive.shared::cluster.b64 _, [ra];\n}"
+               :: "r"(b), "r"(rank) : "memory"); }
+UC_FN unsigned uc_cluster_rank() { unsigned r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
+UC_FN void uc_cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;" ::: "memory"); }
+UC_FN void uc_tma4(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, int c3, unsigned bar) {
+  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
+               :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(bar) : "memory"); }
 UC_FN void uc_tma3(unsigned dst, const uc_tmap *m, int c0, int c1, int c2, unsigned bar) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                :: "r"(dst), "l"(m), "r"(c0), "r"(c1), "r"(c2), "r"(bar) : "memory"); }
+// two f32 -> one bf16x2 / f16x2 register (lo in the low half), rounding to nearest even.  A bf16 NaN becomes 0x7fc0
+// as in uc_f32_to_bf16: set.nan gives 0xffff in each NaN half, and one lop3 selects (3 instructions a pair; two
+// float compares and four selects before)
+UC_FN unsigned uc_cvt2_bf16(float lo, float hi) {
+  unsigned r, m;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+  asm("set.nan.u32.bf16x2 %0, %1, %1;" : "=r"(m) : "r"(r));
+  return (r & ~m) | (0x7fc07fc0u & m);
+}
+UC_FN unsigned uc_cvt2_f16(float lo, float hi) { unsigned r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+// four 8x8 b16 matrices to shared memory: q[m] is this lane's mma-fragment pair of matrix m; lane l gives the
+// address of row l % 8 of matrix l / 8
+UC_FN void uc_stmatrix4(unsigned a, const unsigned *q) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1, %2, %3, %4};" :: "r"(a), "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]) : "memory"); }
 // tile t of one batch entry -> (m0, n0), in groups of 8 row tiles so consecutive blocks share operands in L2
 UC_FN void uc_tile(int t, int gm, int gn, int mt, int nt, int &m0, int &n0) {
   const int per = 8 * gn, first = t / per * 8, size = min(gm - first, 8), r = t % per;
@@ -214,15 +247,26 @@ UC_FN void uc_tile(int t, int gm, int gn, int mt, int nt, int &m0, int &n0) {
 """
 
 
-def _wgmma(N: int, half: str, ta: int, tb: int, scale_d: str = "1") -> str:
-  """d[0:N/2] += A(64x16, descriptor da) B(16xN, descriptor db): one warpgroup, f32 accumulators in registers.
+def _wgmma(N: int, half: str, ta: int, tb: int, scale_d: str = "1", acc=lambda i: f"d[{i}]") -> str:
+  """acc(0..N/2) += A(64x16, descriptor da) B(16xN, descriptor db): one warpgroup, f32 accumulators in registers.
   scale_d: an int expression; 0 makes this one d = A B (the accumulator restarts)."""
   n = N // 2
   regs = ", ".join(f"%{i}" for i in range(n))
-  outs = ", ".join(f'"+f"(d[{i}])' for i in range(n))
+  outs = ", ".join(f'"+f"({acc(i)})' for i in range(n))
   return (f'asm volatile("{{\\n.reg .pred p;\\nsetp.ne.b32 p, %{n + 2}, 0;\\n"'
           f' "wgmma.mma_async.sync.aligned.m64n{N}k16.f32.{half}.{half} {{{regs}}}, %{n}, %{n + 1}, p, 1, 1, {ta}, {tb};\\n}}\\n"'
           f' : {outs} : "l"(da), "l"(db), "r"({scale_d}));')
+
+
+def _wgmma_ra(N: int, half: str, tb: int, acc, a: str = "a", scale_d: str = "1") -> str:
+  """acc(0..N/2) += A(64x16) B(16xN, descriptor db) with A in registers a[0..3]: each warp's 16 rows in mma.sync's
+  A-fragment layout, which is also the layout of a 64 x 16 slice of a wgmma accumulator."""
+  n = N // 2
+  regs = ", ".join(f"%{i}" for i in range(n))
+  outs = ", ".join(f'"+f"({acc(i)})' for i in range(n))
+  return (f'asm volatile("{{\\n.reg .pred p;\\nsetp.ne.b32 p, %{n + 5}, 0;\\n"'
+          f' "wgmma.mma_async.sync.aligned.m64n{N}k16.f32.{half}.{half} {{{regs}}}, {{%{n}, %{n + 1}, %{n + 2}, %{n + 3}}}, %{n + 4}, p, 1, 1, {tb};\\n}}\\n"'
+          f' : {outs} : "r"({a}[0]), "r"({a}[1]), "r"({a}[2]), "r"({a}[3]), "l"(db), "r"({scale_d}));')
 
 
 _WRAP = {Ops.ADD: "uc_iadd", Ops.SUB: "uc_isub", Ops.MUL: "uc_imul"}
@@ -355,6 +399,16 @@ class _Emitter:
       return self._simd_reduce(st, red[0], ind, declared, in_thread)
     pre, post, inner, body = [], [], {}, []
     for x in st.body:
+      if (isinstance(x, IfStmt) and len(x.body) == 1 and isinstance(x.body[0], StoreStmt)
+          and (vs := self._guarded_vec_store(x, st.range_uop, V, ind, declared, in_thread)) is not None):
+        # a store under a condition the lanes share (a row bound): the lanes fill the array, one guarded vector
+        # store after the loop (the bf16 copy beside a column sum: 2-byte stores before)
+        p_, arr, post_ = vs
+        pre += p_
+        post += post_
+        inner[id(x)] = f"{arr}[{r}] = {{val}};"
+        body.append(x)
+        continue
       rest = vec_rest(x.idx, st.range_uop, V) if isinstance(x, (LoadStmt, StoreStmt)) else None
       dt = x.alloc.dtype if rest is not None else None
       nbytes = min(16, V * dt.itemsize) if dt is not None else 0
@@ -379,10 +433,27 @@ class _Emitter:
         sub.add(x.out)
         lines.append(f"{ind}  {inner[id(x)]}")
       elif id(x) in inner:
-        lines.append(f"{ind}  " + inner[id(x)].replace("{val}", self.ref(x.val)))
+        lines.append(f"{ind}  " + inner[id(x)].replace("{val}", self.ref((x.body[0] if isinstance(x, IfStmt) else x).val)))
       else:
         lines += self.emit([x], ind + "  ", sub, in_thread)
     return pre + [f"{ind}#pragma unroll", f"{ind}for (int {r} = 0; {r} < {V}; {r}++) {{"] + lines + [f"{ind}}}"] + post
+
+  def _guarded_vec_store(self, x: IfStmt, lane: UOp, V: int, ind: str, declared: set[UOp], in_thread: bool):
+    """(pre lines, array, post lines) for IfStmt(cond, [store]) in a lane loop, when cond does not vary with the
+    lane (no lane range, no per-lane accumulator in it) and the store is at rest + lane; else None."""
+    st = x.body[0]
+    if any(u is lane or u.op is Ops.ACC for u in x.cond.toposort()):
+      return None
+    rest, dt = vec_rest(st.idx, lane, V), st.alloc.dtype
+    nbytes = min(16, V * dt.itemsize)
+    if rest is None or nbytes not in (8, 16) or (V * dt.itemsize) % nbytes:
+      return None
+    pre = self.emit(expr_stmts([rest, x.cond], self.params), ind, declared, in_thread)
+    arr, ct, step, vt = f"uc_vec{next(self.ctr)}", _ctype(dt), nbytes // dt.itemsize, "uint4" if nbytes == 16 else "uint2"
+    pre.append(f"{ind}__align__(16) {ct} {arr}[{V}];")
+    post = [f"{ind}if ({self.ref(x.cond)}) {{"] + [
+      f"{ind}  *({vt} *)&{self.buf[st.alloc.id]}[{self.ref(rest)} + {c}] = *({vt} *)&{arr}[{c}];" for c in range(0, V, step)] + [f"{ind}}}"]
+    return pre, arr, post
 
   @staticmethod
   def _serial_reduce(rs: ReduceStmt) -> bool:
@@ -538,13 +609,32 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   half = "bf16" if p.half == dtypes.bf16 else "f16"
   batched = [len(t.dims) == 3 for t in em.tmaps]
 
+  cl = p.cluster > 1
+
   def loads(i, name, kfast, X, x0):
     base = f"sb + {0 if i == 0 else S * asz} + s * {X * KT * 2}"
     vb = ", vb" if batched[i] else ""
     tma = "uc_tma3" if batched[i] else "uc_tma2"
+    if cl and p.share == "ab"[i]:     # shared by the pair: this block copies half of the tile into both blocks
+      if kfast:                       # rows x0 + rank X/2 .. of 128 bytes (the map's box is X/2 rows)
+        return f"{tma}_mc({base} + rank * {X // 2 * 128}, &tm{i}, kt * {KT}, {x0} + rank * {X // 2}{vb}, full, 3);"
+      blk = [f"{tma}_mc({base} + {a * KT * 128}, &tm{i}, {x0} + {a * 64}, kt * {KT}{vb}, full, 3);" for a in range(X // 64)]
+      return f"if (rank == 0) {{ {' '.join(blk[0::2])} }} else {{ {' '.join(blk[1::2])} }}"
     if kfast:
       return f"{tma}({base}, &tm{i}, kt * {KT}, {x0}{vb}, full);"
     return " ".join(f"{tma}({base} + {a * KT * 128}, &tm{i}, {x0} + {a * 64}, kt * {KT}{vb}, full);" for a in range(X // 64))
+
+  # units: tiles, or with a cluster pairs of tiles (the pair's first tile, then the block's own by its rank)
+  if cl and p.share == "b":
+    tgrid, tile_of = "gm / 2 * gn", f"uc_tile(tile % (gm / 2 * gn), gm / 2, gn, {2 * MT}, {NT}, m0, n0); m0 += rank * {MT};"
+  elif cl:
+    tgrid, tile_of = "gm * (gn / 2)", f"uc_tile(tile % (gm * (gn / 2)), gm, gn / 2, {MT}, {2 * NT}, m0, n0); n0 += rank * {NT};"
+  else:
+    tgrid, tile_of = "gm * gn", f"uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);"
+  first, step = ("blockIdx.x >> 1", "(gridDim.x >> 1)") if cl else ("blockIdx.x", "gridDim.x")
+  # a consumer warpgroup frees a stage: lane 0 of warp 0 in this block, of warp 1 in the other (off warp 0's path)
+  free = lambda st: (f"if (tid == 0) uc_mb_arrive({st}); else if (tid == 32) uc_mb_arrive_peer({st}, rank ^ 1);" if cl
+                     else f"if (tid == 0) uc_mb_arrive({st});")
 
   def desc(kfast, off):           # k-major: rows of 128 bytes, 8-row groups 1024 apart; k16 = +32 bytes
     return (f"uc_wdesc({off}, 16, 1024)", 32) if kfast else (f"uc_wdesc({off}, {KT * 128}, 1024)", 2048)
@@ -563,20 +653,21 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
   unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
   const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
   const unsigned FULL = sb + {bars}, EMPTY = FULL + {8 * S};
-  const int gm = {p.M // MT}, gn = {p.N // NT}, nunits = {p.B} * gm * gn * {p.splits}, nk = {p.K // KT};
+  const int gm = {p.M // MT}, gn = {p.N // NT}, nunits = {p.B} * {tgrid} * {p.splits}, nk = {p.K // KT};
   const int wg = threadIdx.x >> 7, tid = threadIdx.x & 127;
+  {"const unsigned rank = uc_cluster_rank();       // this block's half of the pair" if cl else ""}
   if (threadIdx.x == 0) {{
-    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, {1 if p.pingpong else groups}); }}
+    for (int s = 0; s < {S}; s++) {{ uc_mb_init(FULL + 8 * s, 1); uc_mb_init(EMPTY + 8 * s, {1 if p.pingpong else groups * p.cluster}); }}
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }}
-  __syncthreads();
+  {"uc_cluster_sync();                             // both blocks' mbarriers are ready" if cl else "__syncthreads();"}
   if (wg == 0) {{                                // producer
     asm volatile("setmaxnreg.dec.sync.aligned.u32 {preg};");
     if (tid == 0) {{
       int it = 0;
-      for (int u = blockIdx.x; u < nunits; u += gridDim.x) {{
-        const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / (gm * gn); int m0, n0;
-        uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
+      for (int u = {first}; u < nunits; u += {step}) {{
+        const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / ({tgrid}); int m0, n0;
+        {tile_of}
         for (int kt = vs * nk / {p.splits}; kt < (vs + 1) * nk / {p.splits}; kt++, it++) {{
           const int s = it % {S};
           if (it >= {S}) uc_mb_wait(EMPTY + 8 * s, (it / {S} - 1) & 1);
@@ -586,18 +677,19 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
           {loads(1, "B", bk, NT, "n0")}
         }}
       }}
+      {f"// the pair's consumers arrive on these stages' empty barriers from both blocks: exit only after the last arrivals{chr(10)}      for (int j = it; j < it + {S}; j++) if (j >= {S}) uc_mb_wait(EMPTY + 8 * (j % {S}), (j / {S} - 1) & 1);" if cl else ""}
     }}
     return;
   }}
   asm volatile("setmaxnreg.inc.sync.aligned.u32 {creg};");
   float *stg = (float *)(smem + {stg} + (wg - 1) * {64 * 72 * 4});
   int it = 0, j = 0;
-  for (int u = blockIdx.x; u < nunits; u += gridDim.x, j++) {{
-    const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / (gm * gn); int m0, n0;
+  for (int u = {first}; u < nunits; u += {step}, j++) {{
+    const int tile = u / {p.splits}, vs = u % {p.splits}, vb = tile / ({tgrid}); int m0, n0;
     const int kb = vs * nk / {p.splits}, ke = (vs + 1) * nk / {p.splits};
     {"if ((j & 1) != wg - 1) { it += ke - kb; continue; }   // ping-pong: the other group's unit" if p.pingpong else ""}
     {_PINGPONG_WAIT if p.pingpong else ""}
-    uc_tile(tile % (gm * gn), gm, gn, {MT}, {NT}, m0, n0);
+    {tile_of}
     float d[{NT // 2}];
     #pragma unroll
     for (int i = 0; i < {NT // 2}; i++) d[i] = 0.0f;
@@ -613,13 +705,13 @@ def _gemm_tma(em: _Emitter, p: GemmPlan, params) -> str:
       }}
       asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
       asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");
-      if (kt > kb && tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));
+      if (kt > kb) {{ {free(f"EMPTY + 8 * ((it - 1) % {S})")} }}
     }}
     {"" if p.promote else 'asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");'}
-    {"" if p.promote else f"if (tid == 0) uc_mb_arrive(EMPTY + 8 * ((it - 1) % {S}));"}
+    {"" if p.promote else free(f"EMPTY + 8 * ((it - 1) % {S})")}
     {_PINGPONG_DONE if p.pingpong else ""}
     const int warp = tid >> 5, g = (tid & 31) >> 2, t = tid & 3;
-{_tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}
+{"" if os.environ.get("UC_GEMM_NO_EPI") == "1" else _tma_epilogue(em, p, params) if p.store_tma else _staged_epilogue(em, p, params, put, walk)}
   }}
 {"  if (tid == 0) asm volatile(\"cp.async.bulk.wait_group 0;\" ::: \"memory\");" if p.store_tma else ""}
 """
@@ -662,8 +754,86 @@ _PINGPONG_WAIT = 'if (j > 0) asm volatile("bar.sync %0, 256;" :: "r"(wg == 1 ? 4
 _PINGPONG_DONE = 'asm volatile("bar.arrive %0, 256;" :: "r"(wg == 1 ? 3 : 4) : "memory");'
 
 
+# the scalar staged epilogue (an m-contiguous output): outputs a thread has in flight.  With 4, an accumulated f32
+# weight gradient (out = old + acc) left lm_head's dW at 1985 us, 16: 1888 (bf16 out, nothing loaded: 1607)
+GEMM_EPI_UNROLL = int(os.environ.get("UC_GEMM_EPI_UNROLL", "16"))
+
+
+
+GEMM_EPI_VEC = os.environ.get("UC_GEMM_EPI_VEC", "1") != "0"
+GEMM_EPI_VEC_M = os.environ.get("UC_GEMM_EPI_VEC_M", "1") != "0"     # also outputs contiguous along m (weight grads)
+
+
+def _staged_vec_store(em: _Emitter, p: GemmPlan, params, ind: str) -> str | None:
+  """The staged epilogue's store for 4 consecutive elements of the output's fast axis at once: vn = 4 vq + lane, or
+  vm = 4 vq + lane when the output is contiguous along m (weight gradients), the lane loop rendered by
+  _Emitter.simd, so the output and every load at rest + lane (an accumulated gradient's old value) move 16 bytes
+  per instruction.  The accumulator of lane ul is uc_a[ul].  None unless the output index is rest + lane.
+  m-fast, H100 training: qkv dW (M 2304, N 768, K 16384) 100.9 -> 95.6 us, attn proj 39.3 -> 38.3.
+
+  H100, an accumulated f32 weight gradient: lm_head's dW (M 50304, N 768, K 16384) 1871 -> 1678 us (cuBLAS with
+  beta = 1: 1722; a bf16 output, nothing loaded: 1588), qkv's (M 2304) 106 -> 96 us (cuBLAS 96)."""
+  from uc.opt_gpu import _add, _mul, _range, _subst
+  ax, n_ax = (p.vm, p.M) if p.m_fast else (p.vn, p.N)       # m_fast: 4 consecutive rows (the output's fast axis)
+  if not GEMM_EPI_VEC or n_ax % 4 or (p.m_fast and not GEMM_EPI_VEC_M):
+    return None
+  vq, vl = _range(n_ax // 4, ExecScope.SERIAL), _range(4, ExecScope.SIMD)
+  v4 = _add(_mul(vq, 4), vl)
+  idx, val = _subst(p.idx, {ax: v4}), _subst(p.val, {ax: v4})
+  if vec_rest(idx, vl, 4) is None:
+    return None
+  em.bind(vq=vq, ul=vl)
+  em.names[p.acc] = "uc_a[ul]"
+  body = expr_stmts([idx, val], params) + [StoreStmt(p.alloc, idx, val)]
+  try:
+    return "\n".join(em.emit([LoopStmt(vl, 4, ExecScope.SIMD, body)], ind, set(), True))
+  finally:
+    em.names[p.acc] = "acc"
+
+
 def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> str:
   mo = "0" if p.pingpong else "(wg - 1) * 64"
+  if p.m_fast and (vec := _staged_vec_store(em, p, params, "        ")) is not None:
+    # staging transposed, [c][r] with pitch 68 floats: the fragment writes hit banks 8t + g (conflict-free), and
+    # 16 threads a column read 4 consecutive rows each as one float4 -- the rows the output holds contiguously
+    return f"""    #pragma unroll
+    for (int cc = 0; cc < {p.NT // 64}; cc++) {{
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int j = 0; j < 32; j += 2) {{
+        const int i = cc * 32 + j, r = warp * 16 + g + 8 * ((j >> 1) & 1), c = (j >> 2) * 8 + 2 * t;
+        stg[c * 68 + r] = d[i]; stg[(c + 1) * 68 + r] = d[i + 1];
+      }}
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int e = 0; e < 8; e++) {{
+        const int r = (tid & 15) * 4, c = (tid >> 4) + 8 * e;
+        const float4 a4 = *(const float4 *)&stg[c * 68 + r];
+        const float uc_a[4] = {{a4.x, a4.y, a4.z, a4.w}};
+        const int vq = (m0 + {mo} + r) >> 2, vn = n0 + cc * 64 + c;
+{vec}
+      }}
+    }}"""
+  if not p.m_fast and (vec := _staged_vec_store(em, p, params, "        ")) is not None:
+    # 16 threads a row, 4 columns each (pitch 72 floats: the float4 reads are 16-byte aligned, a quarter warp a row)
+    return f"""    #pragma unroll
+    for (int cc = 0; cc < {p.NT // 64}; cc++) {{
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int j = 0; j < 32; j += 2) {{
+        const int i = cc * 32 + j, r = warp * 16 + g + 8 * ((j >> 1) & 1), c = (j >> 2) * 8 + 2 * t;
+        {put}
+      }}
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      #pragma unroll
+      for (int e = 0; e < 8; e++) {{
+        const int c = (tid & 15) * 4, r = (tid >> 4) + 8 * e;
+        const float4 a4 = *(const float4 *)&stg[r * 72 + c];
+        const float uc_a[4] = {{a4.x, a4.y, a4.z, a4.w}};
+        const int vm = m0 + {mo} + r, vq = (n0 + cc * 64 + c) >> 2;
+{vec}
+      }}
+    }}"""
   return f"""    #pragma unroll
     for (int cc = 0; cc < {p.NT // 64}; cc++) {{
       asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
@@ -673,7 +843,7 @@ def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> 
         {put}
       }}
       asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
-      #pragma unroll 4
+      #pragma unroll {GEMM_EPI_UNROLL}
       for (int e = 0; e < 32; e++) {{
         {walk}
         const int vm = m0 + {mo} + r, vn = n0 + cc * 64 + c;
@@ -682,21 +852,63 @@ def _staged_epilogue(em: _Emitter, p: GemmPlan, params, put: str, walk: str) -> 
     }}"""
 
 
+STMATRIX_EPILOGUE = os.environ.get("UC_GEMM_STMATRIX", "1") != "0"
+
+
 def _tma_epilogue(em: _Emitter, p: GemmPlan, params) -> str:
   """Each thread finishes its own accumulators in registers (the epilogue's loads hit L1/L2), rounds them to the
   output's half type and writes them into a 128-byte-swizzled staging tile, 64 x 64 per box; one thread then
-  issues TMA stores, which drain while the next tile's mainloop runs."""
+  issues TMA stores, which drain while the next tile's mainloop runs.
+
+  The consumer warpgroups' tensor cores sit idle during it, so it is short: for a value that ends in a cast from
+  f32 to a half type, pairs of values are rounded by one cvt and each warp writes a 16 x 16 block of its rows with
+  one stmatrix (about a third of the instructions of one 32-bit store per pair).  Either way the bits written are
+  those of uc_f32_to_bf16 / uc_f32_to_f16."""
   mo = "0" if p.pingpong else "(wg - 1) * 64"
-  stmts = em.emit(expr_stmts([p.val], params), "          ", set(), True)
-  body = "\n".join(stmts)
-  val = em.ref(p.val)
   batched = len(em.tmaps[2].dims) == 3
   store = (f"uc_tma_store3(&tm2, n0 + b * 64, m0 + {mo}, vb, src + b * 8192);" if batched else
            f"uc_tma_store2(&tm2, n0 + b * 64, m0 + {mo}, src + b * 8192);")
-  return f"""    unsigned char *ost = smem + {p.stages * (p.MT + p.NT) * p.KT * 2 + 1024} + (wg - 1) * {64 * p.NT * 2};
-    if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
-    asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+  # timing experiments only (results invalid): UC_GEMM_EPI_SKIP=rwait,stg,fence,store (any subset)
+  skip = set(os.environ.get("UC_GEMM_EPI_SKIP", "").split(","))
+  rwait = "" if "rwait" in skip else 'if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");'
+  fence = "" if "fence" in skip else 'asm volatile("fence.proxy.async.shared::cta;" ::: "memory");'
+  if "store" in skip:
+    store = ""
+  if "stg" in skip:
+    stage = ""
+  elif (STMATRIX_EPILOGUE and p.val.op is Ops.CAST and p.val.src[0].dtype == dtypes.f32
+        and p.val.dtype in (dtypes.bf16, dtypes.f16)):
+    inner = p.val.src[0]
+    body = "\n".join(em.emit(expr_stmts([inner], params), "            ", set(), True))
+    cvt = "uc_cvt2_bf16" if p.val.dtype == dtypes.bf16 else "uc_cvt2_f16"
+    stage = f"""    {{
+    const unsigned ost_s = (unsigned)__cvta_generic_to_shared(ost);
+    const int lane = tid & 31;
     #pragma unroll
+    for (int j = 0; j < {p.NT // 8}; j += 2) {{       // n8 blocks j, j + 1 of the warp's 16 rows: four 8 x 8 matrices
+      unsigned q[4];
+      #pragma unroll
+      for (int e = 0; e < 4; e++) {{               // matrix e: n8 block j + e / 2, rows 8 (e % 2) .. + 7
+        const int i = 4 * (j + (e >> 1)) + 2 * (e & 1);
+        const int c = (i >> 2) * 8 + 2 * t, r = warp * 16 + g + 8 * ((i >> 1) & 1);
+        float f[2];
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {{
+          const int vm = m0 + {mo} + r, vn = n0 + c + h;
+          const float acc = d[i + h];
+{body}
+          f[h] = {em.ref(inner)};
+        }}
+        q[e] = {cvt}(f[0], f[1]);
+      }}
+      // lane l: row l % 8 of matrix l / 8
+      const int mi = lane >> 3, rr = warp * 16 + 8 * (mi & 1) + (lane & 7), cc = (j + (mi >> 1)) * 8;
+      uc_stmatrix4(ost_s + (cc >> 6) * 8192 + rr * 128 + ((((cc & 63) >> 3) ^ (rr & 7)) << 4), q);
+    }}
+    }}"""
+  else:
+    body = "\n".join(em.emit(expr_stmts([p.val], params), "          ", set(), True))
+    stage = f"""    #pragma unroll
     for (int i = 0; i < {p.NT // 2}; i += 2) {{
       const int c = (i >> 2) * 8 + 2 * t, r = warp * 16 + g + 8 * ((i >> 1) & 1);
       unsigned short hv[2];
@@ -705,11 +917,15 @@ def _tma_epilogue(em: _Emitter, p: GemmPlan, params) -> str:
         const int vm = m0 + {mo} + r, vn = n0 + c + h;
         const float acc = d[i + h];
 {body}
-        hv[h] = {val};
+        hv[h] = {em.ref(p.val)};
       }}
       *(unsigned *)(ost + (c >> 6) * 8192 + r * 128 + ((((c & 63) >> 3) ^ (r & 7)) << 4) + (c & 7) * 2) = uc_pack(hv[0], hv[1]);
-    }}
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }}"""
+  return f"""    unsigned char *ost = smem + {p.stages * (p.MT + p.NT) * p.KT * 2 + 1024} + (wg - 1) * {64 * p.NT * 2};
+    {rwait}
+    asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+{stage}
+    {fence}
     asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
     if (tid == 0) {{
       const unsigned src = (unsigned)__cvta_generic_to_shared(ost);
@@ -964,6 +1180,557 @@ def _attention_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
 {_fwd_epilogue(em, p, params, E, log2=True)}  }}
 """
 
+
+def _attention_wgmma(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper forward (FlashAttention-3's core, without warp specialization): each warpgroup owns 64 query rows.
+  S = Q K^T is one chain of wgmma reading Q and K straight from shared memory; the online softmax runs on its
+  accumulators; O += P V is a chain of wgmma with P in registers (a 64 x 16 slice of S's accumulator layout is the
+  A-fragment layout) and V from shared memory as stored, [key][e] (MN-major: the instruction transposes).  With
+  mma.sync every warp re-read the whole K and V tiles through ldmatrix; wgmma reads each once per warpgroup.
+
+  Tiles are 64 halves wide (D = E = 64): one 128-byte row each, copied by cp.async in 16-byte chunks to the
+  128-byte swizzle wgmma and TMA use (chunk c of row r at r * 128 + (c ^ r % 8) * 16), two stages deep.  Shared
+  layout from a 1024-aligned base: Q (TQ rows), K[2], V[2] (KT rows each)."""
+  lse = p.mode == "lse"
+  KT, D, E, TQ = p.KT, p.D, p.E, p.TQ
+  assert D == 64 and E == 64 and TQ % 64 == 0 and KT % 64 == 0
+  nth, half = 2 * TQ, "bf16" if p.half == dtypes.bf16 else "f16"
+  to_half = _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs) = p.direct
+  bases = "\n".join(em.emit(expr_stmts([qb, kb] + ([] if lse else [vb]), params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda off, src, rs, rows, row0: f"""\
+    {_chunks(rows * 8, nth)}
+      const int r = c >> 3, q = c & 7;
+      uc_cp16(smem + {off} + r * 128 + ((q ^ (r & 7)) << 4), {src} + {rs}ll * ({row0} + r) + q * 8);
+    }}"""
+  ko, vo = TQ * 128, TQ * 128 + 2 * KT * 128
+  issue = lambda st, s0: copy(f"{ko} + {st} * {KT * 128}", "gk", krs, KT, s0) + \
+    ("" if lse else "\n" + copy(f"{vo} + {st} * {KT * 128}", "gv", vrs, KT, s0))
+  nkt = f"(t0 + {TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
+  order = (f"const int gt = {p.T // TQ}, vg = blockIdx.x % {p.G}, t0 = (gt - 1 - blockIdx.x / {p.G}) * {TQ};"
+           if p.causal else f"const int gt = {p.T // TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {TQ};")
+  c2 = _const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)     # softmax scale x log2(e)
+  sacc = lambda i: f"s[{i >> 2}][{i & 3}]"
+  oacc = lambda i: f"O[{i >> 2}][{i & 3}]"
+  pv = "" if lse else f"""\
+    unsigned pa[{KT // 16}][4];                   // P as A fragments: keys 16 j .. 16 j + 15
+    #pragma unroll
+    for (int j = 0; j < {KT // 16}; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) pa[j][r] = {to_half}x2(s[2 * j + (r >> 1)][2 * (r & 1)], s[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+    {{
+      const uc_u64 dv0 = uc_wdesc(sb + {vo} + st * {KT * 128}, {KT * 128}, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int j = 0; j < {KT // 16}; j++) {{       // O += P[:, 16 j..] V[16 j.., :]: 16 key rows = 2048 bytes
+        const uc_u64 db = dv0 + (uc_u64)(j * 128);
+        {_wgmma_ra(E, half, 1, oacc, "pa[j]")}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}
+"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_wgmma_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  {order}
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, wg = threadIdx.x >> 7;
+  const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}{"" if lse else f", *gv = {ptr(vid, vb)}"};
+  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}};   // m: in log2 units
+  float O[{E // 8}][4];
+  #pragma unroll
+  for (int i = 0; i < {E // 2}; i++) O[i >> 2][i & 3] = 0.0f;
+{copy("0", "gq", qrs, TQ, "t0")}
+{issue("0", "0")}
+  uc_cp_commit();
+  const uc_u64 dq0 = uc_wdesc(sb + wg * 8192, 16, 1024);    // this warpgroup's 64 query rows, K-major
+  const int nkt = {nkt};
+  for (int kt = 0; kt < nkt; kt++) {{
+    const int st = kt & 1, s0 = kt * {KT};
+    if (kt + 1 < nkt) {{
+{issue("(st ^ 1)", "s0 + " + str(KT))}
+      uc_cp_commit();
+      uc_cp_wait<1>();
+    }} else {{
+      uc_cp_wait<0>();
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // cp.async writes -> wgmma's (async proxy) reads
+    __syncthreads();
+    float s[{KT // 8}][4];                       // S = Q K^T (unscaled), then P
+    {{
+      const uc_u64 dk0 = uc_wdesc(sb + {ko} + st * {KT * 128}, 16, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < {D // 16}; kk++) {{      // k16 step: 32 bytes along the swizzled 128-byte rows
+        const uc_u64 da = dq0 + (uc_u64)(kk * 2), db = dk0 + (uc_u64)(kk * 2);
+        {_wgmma(KT, half, 0, 0, "kk", sacc)}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}
+{_wgmma_softmax(p, KT, E, c2, lse)}{pv}    __syncthreads();                             // every warpgroup is done with stage st before it is refilled
+  }}
+{_fwd_epilogue(em, p, params, E, log2=True)}"""
+
+
+def _attention_ws(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper forward, warp-specialized and persistent (FlashAttention-3's structure; modes fwd, fwdlse; D = E =
+  64).  Each block walks work units (a head, TQ query rows) blockIdx.x, + gridDim.x, ..., heaviest first when causal.
+  Warpgroup 0 (one thread) copies each unit's query rows into one of two Q buffers and every K and V tile into a
+  ring of `stages` buffers with TMA, each buffer with a `full` mbarrier (K and V apart: S = Q K^T starts while V is
+  still arriving) and an `empty` one the consumers arrive on; it runs ahead into the next unit while this one ends.
+  Warpgroups 1 .. TQ / 64 own 64 query rows each and run _attention_wgmma's math on the shared tiles; they wait only
+  for data, never for each other.  The 128-byte swizzle TMA writes is the layout _attention_wgmma's cp.async copies
+  built: the same wgmma descriptors, the same arithmetic per row (the two kernels agree bit for bit)."""
+  KT, E, TQ, NS = p.KT, p.E, p.TQ, p.stages
+  assert p.D == 64 and E == 64 and TQ % 64 == 0 and p.mode in ("fwd", "fwdlse")
+  half, to_half = "bf16" if p.half == dtypes.bf16 else "f16", _FROM_F32[p.half]
+  groups = TQ // 64
+  preg, creg = (24, 240) if groups == 2 else (24, (512 - 24) // groups // 8 * 8)
+  ko, vo = 2 * TQ * 128, 2 * TQ * 128 + NS * KT * 128
+  so = vo + NS * KT * 128                        # rows_out: the staged output rows
+  bars = so + (TQ * (E + 1) * 4 if p.rows_out else 0)
+
+  def tma(i, dst, row, bar):
+    cs = {"d": "0", "t": row, "g": "vg"}
+    co = [cs[c[0]] if c[0] in cs else (f"vg % {c[1]}" if c[0] == "h" else f"vg / {c[1]}") for c in p.tcoords[i]]
+    return f"uc_tma{len(co)}({dst}, &tm{i}, {', '.join(co)}, {bar});"
+  gt = p.T // TQ
+  unit = (f"const int vg = u % {p.G}, t0 = ({gt - 1} - u / {p.G}) * {TQ};" if p.causal
+          else f"const int vg = u / {gt}, t0 = u % {gt} * {TQ};")
+  nkt = f"(t0 + {TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
+  c2 = _const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)     # softmax scale x log2(e)
+  sacc = lambda i: f"s[{i >> 2}][{i & 3}]"
+  oacc = lambda i: f"O[{i >> 2}][{i & 3}]"
+  plain = f"""\
+    for (int kt = 0; kt < nkt; kt++, j++) {{
+      const int st = j % {NS}, s0 = kt * {KT};
+      const unsigned ph = (j / {NS}) & 1;
+      float s[{KT // 8}][4];                     // S = Q K^T (unscaled), then P
+      uc_mb_wait(KF + 8 * st, ph);
+      {{
+        const uc_u64 dk0 = uc_wdesc(sb + {ko} + st * {KT * 128}, 16, 1024);
+        asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+        #pragma unroll
+        for (int kk = 0; kk < 4; kk++) {{         // k16 step: 32 bytes along the swizzled 128-byte rows
+          const uc_u64 da = dq0 + (uc_u64)(kk * 2), db = dk0 + (uc_u64)(kk * 2);
+          {_wgmma(KT, half, 0, 0, "kk", sacc)}
+        }}
+        asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      }}
+      if (kt == nkt - 1 && tid == 0) uc_mb_arrive(QE + 8 * qb);    // the unit's last read of Q
+{_wgmma_softmax(p, KT, E, c2, False)}
+      unsigned pa[{KT // 16}][4];                 // P as A fragments: keys 16 jj .. 16 jj + 15
+      #pragma unroll
+      for (int jj = 0; jj < {KT // 16}; jj++)
+        #pragma unroll
+        for (int r = 0; r < 4; r++) pa[jj][r] = {to_half}x2(s[2 * jj + (r >> 1)][2 * (r & 1)], s[2 * jj + (r >> 1)][2 * (r & 1) + 1]);
+      uc_mb_wait(VF + 8 * st, ph);
+      {{
+        const uc_u64 dv0 = uc_wdesc(sb + {vo} + st * {KT * 128}, {KT * 128}, 1024);
+        asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+        #pragma unroll
+        for (int jj = 0; jj < {KT // 16}; jj++) {{   // O += P[:, 16 jj..] V[16 jj.., :]: 16 key rows = 2048 bytes
+          const uc_u64 db = dv0 + (uc_u64)(jj * 128);
+          {_wgmma_ra(E, half, 1, oacc, "pa[jj]")}
+        }}
+        asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+        asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      }}
+      if (tid == 0) uc_mb_arrive(KE + 8 * st);   // this warpgroup is done with K and V of stage st
+    }}
+"""
+  sregs, oregs = [sacc(i) for i in range(KT // 2)], [oacc(i) for i in range(E // 2)]
+  pregs = [f"pa[{jj}][{r}]" for jj in range(KT // 16) for r in range(4)]
+  s_gemm = lambda st: f"""\
+      {{
+        const uc_u64 dk0 = uc_wdesc(sb + {ko} + ({st}) * {KT * 128}, 16, 1024);
+        #pragma unroll
+        for (int kk = 0; kk < 4; kk++) {{         // k16 step: 32 bytes along the swizzled 128-byte rows
+          const uc_u64 da = dq0 + (uc_u64)(kk * 2), db = dk0 + (uc_u64)(kk * 2);
+          {_wgmma(KT, half, 0, 0, "kk", sacc)}
+        }}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");"""
+  pv_gemm = lambda st: f"""\
+      {{
+        const uc_u64 dv0 = uc_wdesc(sb + {vo} + ({st}) * {KT * 128}, {KT * 128}, 1024);
+        #pragma unroll
+        for (int jj = 0; jj < {KT // 16}; jj++) {{   // O += P[:, 16 jj..] V[16 jj.., :]: 16 key rows = 2048 bytes
+          const uc_u64 db = dv0 + (uc_u64)(jj * 128);
+          {_wgmma_ra(E, half, 1, oacc, "pa[jj]")}
+        }}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");"""
+  pack = f"""\
+      #pragma unroll
+      for (int jj = 0; jj < {KT // 16}; jj++)
+        #pragma unroll
+        for (int r = 0; r < 4; r++) pa[jj][r] = {to_half}x2(s[2 * jj + (r >> 1)][2 * (r & 1)], s[2 * jj + (r >> 1)][2 * (r & 1) + 1]);"""
+  # FlashAttention-3's intra-warpgroup overlap: tile kt issues S_kt = Q K_kt^T and O += P_(kt-1) V_(kt-1) back to
+  # back and runs S_kt's softmax while the P V product is on the tensor cores; P_(kt-1) waits packed in pa while
+  # S_kt accumulates into s.  A stage is freed after its V product, one tile later than its K product.
+  overlapped = f"""\
+    float s[{KT // 8}][4], scl[2];               // S of the current tile (then P), O's rescale for it
+    unsigned pa[{KT // 16}][4];                   // P of the previous tile as A fragments
+    {{
+      const int kt = 0, s0 = 0, st = j % {NS};
+      uc_mb_wait(KF + 8 * st, (j / {NS}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{s_gemm("st")}
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      {_acc_fence(sregs)}
+      if (nkt == 1 && tid == 0) uc_mb_arrive(QE + 8 * qb);    // the unit's last read of Q
+{_wgmma_softmax(p, KT, E, c2, False, defer=True)}
+{pack}
+    }}
+    for (int kt = 1; kt < nkt; kt++) {{
+      const int st = (j + kt) % {NS}, sp = (j + kt - 1) % {NS}, s0 = kt * {KT};
+      uc_mb_wait(KF + 8 * st, ((j + kt) / {NS}) & 1);
+      uc_mb_wait(VF + 8 * sp, ((j + kt - 1) / {NS}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{s_gemm("st")}
+{pv_gemm("sp")}
+      asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");   // S_kt is done; P V may still run
+      {_acc_fence(sregs)}
+      if (kt == nkt - 1 && tid == 0) uc_mb_arrive(QE + 8 * qb);
+{_wgmma_softmax(p, KT, E, c2, False, defer=True)}
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      {_acc_fence(oregs)} {_acc_fence(pregs, "r")} {_acc_fence(sregs)}
+      if (tid == 0) uc_mb_arrive(KE + 8 * sp);  // K and V of the previous tile are done
+      #pragma unroll
+      for (int i = 0; i < {E // 8}; i++) {{ O[i][0] *= scl[0]; O[i][1] *= scl[0]; O[i][2] *= scl[1]; O[i][3] *= scl[1]; }}
+{pack}
+    }}
+    {{
+      const int sp = (j + nkt - 1) % {NS};
+      uc_mb_wait(VF + 8 * sp, ((j + nkt - 1) / {NS}) & 1);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{pv_gemm("sp")}
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+      {_acc_fence(oregs)}
+      if (tid == 0) uc_mb_arrive(KE + 8 * sp);
+    }}
+    j += nkt;
+"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_ws_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  const int nunits = {p.G * gt};
+  const int wg = threadIdx.x >> 7, tid = threadIdx.x & 127;
+  // mbarriers: Q full/empty for the two Q buffers, then K full, V full, K+V empty per stage
+  const unsigned QF = sb + {bars}, QE = QF + 16, KF = QE + 16, VF = KF + {8 * NS}, KE = VF + {8 * NS};
+  if (threadIdx.x == 0) {{
+    for (int b = 0; b < 2; b++) {{ uc_mb_init(QF + 8 * b, 1); uc_mb_init(QE + 8 * b, {groups}); }}
+    for (int s = 0; s < {NS}; s++) {{ uc_mb_init(KF + 8 * s, 1); uc_mb_init(VF + 8 * s, 1); uc_mb_init(KE + 8 * s, {groups}); }}
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }}
+  __syncthreads();
+  if (wg == 0) {{                                // producer
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 {preg};");
+    if (tid == 0) {{
+      int j = 0, qi = 0;                         // K/V tiles and units so far: ring positions and phases
+      for (int u = blockIdx.x; u < nunits; u += gridDim.x, qi++) {{
+        {unit}
+        const int nkt = {nkt}, qb = qi & 1;
+        if (qi >= 2) uc_mb_wait(QE + 8 * qb, (qi / 2 - 1) & 1);
+        uc_mb_expect(QF + 8 * qb, {TQ * 128});
+        {tma(0, f"sb + qb * {TQ * 128}", "t0", "QF + 8 * qb")}
+        for (int kt = 0; kt < nkt; kt++, j++) {{
+          const int s = j % {NS};
+          if (j >= {NS}) uc_mb_wait(KE + 8 * s, (j / {NS} - 1) & 1);
+          uc_mb_expect(KF + 8 * s, {KT * 128});
+          {tma(1, f"sb + {ko} + s * {KT * 128}", f"kt * {KT}", "KF + 8 * s")}
+          uc_mb_expect(VF + 8 * s, {KT * 128});
+          {tma(2, f"sb + {vo} + s * {KT * 128}", f"kt * {KT}", "VF + 8 * s")}
+        }}
+      }}
+    }}
+    return;
+  }}
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 {creg};");
+  const int lane = threadIdx.x & 31, warp = (threadIdx.x >> 5) - 4, g = lane >> 2, t = lane & 3;
+  int j = 0, qi = 0;
+  for (int u = blockIdx.x; u < nunits; u += gridDim.x, qi++) {{
+    {unit}
+    const int nkt = {nkt}, qb = qi & 1;
+    const int row0 = t0 + warp * 16 + g;         // this thread's rows: row0 and row0 + 8
+    float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}};   // m: in log2 units
+    float O[{E // 8}][4];
+    #pragma unroll
+    for (int i = 0; i < {E // 2}; i++) O[i >> 2][i & 3] = 0.0f;
+    const uc_u64 dq0 = uc_wdesc(sb + qb * {TQ * 128} + (wg - 1) * 8192, 16, 1024);   // this warpgroup's 64 rows
+    uc_mb_wait(QF + 8 * qb, (qi / 2) & 1);
+{overlapped if p.overlap else plain}{_attention_ws_rows(em, p, so) if p.rows_out else _fwd_epilogue(em, p, params, E, log2=True)}  }}
+{"  if (tid == 0) asm volatile(" + chr(34) + "cp.async.bulk.wait_group 0;" + chr(34) + " ::: " + chr(34) + "memory" + chr(34) + ");" if p.rows_out else ""}
+"""
+
+
+def _attention_ws_rows(em: _Emitter, p: AttentionPlan, so: int) -> str:
+  """fwdlse's epilogue when [O | L] rows are contiguous f32 (AttentionPlan.rows_out): each warpgroup writes its 64
+  rows of O / l and L into shared memory as laid out in global memory, then one thread copies them out with one
+  bulk copy (64 (E + 1) floats, 16-byte aligned).  The per-element stores it replaces wrote 260-byte rows 4 bytes at
+  a time with index math per element: 84 of the kernel's 148 us on GPT-2's shape.  Same values as _fwd_epilogue."""
+  E, W = p.E, p.E + 1
+  c0, cg = p.rows_out
+  ln2 = _const(dtypes.f32, 0.6931471805599453)
+  return f"""\
+    {{
+      const unsigned sst = sb + {so} + (wg - 1) * {64 * W * 4};
+      float *stg = (float *)(smem + {so} + (wg - 1) * {64 * W * 4});
+      if (tid == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");   // the last unit's copy has read them
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      const int lr = (warp & 3) * 16 + g;         // the thread's first row among its warpgroup's 64
+      #pragma unroll
+      for (int i = 0; i < {E // 2}; i++) {{
+        const int r = (i >> 1) & 1, c = (i >> 2) * 8 + 2 * t + (i & 1);
+        stg[(lr + 8 * r) * {W} + c] = O[i >> 2][i & 3] / l[r];
+      }}
+      if (t == 0) {{
+        stg[lr * {W} + {E}] = (m[0] + log2f(l[0])) * {ln2};
+        stg[(lr + 8) * {W} + {E}] = (m[1] + log2f(l[1])) * {ln2};
+      }}
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // generic-proxy writes -> the bulk copy's reads
+      asm volatile("bar.sync %0, 128;" :: "r"(wg) : "memory");
+      if (tid == 0) {{
+        float *dst = {em.buf[p.alloc.id]} + ({c0}ll + {cg}ll * vg + (long long)(t0 + 64 * (wg - 1)) * {W});
+        asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" :: "l"(dst), "r"(sst), "r"({64 * W * 4}) : "memory");
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      }}
+    }}
+"""
+
+
+def _wgmma_softmax(p: AttentionPlan, KT: int, E: int, c2: str, lse: bool, defer: bool = False) -> str:
+  """The online softmax of one KT-key tile of S (s[KT / 8][4], unscaled) in a wgmma accumulator: mask (causal, only
+  tiles past this warp's first query row), running max m (log2 units) and sum l of the thread's rows row0 and
+  row0 + 8, P = 2^(S c2 - m) in place of S, O rescaled (unless lse; defer: the factors go to scl[2] instead, for
+  when a wgmma still accumulates into O).  Needs s0 (the tile's first key), t0, warp (16 rows each from t0), row0, t."""
+  return f"""\
+    {{
+      float mx[2] = {{-INFINITY, -INFINITY}}, ms[2], sum[2] = {{0.0f, 0.0f}};
+      // causal: mask only tiles whose last key lies past this warp's first query row
+      const bool diag = {f"s0 + {KT - 1} > t0 + warp * 16" if p.causal else "false"};
+      if (diag) {{
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) {{
+          const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+          const float v = key <= row0 + 8 * r ? s[i >> 2][i & 3] : -INFINITY;
+          s[i >> 2][i & 3] = v;
+          mx[r] = fmaxf(mx[r], v);
+        }}
+      }} else {{
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) mx[(i >> 1) & 1] = fmaxf(mx[(i >> 1) & 1], s[i >> 2][i & 3]);
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{              // a row of S is spread over the 4 lanes that share g
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 1));
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 2));
+        mx[r] = fmaxf(m[r], mx[r] * {c2});        // the running max, in log2 units
+        ms[r] = mx[r] == -INFINITY ? 0.0f : mx[r];   // no key yet: 2^(-inf - 0) = 0, not 2^(-inf + inf)
+      }}
+      #pragma unroll
+      for (int i = 0; i < {KT // 2}; i++) {{
+        const int r = (i >> 1) & 1;
+        const float v = uc_ex2(fmaf(s[i >> 2][i & 3], {c2}, -ms[r]));
+        s[i >> 2][i & 3] = v;
+        sum[r] += v;
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{
+        sum[r] += uc_shfl(sum[r], 1);
+        sum[r] += uc_shfl(sum[r], 2);
+        const float scale = mx[r] == m[r] ? 1.0f : uc_ex2(m[r] - mx[r]);
+        l[r] = l[r] * scale + sum[r];
+        m[r] = mx[r];
+        {"scl[r] = scale;" if defer else "" if lse else f"#pragma unroll" + chr(10) + f"        for (int i = 0; i < {E // 8}; i++) {{ O[i][2 * r] *= scale; O[i][2 * r + 1] *= scale; }}"}
+      }}
+    }}
+"""
+
+
+def _acc_fence(regs: list[str], kind: str = "f") -> str:
+  """An empty asm that reads and writes `regs`: orders their later use after a preceding wgmma.wait_group (the
+  compiler does not know that the wait completes the asynchronous writes), as CUTLASS's warpgroup_fence_operand."""
+  out = []
+  for i in range(0, len(regs), 16):
+    chunk = regs[i:i + 16]
+    out.append('asm volatile("" : ' + ", ".join(f'"+{kind}"({r})' for r in chunk) + ");")
+  return " ".join(out)
+
+
+def _attention_wgmma_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper forward with FlashAttention-3's intra-warpgroup overlap (modes fwd, fwdlse): per tile j the warpgroup
+  issues S_j = Q K_j^T and O += P_(j-1) V_(j-1) back to back, runs the softmax of S_j while the P V product is still
+  on the tensor cores, then waits, rescales O and packs P_j.  K runs one tile ahead of V: the copies issued at tile j
+  are K_(j+1) and V_j, so the stages in use (K_j, V_(j-1)) are never the ones being filled.  Same tiles, layout and
+  softmax arithmetic as _attention_wgmma."""
+  KT, D, E, TQ = p.KT, p.D, p.E, p.TQ
+  assert D == 64 and E == 64 and TQ % 64 == 0 and KT % 64 == 0 and p.mode in ("fwd", "fwdlse")
+  nth, half = 2 * TQ, "bf16" if p.half == dtypes.bf16 else "f16"
+  to_half = _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs) = p.direct
+  bases = "\n".join(em.emit(expr_stmts([qb, kb, vb], params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda off, src, rs, rows, row0: f"""\
+    {_chunks(rows * 8, nth)}
+      const int r = c >> 3, q = c & 7;
+      uc_cp16(smem + {off} + r * 128 + ((q ^ (r & 7)) << 4), {src} + {rs}ll * ({row0} + r) + q * 8);
+    }}"""
+  ko, vo = TQ * 128, TQ * 128 + 2 * KT * 128
+  kcopy = lambda st, s0: copy(f"{ko} + ({st}) * {KT * 128}", "gk", krs, KT, s0)
+  vcopy = lambda st, s0: copy(f"{vo} + ({st}) * {KT * 128}", "gv", vrs, KT, s0)
+  nkt = f"(t0 + {TQ} + {KT - 1}) / {KT}" if p.causal else str(p.S // KT)
+  order = (f"const int gt = {p.T // TQ}, vg = blockIdx.x % {p.G}, t0 = (gt - 1 - blockIdx.x / {p.G}) * {TQ};"
+           if p.causal else f"const int gt = {p.T // TQ}, vg = blockIdx.x / gt, t0 = blockIdx.x % gt * {TQ};")
+  c2 = _const(dtypes.f32, p.D ** -0.5 * 1.4426950408889634)     # softmax scale x log2(e)
+  sacc = lambda i: f"s[{i >> 2}][{i & 3}]"
+  oacc = lambda i: f"O[{i >> 2}][{i & 3}]"
+  sregs = [sacc(i) for i in range(KT // 2)]
+  oregs = [oacc(i) for i in range(E // 2)]
+  pregs = [f"pa[{j}][{r}]" for j in range(KT // 16) for r in range(4)]
+  s_gemm = f"""\
+      {{
+        const uc_u64 dk0 = uc_wdesc(sb + {ko} + (kt & 1) * {KT * 128}, 16, 1024);
+        #pragma unroll
+        for (int kk = 0; kk < {D // 16}; kk++) {{    // k16 step: 32 bytes along the swizzled 128-byte rows
+          const uc_u64 da = dq0 + (uc_u64)(kk * 2), db = dk0 + (uc_u64)(kk * 2);
+          {_wgmma(KT, half, 0, 0, "kk", sacc)}
+        }}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");"""
+  pv_gemm = f"""\
+      {{
+        const uc_u64 dv0 = uc_wdesc(sb + {vo} + ((kt - 1) & 1) * {KT * 128}, {KT * 128}, 1024);
+        #pragma unroll
+        for (int j = 0; j < {KT // 16}; j++) {{     // O += P[:, 16 j..] V[16 j.., :]: 16 key rows = 2048 bytes
+          const uc_u64 db = dv0 + (uc_u64)(j * 128);
+          {_wgmma_ra(E, half, 1, oacc, "pa[j]")}
+        }}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");"""
+  softmax = f"""\
+    float scl[2];                                // O's rescale for this tile's new running max
+    {{
+      float mx[2] = {{-INFINITY, -INFINITY}}, ms[2], sum[2] = {{0.0f, 0.0f}};
+      const int s0 = kt * {KT};
+      const bool diag = {f"s0 + {KT - 1} > t0 + warp * 16" if p.causal else "false"};
+      if (diag) {{
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) {{
+          const int r = (i >> 1) & 1, key = s0 + (i >> 2) * 8 + 2 * t + (i & 1);
+          const float v = key <= row0 + 8 * r ? s[i >> 2][i & 3] : -INFINITY;
+          s[i >> 2][i & 3] = v;
+          mx[r] = fmaxf(mx[r], v);
+        }}
+      }} else {{
+        #pragma unroll
+        for (int i = 0; i < {KT // 2}; i++) mx[(i >> 1) & 1] = fmaxf(mx[(i >> 1) & 1], s[i >> 2][i & 3]);
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{              // a row of S is spread over the 4 lanes that share g
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 1));
+        mx[r] = fmaxf(mx[r], uc_shfl(mx[r], 2));
+        mx[r] = fmaxf(m[r], mx[r] * {c2});        // the running max, in log2 units
+        ms[r] = mx[r] == -INFINITY ? 0.0f : mx[r];   // no key yet: 2^(-inf - 0) = 0, not 2^(-inf + inf)
+      }}
+      #pragma unroll
+      for (int i = 0; i < {KT // 2}; i++) {{
+        const int r = (i >> 1) & 1;
+        const float v = uc_ex2(fmaf(s[i >> 2][i & 3], {c2}, -ms[r]));
+        s[i >> 2][i & 3] = v;
+        sum[r] += v;
+      }}
+      #pragma unroll
+      for (int r = 0; r < 2; r++) {{
+        sum[r] += uc_shfl(sum[r], 1);
+        sum[r] += uc_shfl(sum[r], 2);
+        scl[r] = mx[r] == m[r] ? 1.0f : uc_ex2(m[r] - mx[r]);
+        l[r] = l[r] * scl[r] + sum[r];
+        m[r] = mx[r];
+      }}
+    }}"""
+  pack = f"""\
+    #pragma unroll
+    for (int j = 0; j < {KT // 16}; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) pa[j][r] = {to_half}x2(s[2 * j + (r >> 1)][2 * (r & 1)], s[2 * j + (r >> 1)][2 * (r & 1) + 1]);"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_wgmma_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  {order}
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, wg = threadIdx.x >> 7;
+  const int row0 = t0 + warp * 16 + g;           // this thread's rows: row0 and row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}, *gv = {ptr(vid, vb)};
+  float m[2] = {{-INFINITY, -INFINITY}}, l[2] = {{0.0f, 0.0f}};   // m: in log2 units
+  float O[{E // 8}][4], s[{KT // 8}][4];
+  unsigned pa[{KT // 16}][4];                     // P of the previous tile as A fragments: keys 16 j .. 16 j + 15
+  #pragma unroll
+  for (int i = 0; i < {E // 2}; i++) O[i >> 2][i & 3] = 0.0f;
+  const int nkt = {nkt};
+{copy("0", "gq", qrs, TQ, "t0")}
+{kcopy("0", "0")}
+  uc_cp_commit();                                // Q, K_0
+  if (nkt > 1) {{
+{kcopy("1", KT)}
+  }}
+{vcopy("0", "0")}
+  uc_cp_commit();                                // K_1, V_0
+  uc_cp_wait<1>();
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  __syncthreads();
+  const uc_u64 dq0 = uc_wdesc(sb + wg * 8192, 16, 1024);    // this warpgroup's 64 query rows, K-major
+  {{
+    const int kt = 0;
+    asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{s_gemm}
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    {_acc_fence(sregs)}
+{softmax}
+{pack}
+  }}
+  for (int kt = 1; kt < nkt; kt++) {{
+    __syncthreads();                             // every warpgroup is done with K_(kt-1) and V_(kt-2)
+    if (kt + 1 < nkt) {{
+{kcopy("(kt + 1) & 1", f"(kt + 1) * {KT}")}
+    }}
+{vcopy("kt & 1", f"kt * {KT}")}
+    uc_cp_commit();                              // K_(kt+1), V_kt
+    uc_cp_wait<1>();                             // K_kt, V_(kt-1)
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{s_gemm}
+{pv_gemm}
+    asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");   // S_kt is done; P V may still run
+    {_acc_fence(sregs)}
+{softmax}
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    {_acc_fence(oregs)} {_acc_fence(pregs, "r")} {_acc_fence(sregs)}
+    #pragma unroll
+    for (int i = 0; i < {E // 8}; i++) {{ O[i][0] *= scl[0]; O[i][1] *= scl[0]; O[i][2] *= scl[1]; O[i][3] *= scl[1]; }}
+{pack}
+  }}
+  uc_cp_wait<0>();                               // V of the last tile
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  __syncthreads();
+  {{
+    const int kt = nkt;
+    asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+{pv_gemm}
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    {_acc_fence(oregs)}
+  }}
+{_fwd_epilogue(em, p, params, E, log2=True)}"""
 
 # f32 attention: the same online-softmax algorithm and modes on the ordinary cores (f32 FMAs; PyTorch's f32 SDPA
 # runs xFormers' memory-efficient kernels the same way).  One block of 256 threads per 64 x 64 tile.  Thread
@@ -1226,11 +1993,17 @@ def _attention(em: _Emitter, p: AttentionPlan, params) -> str:
     return _attention_f32(em, p, params)
   if p.mode in ("dq", "dkv"):
     if p.direct is not None:
-      return _attention_bwd_pipe(em, p, params)
+      return ((_attention_wgmma_dkv2 if p.TQ == 128 else _attention_wgmma_dkv) if p.wgmma else _attention_bwd_pipe)(em, p, params)
     return (_attention_dq if p.mode == "dq" else _attention_dkv)(em, p, params)
   if p.direct is not None:
     em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
-    return _attention_pipe(em, p, params)
+    if p.ws:
+      return _attention_ws(em, p, params)
+    # FlashAttention-3's intra-warpgroup overlap: correct, but 168 us vs 160 per GPT-2 layer on the H100 (two blocks
+    # per SM already overlap one block's softmax with the other's tensor-core work): opt-in
+    if p.wgmma and p.mode != "lse" and os.environ.get("UC_ATTN_WGMMA_PIPE", "0") == "1":
+      return _attention_wgmma_pipe(em, p, params)
+    return (_attention_wgmma if p.wgmma else _attention_pipe)(em, p, params)
   lse = p.mode == "lse"
   em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
   D, E = -(-p.D // 16) * 16, -(-p.E // 8) * 8
@@ -1451,6 +2224,57 @@ def _attention_dq(em: _Emitter, p: AttentionPlan, params) -> str:
   return src.replace("{half}", str(p.half))
 
 
+def attention_bwd_smem_base(p: AttentionPlan) -> int:
+  """Byte offset of the bulk dq staging slabs in the backward's dynamic shared memory."""
+  from .opt_gpu import attention_dq_stage_pad
+  return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + 16 * p.KT + \
+    2 * p.TQ * (p.KT + 8) + attention_dq_stage_pad(p)
+
+
+def _dkv_rows_epilogue(em: _Emitter, p: AttentionPlan, pd: int, pe: int, KT: int) -> str:
+  """dkv's epilogue when [dK | dV] rows are contiguous f32 (AttentionPlan.rows_out): the block's TQ rows of D + E
+  floats are one run in memory.  Each thread writes its values into shared memory in that layout (over the loop's
+  dead tiles), then one thread copies the run out with one bulk copy.  The per-element stores it replaces wrote
+  512-byte rows 4 bytes at a time (57 of the kernel's 450 us on GPT-2's shape).  Same values as the stores."""
+  TQ, D, E = p.TQ, p.D, p.E
+  W, dt = D + E, p.alloc.dtype
+  c0, cg = p.rows_out
+  es, ty = dt.itemsize, ("float" if dt == dtypes.f32 else "unsigned short")
+  cv = (lambda x: x) if dt == dtypes.f32 else (lambda x: f"{_FROM_F32[dt]}({x})")   # the stores' own cast
+  assert TQ * W * es <= 2 * (TQ * pd + TQ * pe + 2 * KT * pd + 2 * KT * pe) and (TQ * W * es) % 16 == 0
+  sync = 'asm volatile("bar.sync 0, 256;" ::: "memory");' if p.ws else "__syncthreads();"
+  return f"""  {{
+    {ty} *stg = ({ty} *)uc_smem_raw;   // [TQ keys][D + E] over the loop's tiles (all reads done)
+    {sync}
+    {"const int warp = threadIdx.x >> 5;" if p.ws else ""}
+    const int lr = warp * 16 + g;                // the thread's first row in the block
+    #pragma unroll
+    for (int i = 0; i < {D // 8 * 4}; i++) {{
+      const int r = (i >> 1) & 1, c = (i >> 2) * 8 + 2 * t + (i & 1);
+      stg[(lr + 8 * r) * {W} + c] = {cv(f"acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)}")};
+    }}
+    #pragma unroll
+    for (int i = 0; i < {E // 8 * 4}; i++) {{
+      const int r = (i >> 1) & 1, c = (i >> 2) * 8 + 2 * t + (i & 1);
+      stg[(lr + 8 * r) * {W} + {D} + c] = {cv("acc2[i >> 2][i & 3]")};
+    }}
+    {ty} *dst = ({ty} *){em.buf[p.alloc.id]} + ({c0}ll + {cg}ll * vg + (long long)k0 * {W});
+#ifdef UC_CUDA_EMU
+    {sync}
+    for (int i = threadIdx.x; i < {TQ * W}; i += blockDim.x) dst[i] = stg[i];
+#else
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // generic-proxy writes -> the bulk copy's reads
+    {sync}
+    if (threadIdx.x == 0) {{
+      asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" :: "l"(dst), "r"((unsigned)__cvta_generic_to_shared(stg)), "r"({TQ * W * es}) : "memory");
+      asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");   // shared memory stays until it is read
+    }}
+#endif
+  }}
+"""
+
+
 def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   """dq / dkv with q, k, v, dO read straight from half buffers (AttentionPlan.direct).  The block's own rows (Q and
   dO for dq; K and V for dkv) are copied once and kept as A fragments in registers; the streamed side comes in
@@ -1473,10 +2297,14 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   # own rows (fixed) and streamed rows: (name, pitch, ptr, row stride, width)
   own = [("SA", pd, "gq", qrs, D), ("SB", pe, "go", ors, E)] if dq else [("SA", pd, "gk", krs, D), ("SB", pe, "gv", vrs, E)]
   strm = [("SX", pd, "gk", krs, D), ("SY", pe, "gv", vrs, E)] if dq else [("SX", pd, "gq", qrs, D), ("SY", pe, "go", ors, E)]
+  # timing experiments only (results invalid): UC_ATTN_BWD_SKIP=stats,atomics,dq,exp (any subset)
+  skip = set(os.environ.get("UC_ATTN_BWD_SKIP", "").split(","))
+  stats_body = ("      SL[ST][i] = 0.0f; SD[ST][i] = 0.0f;" if "stats" in skip else
+                _row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e)))
   stats = "" if dq else f"""
     for (int i = threadIdx.x; i < {KT}; i += {em.block}) {{
       const int vt = S0 + i;
-{_row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e))}
+{stats_body}
     }}"""
   issue = lambda st, s0: "\n".join(copy(f"{n}[{st}]", pt, g, rs, KT, w, s0) for n, pt, g, rs, w in strm) + stats.replace("ST", st).replace("S0", s0)
   row_own = "t0" if dq else "k0"
@@ -1499,6 +2327,8 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     pexpr = "uc_ex2(fmaf(s[i >> 2][i & 3], {sc2}, -SL[st][ql]))"      # SL: lse in log2 units, scaled when staged
     dsexpr = "pv * (dp[i >> 2][i & 3] - SD[st][ql])"
   pexpr = pexpr.replace("{sc2}", sc2)
+  if "exp" in skip:
+    pexpr = "s[i >> 2][i & 3]"
   def frag_mma(acc, n, src, tile, pitch):           # acc[i] += F (KT wide, from C fragments) x tile[k][n] (ldmatrix.trans)
     return f"""\
     #pragma unroll
@@ -1546,11 +2376,13 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     accs = f"float acc1[{D // 8}][4], acc2[{E // 8}][4];"
     zero = f"for (int i = 0; i < {D // 8 * 4}; i++) acc1[i >> 2][i & 3] = 0.0f;\n  for (int i = 0; i < {E // 8 * 4}; i++) acc2[i >> 2][i & 3] = 0.0f;"
     upd = frag_mma("acc2", E // 8, "s", "SY[st]", pe) + "\n" + frag_mma("acc1", D // 8, "dp", "SX[st]", pd)
-    if p.dq_acc is not None:
+    if p.dq_acc is not None and "dq" not in skip:
       dqa = em.buf[p.dq_acc.id]
       nq, W = KT // 16, TQ // 16                  # query slices of a tile; warps
       assert W % nq == 0 and D % (8 * (W // nq)) == 0, (TQ, KT, D)
       dw = D // (W // nq)                         # D columns per warp
+      bulk = p.dq_bulk                            # warps of one query slice fill disjoint column groups of its slab
+      assert not bulk or dw % 8 == 0, (TQ, KT, D)
       dc = min(dw, max(8, D // 2))                # columns per pass
       dq_loads = (f"""for (int i = 0; i < {dc // 8}; i += 2) {{
           unsigned b[4];
@@ -1561,6 +2393,50 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
           uc_load_bt(b, SA + j * 16 * {pd} + c0 + i * 8, {pd}, lane);
           uc_mma_{p.half}(dqp[i], a, b);
         }}""")
+      if bulk:   # accumulator order: (column group, lane, register) -> one 16-byte store per column group, no conflicts
+        slab = f"{dqa} + ((long long)vg * {p.T // 16} + (s0 + qs) / 16) * {16 * D}"
+        dq_out = f"""\
+      #pragma unroll
+      for (int i = 0; i < {dc // 8}; i++) {{
+        const int o = ((c0 / 8 + i) * 32 + lane) * 4;
+#ifdef UC_CUDA_EMU
+        float *gd = {slab} + o;
+        atomicAdd(gd, dqp[i][0]); atomicAdd(gd + 1, dqp[i][1]); atomicAdd(gd + 2, dqp[i][2]); atomicAdd(gd + 3, dqp[i][3]);
+#else
+        *(float4 *)(Sq + o) = float4{{dqp[i][0], dqp[i][1], dqp[i][2], dqp[i][3]}};
+#endif
+      }}"""
+        dq_issue = f"""
+#ifndef UC_CUDA_EMU
+    {{  // the slab is complete: make it visible to the async proxy, then one lane adds it into dq_acc
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      __syncwarp();
+      if (lane == 0) {{
+        const int qs = (warp % {nq}) * 16, o = (warp / {nq}) * {dw * 16};     // this warp's column groups
+        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%0], [%1], {dw * 64};"
+                     :: "l"({slab} + o), "r"(uc_smem(Sq + o)) : "memory");
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      }}
+    }}
+#endif"""
+        dq_wait = f"""
+#ifndef UC_CUDA_EMU
+    // this warp's staging slab (two, alternating by tile) was last read by the bulk reduce of two tiles ago
+    if (lane == 0) asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");
+    __syncwarp();
+#endif
+    float *Sq = (float *)(uc_smem_raw + {attention_bwd_smem_base(p)}) + (st * {nq} + warp % {nq}) * {16 * D};"""
+      else:
+        dq_out = f"""\
+      #pragma unroll
+      for (int i = 0; i < {dc // 8}; i++) {{
+        #pragma unroll
+        for (int rr = 0; rr < 2; rr++) {{
+          const int q = s0 + qs + g + 8 * rr, d = c0 + i * 8 + 2 * t;
+          {"if (__float_as_uint(dqp[i][2 * rr]) == 0x7fffffffu) " if "atomics" in skip else ""}uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dqp[i][2 * rr], dqp[i][2 * rr + 1]);
+        }}
+      }}"""
+        dq_issue = dq_wait = ""
       upd += f"""
     // fused dq (FlashAttention-2): dS^T of this warp's 16 keys -> shared; after the barrier warp w takes the tile's
     // queries 16 (w % {nq}) .. +16 and D columns [{dw} (w / {nq}), +{dw}), dq[q] += dS[q][keys] K[keys] with dS read
@@ -1571,7 +2447,7 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
       const int key = warp * 16 + g + 8 * ((i >> 1) & 1), ql = (i >> 2) * 8 + 2 * t;
       *(unsigned *)&SdS[key * {KT + 8} + ql] = {h}x2(dp[i >> 2][i & 3], dp[i >> 2][(i & 3) + 1]);
     }}
-    __syncthreads();
+    __syncthreads();{dq_wait}
     #pragma unroll
     for (int hc = 0; hc < {dw // dc}; hc++) {{           // at most D/2 columns at a time: fewer live accumulators
       const int qs = (warp % {nq}) * 16, c0 = (warp / {nq}) * {dw} + hc * {dc};
@@ -1585,15 +2461,8 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
         #pragma unroll
         {dq_loads}
       }}
-      #pragma unroll
-      for (int i = 0; i < {dc // 8}; i++) {{
-        #pragma unroll
-        for (int rr = 0; rr < 2; rr++) {{
-          const int q = s0 + qs + g + 8 * rr, d = c0 + i * 8 + 2 * t;
-          uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dqp[i][2 * rr], dqp[i][2 * rr + 1]);
-        }}
-      }}
-    }}"""
+{dq_out}
+    }}{dq_issue}"""
     epi = f"""  #pragma unroll
   for (int i = 0; i < {D // 8 * 4}; i++) {{
     const int r = (i >> 1) & 1, vs = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
@@ -1606,6 +2475,8 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
     const float acc = acc2[i >> 2][i & 3];
 {_store_at(em, p, params, p.idx2, "    ")}
   }}"""
+    if p.rows_out:
+      epi = _dkv_rows_epilogue(em, p, pd, pe, KT)
   # in dq, s <- dS; in dkv, s <- P^T and dp <- dS^T
   def softmax_loop(keep: str, ind: str) -> str:
     return f"""\
@@ -1629,6 +2500,10 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
   stat_decl = "" if dq else f"""
   float (*SL)[{KT}] = (float (*)[{KT}])&SY[2][0], (*SD)[{KT}] = SL + 2;"""
   fuse = not dq and p.dq_acc is not None
+  drain = """
+#ifndef UC_CUDA_EMU
+  if (lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");    // dq_acc complete before exit
+#endif""" if fuse and p.dq_bulk and "dq" not in skip else ""
   pq = KT + 8
   if fuse:                                       # the dS^T tile, for dq += dS K
     stat_decl += f"""
@@ -1677,10 +2552,475 @@ def _attention_bwd_pipe(em: _Emitter, p: AttentionPlan, params) -> str:
 {softmax}
 {upd}
     __syncthreads();
-  }}
+  }}{drain}
 {epi}
 """
 
+
+def _attention_wgmma_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper fused backward (dkv + dq, FlashAttention-2's algorithm on wgmma): one warpgroup owns 64 keys (K, V
+  rows in shared memory) and streams 64-query tiles of Q, dO, lse and delta, two stages deep.  Per tile:
+    S^T = K Q^T, dP^T = V dO^T          wgmma, A = own rows, B = the tile (both K-major, straight from shared)
+    P^T = exp2(S^T c - L), dS^T = P^T (dP^T - delta)        on the accumulators
+    dV += P^T dO, dK += dS^T Q           wgmma, A = P^T / dS^T in registers, B = the tile MN-major (transposed)
+    dQ_part = dS K                       wgmma, A = dS^T written to shared by stmatrix (MN-major), B = own K rows
+  then dQ_part is added into dq_acc (f32) with atomics, one add per query row, column pair and 64 keys.  With
+  mma.sync each warp re-read the streamed tiles through ldmatrix for every product; wgmma reads them once per
+  warpgroup.  Shared (from a 1024-aligned base, 128-byte swizzled rows): K, V, Q[2], dO[2], dS^T, then lse/delta."""
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  KT, D, E, TQ = p.KT, p.D, p.E, p.TQ
+  assert D == 64 and E == 64 and TQ == 64 and KT == 64 and p.dq_acc is not None
+  half, h = ("bf16" if p.half == dtypes.bf16 else "f16"), _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs), (oid, ob, ors) = p.direct
+  l2e = 1.4426950408889634
+  sc2 = _const(dtypes.f32, p.D ** -0.5 * l2e)
+  bases = "\n".join(em.emit(expr_stmts([qb, kb, vb, ob], params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda off, src, rs, row0: f"""\
+    {_chunks(64 * 8, 128)}
+      const int r = c >> 3, q = c & 7;
+      uc_cp16(smem + {off} + r * 128 + ((q ^ (r & 7)) << 4), {src} + {rs}ll * ({row0} + r) + q * 8);
+    }}"""
+  OK_, OV, OQ, OO, OS, OL = 0, 8192, 16384, 32768, 49152, 57344       # byte offsets
+  stats = f"""
+    for (int i = threadIdx.x; i < 64; i += 128) {{
+      const int vt = S0 + i;
+{_row_stats(em, p, params, "      ", "SL[ST][i]", "SD[ST][i]", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e))}
+    }}"""
+  copies = lambda st, s0: copy(f"{OQ} + {st} * 8192", "gq", qrs, s0) + "\n" + copy(f"{OO} + {st} * 8192", "go", ors, s0)
+  issue = lambda st, s0: copies(st, s0) + stats.replace("ST", st).replace("S0", s0)
+  prefetch = f"""
+    if (threadIdx.x < 64) {{                    // the next tile's lse and delta: stored after this tile's math
+      const int vt = s0 + 64 + threadIdx.x;
+{_row_stats(em, p, params, "      ", "nl", "nd", f"vt < {p.T}", " * " + _const(dtypes.f32, l2e))}
+    }}"""
+  bulk = p.dq_bulk
+  skip = set(os.environ.get("UC_ATTN_BWD_SKIP", "").split(","))   # timing only (results invalid): dq, copy
+  phases = os.environ.get("UC_ATTN_PHASES") == "1"       # timing only: cycles per phase, printed by three blocks
+  mark = (lambda i: f"\n#ifndef UC_CUDA_EMU\n    if (threadIdx.x == 0) {{ const long long c = clock64(); uc_ph[{i}] += c - pc; pc = c; }}\n#endif") if phases else (lambda i: "")
+  OB = 7 * 8192 + 4 * 64 * 4                    # bulk dq: one 16 x 64 f32 slab per warp (accumulator order)
+  keep = "row0 + 8 * r <= qq" if p.causal else "true"
+  def softmax_loop(keep: str, ind: str) -> str:
+    pv = f"uc_ex2(fmaf(s[i >> 2][i & 3], {sc2}, -SL[st][ql]))"
+    return f"""\
+{ind}#pragma unroll
+{ind}for (int i = 0; i < 32; i++) {{
+{ind}  const int r = (i >> 1) & 1, ql = (i >> 2) * 8 + 2 * t + (i & 1), qq = s0 + ql;
+{ind}  const float pv = {f"({keep}) ? {pv} : 0.0f" if keep != "true" else pv};
+{ind}  s[i >> 2][i & 3] = pv; dp[i >> 2][i & 3] = pv * (dp[i >> 2][i & 3] - SD[st][ql]);
+{ind}}}"""
+  softmax = (f"""\
+    if (k0 + warp * 16 + 15 <= s0) {{            // the whole tile lies at or after this warp's keys: no mask
+{softmax_loop("true", "      ")}
+    }} else {{
+{softmax_loop(keep, "      ")}
+    }}""" if p.causal else softmax_loop("true", "    "))
+  acc = lambda name: (lambda i: f"{name}[{i >> 2}][{i & 3}]")
+  dqa = em.buf[p.dq_acc.id]
+  order = (f"const int vg = blockIdx.x % {p.G}, k0 = blockIdx.x / {p.G} * 64;      // longest first: k0 = 0 has every query"
+           if p.causal else f"const int gb = {p.S // 64}, vg = blockIdx.x / gb, k0 = blockIdx.x % gb * 64;")
+  if bulk:        # the accumulator holds this warp's 16 queries x 64 columns in exactly the slab's order
+    slab = f"{dqa} + ((long long)vg * {p.T // 16} + (s0 + warp * 16) / 16) * 1024"
+    dq_out = f"""\
+#ifdef UC_CUDA_EMU
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {{
+      float *gd = {slab} + (c * 32 + lane) * 4;
+      atomicAdd(gd, dq[c][0]); atomicAdd(gd + 1, dq[c][1]); atomicAdd(gd + 2, dq[c][2]); atomicAdd(gd + 3, dq[c][3]);
+    }}
+#else
+    {{
+      float *Sq = (float *)(smem + {OB}) + warp * 1024;
+      if (lane == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");   // the last tile's slab was read
+      __syncwarp();
+      #pragma unroll
+      for (int c = 0; c < 8; c++) *(float4 *)(Sq + (c * 32 + lane) * 4) = float4{{dq[c][0], dq[c][1], dq[c][2], dq[c][3]}};
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      __syncwarp();
+      if (lane == 0) {{
+        asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%0], [%1], 4096;"
+                     :: "l"({slab}), "r"(uc_smem(Sq)) : "memory");
+        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+      }}
+    }}
+#endif"""
+    drain = """
+#ifndef UC_CUDA_EMU
+  if (lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");    // dq_acc complete before exit
+#endif"""
+  else:
+    dq_out = f"""\
+    #pragma unroll
+    for (int i = 0; i < 32; i += 2) {{            // rows: the tile's queries; columns: D
+      const int q = s0 + warp * 16 + g + 8 * ((i >> 1) & 1), d = (i >> 2) * 8 + 2 * t;
+      uc_red2({dqa} + ((long long)vg * {p.T} + q) * {D} + d, dq[i >> 2][i & 3], dq[i >> 2][(i & 3) + 1]);
+    }}"""
+    drain = ""
+  names = ["top->data", "S,dP wgmma", "softmax+pack", "stmatrix+sync", "dQ,dV,dK wgmma", "dq out", "wait+stats+sync", "cp.async issue"]
+  start = ("\n#ifndef UC_CUDA_EMU\n  __shared__ long long uc_ph[8];     // thread 0's cycles per phase (registers would cost occupancy)\n"
+           "  if (threadIdx.x == 0) for (int i = 0; i < 8; i++) uc_ph[i] = 0;\n"
+           "  long long pc = clock64(), c0 = pc;\n#endif") if phases else ""
+  # phase i is charged at mark i: mark 0 (loop top) closes the previous tile's cp.async issue; reorder for printing
+  report = ("\n#ifndef UC_CUDA_EMU\n  if (threadIdx.x == 0 && (blockIdx.x == 0 || blockIdx.x == gridDim.x / 2 || blockIdx.x == gridDim.x - 1))\n"
+            f'    printf("uc-phases block %d tiles %d total %lld | ' + " | ".join(f"{n} %lld" for n in names) + '\\n", blockIdx.x, nkt - kt0, '
+            "clock64() - c0, " + ", ".join(f"uc_ph[{(i + 1) % 8}]" for i in range(8)) + ");\n#endif") if phases else ""
+  epi = f"""  #pragma unroll
+  for (int i = 0; i < 32; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)};
+{_store_at(em, p, params, p.idx, "    ")}
+  }}
+  #pragma unroll
+  for (int i = 0; i < 32; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, ve = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc2[i >> 2][i & 3];
+{_store_at(em, p, params, p.idx2, "    ")}
+  }}"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_wgmma_bwd_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  float (*SL)[64] = (float (*)[64])(smem + {OL}), (*SD)[64] = SL + 2;
+  {order}
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+  const int row0 = k0 + warp * 16 + g;           // this thread's keys: row0 and row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}, *gv = {ptr(vid, vb)}, *go = {ptr(oid, ob)};
+  float acc1[8][4], acc2[8][4];                  // dK, dV
+  #pragma unroll
+  for (int i = 0; i < 32; i++) {{ acc1[i >> 2][i & 3] = 0.0f; acc2[i >> 2][i & 3] = 0.0f; }}
+{copy(OK_, "gk", krs, "k0")}
+{copy(OV, "gv", vrs, "k0")}
+  const int kt0 = {"k0 / 64" if p.causal else "0"}, nkt = {p.T // 64};{start}
+{issue("0", "kt0 * 64")}
+  uc_cp_commit();
+  const uc_u64 dk_a = uc_wdesc(sb + {OK_}, 16, 1024), dv_a = uc_wdesc(sb + {OV}, 16, 1024);    // own rows, K-major
+  const uc_u64 dk_b = uc_wdesc(sb + {OK_}, 8192, 1024), ds_a = uc_wdesc(sb + {OS}, 8192, 1024);  // MN-major
+  for (int kt = kt0; kt < nkt; kt++) {{
+    const int st = (kt - kt0) & 1, s0 = kt * 64;{mark(0)}
+    float nl = 0.0f, nd = 0.0f;
+    if (kt + 1 < nkt) {{
+{"" if "copy" in skip else copies("(st ^ 1)", "s0 + 64")}{prefetch}
+      uc_cp_commit();
+      uc_cp_wait<1>();
+    }} else {{
+      uc_cp_wait<0>();
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // cp.async writes -> wgmma's (async proxy) reads
+    __syncthreads();{mark(1)}
+    float s[8][4], dp[8][4];                     // S^T then P^T; dP^T then dS^T (rows: keys, columns: queries)
+    {{
+      const uc_u64 dq_b = uc_wdesc(sb + {OQ} + st * 8192, 16, 1024), do_b = uc_wdesc(sb + {OO} + st * 8192, 16, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{
+        const uc_u64 da = dk_a + (uc_u64)(kk * 2), db = dq_b + (uc_u64)(kk * 2);
+        {_wgmma(64, half, 0, 0, "kk", acc("s"))}
+      }}
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{
+        const uc_u64 da = dv_a + (uc_u64)(kk * 2), db = do_b + (uc_u64)(kk * 2);
+        {_wgmma(64, half, 0, 0, "kk", acc("dp"))}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}{mark(2)}
+{softmax}
+    unsigned pa[4][4], sa[4][4];                 // P^T, dS^T as A fragments: queries 16 j .. 16 j + 15
+    #pragma unroll
+    for (int j = 0; j < 4; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) {{
+        pa[j][r] = {h}x2(s[2 * j + (r >> 1)][2 * (r & 1)], s[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+        sa[j][r] = {h}x2(dp[2 * j + (r >> 1)][2 * (r & 1)], dp[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+      }}
+{mark(3)}
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {{               // dS^T -> shared [key][query]: a 16 x 16 block per stmatrix
+      const int mi = lane >> 3, rr = warp * 16 + 8 * (mi & 1) + (lane & 7), cc = 16 * j + 8 * (mi >> 1);
+      uc_stmatrix4(sb + {OS} + rr * 128 + (((cc >> 3) ^ (rr & 7)) << 4), sa[j]);
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // stmatrix writes -> wgmma's reads
+    __syncthreads();{mark(4)}
+    float dq[8][4];                              // dS K over this block's 64 keys: 64 queries x D
+    {{
+      const uc_u64 do_m = uc_wdesc(sb + {OO} + st * 8192, 8192, 1024), dq_m = uc_wdesc(sb + {OQ} + st * 8192, 8192, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{          // dQ = dS[:, 16 kk..] K[16 kk.., :]: A = dS^T stored [key][query]
+        const uc_u64 da = ds_a + (uc_u64)(kk * 128), db = dk_b + (uc_u64)(kk * 128);
+        {_wgmma(64, half, 1, 1, "kk", acc("dq"))}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");   // dQ first, its own group: it goes out
+      #pragma unroll                                                    // while dV and dK still run
+      for (int j = 0; j < 4; j++) {{             // dV += P^T[:, 16 j..] dO[16 j.., :]: 16 query rows = 2048 bytes
+        const uc_u64 db = do_m + (uc_u64)(j * 128);
+        {_wgmma_ra(64, half, 1, acc("acc2"), "pa[j]")}
+      }}
+      #pragma unroll
+      for (int j = 0; j < 4; j++) {{             // dK += dS^T[:, 16 j..] Q[16 j.., :]
+        const uc_u64 db = dq_m + (uc_u64)(j * 128);
+        {_wgmma_ra(64, half, 1, acc("acc1"), "sa[j]")}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");
+    }}{mark(5)}
+{"" if "dq" in skip else dq_out}{mark(6)}
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    if (kt + 1 < nkt && threadIdx.x < 64) {{ SL[st ^ 1][threadIdx.x] = nl; SD[st ^ 1][threadIdx.x] = nd; }}
+    __syncthreads();                             // stage st and the dS^T tile are free for the next tile{mark(7)}
+  }}{drain}{report}
+{epi}
+"""
+
+
+def _attention_wgmma_dkv2(em: _Emitter, p: AttentionPlan, params) -> str:
+  """The Hopper fused backward with 128 keys a block (FlashAttention-3's shape).  Two warpgroups each run
+  _attention_wgmma_dkv's algorithm on their own 64 keys and share the streamed 64-query tiles of Q, dO, lse and delta
+  (NST stages deep): half the loads per key.  They sum their dQ partials in shared memory before one bulk reduce per
+  warp and tile adds the 128 keys' dQ into dq_acc: half the L2 adds per key (the single-warpgroup kernel spent 158 of
+  its 454 us per layer on them).  Warpgroup 1 stores its partial in accumulator order and arrives at barrier 1;
+  warpgroup 0 waits there, adds its own partial in place and issues the reduce, then before the block's end-of-tile
+  barrier waits until the reduce of two tiles ago has read its buffer (the buffers alternate by tile).
+  Shared (from a 1024-aligned base, 128-byte swizzled rows): K, V (128 rows each), Q[NST], dO[NST] (64 rows each),
+  dS^T (128 rows: warpgroup w writes rows 64 w ..), lse/delta [NST][64] f32, two 16 KB dq buffers."""
+  from .opt_gpu import attention_wgmma_bwd2_layout
+  em.bind(vg=p.vg, vt=p.vt, vs=p.vs, vd=p.vd, ve=p.ve, acc=p.acc)
+  KT, D, E, TQ = p.KT, p.D, p.E, p.TQ
+  assert D == 64 and E == 64 and TQ == 128 and KT == 64 and p.dq_acc is not None and p.dq_bulk
+  NST, (OK_, OV, OQ, OO, OS, OL, OB, _) = attention_wgmma_bwd2_layout(p)
+  half, h = ("bf16" if p.half == dtypes.bf16 else "f16"), _FROM_F32[p.half]
+  (qid, qb, qrs), (kid, kb, krs), (vid, vb, vrs), (oid, ob, ors) = p.direct
+  l2e = 1.4426950408889634
+  sc2 = _const(dtypes.f32, p.D ** -0.5 * l2e)
+  bases = "\n".join(em.emit(expr_stmts([qb, kb, vb, ob], params), "  ", set(), True))
+  ptr = lambda pid, b: f"(const unsigned short *){em.buf[pid]} + (long long)({em.ref(b)})"
+  copy = lambda off, src, rs, row0, rows: f"""\
+    {_chunks(rows * 8, 128, "loader") if p.ws and rows == 64 else _chunks(rows * 8, 256)}
+      const int r = c >> 3, q = c & 7;
+      uc_cp16(smem + {off} + r * 128 + ((q ^ (r & 7)) << 4), {src} + {rs}ll * ({row0} + r) + q * 8);
+    }}"""
+  stat = lambda dl, dd, vt: f"""
+    if (threadIdx.x < 64) {{
+      const int vt = {vt};
+{_row_stats(em, p, params, "      ", dl, dd, f"vt < {p.T}", " * " + _const(dtypes.f32, l2e))}
+    }}"""
+  copies = lambda st, s0: copy(f"{OQ} + ({st}) * 8192", "gq", qrs, s0, 64) + "\n" + copy(f"{OO} + ({st}) * 8192", "go", ors, s0, 64)
+  keep = "row0 + 8 * r <= qq" if p.causal else "true"
+  def softmax_loop(keep: str, ind: str) -> str:
+    pv = f"uc_ex2(fmaf(s[i >> 2][i & 3], {sc2}, -SL[st][ql]))"
+    return f"""\
+{ind}#pragma unroll
+{ind}for (int i = 0; i < 32; i++) {{
+{ind}  const int r = (i >> 1) & 1, ql = (i >> 2) * 8 + 2 * t + (i & 1), qq = s0 + ql;
+{ind}  const float pv = {f"({keep}) ? {pv} : 0.0f" if keep != "true" else pv};
+{ind}  s[i >> 2][i & 3] = pv; dp[i >> 2][i & 3] = pv * (dp[i >> 2][i & 3] - SD[st][ql]);
+{ind}}}"""
+  softmax = (f"""\
+    if (kw + warp * 16 + 15 <= s0) {{           // the whole tile lies at or after this warp's keys: no mask
+{softmax_loop("true", "      ")}
+    }} else {{
+{softmax_loop(keep, "      ")}
+    }}""" if p.causal else softmax_loop("true", "    "))
+  acc = lambda name: (lambda i: f"{name}[{i >> 2}][{i & 3}]")
+  dqa = em.buf[p.dq_acc.id]
+  slab = f"{dqa} + ((long long)vg * {p.T // 16} + (s0 + warp * 16) / 16) * 1024"
+  order = (f"const int vg = blockIdx.x % {p.G}, k0 = blockIdx.x / {p.G} * 128;     // longest first: k0 = 0 has every query"
+           if p.causal else f"const int gb = {p.S // 128}, vg = blockIdx.x / gb, k0 = blockIdx.x % gb * 128;")
+  epi = f"""  #pragma unroll
+  for (int i = 0; i < 32; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, vd = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc1[i >> 2][i & 3] * {_const(dtypes.f32, p.D ** -0.5)};
+{_store_at(em, p, params, p.idx, "    ")}
+  }}
+  #pragma unroll
+  for (int i = 0; i < 32; i++) {{
+    const int r = (i >> 1) & 1, vs = row0 + 8 * r, ve = (i >> 2) * 8 + 2 * t + (i & 1);
+    const float acc = acc2[i >> 2][i & 3];
+{_store_at(em, p, params, p.idx2, "    ")}
+  }}"""
+  # The two consumers keep K/V resident. A dedicated producer streams Q,
+  # dO and statistics. Each ring slot has a full and an empty barrier.
+  # Producers may run ahead by NST slots, never overwrite a live tile.
+  producer = ""
+  if p.ws:
+    if p.rows_out:
+      epi = _dkv_rows_epilogue(em, p, D, E, KT)
+    stream = copies("slot", "tile * 64")
+    stats = stat("SL[slot][loader]", "SD[slot][loader]", "tile * 64 + loader").replace("threadIdx.x", "loader")
+    producer = f"""
+  if (wg == 2) {{
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 64;");
+    const int loader = threadIdx.x - 256;
+    for (int tile = kt0; tile < nkt; ++tile) {{
+      const int slot = (tile - kt0) % NST;
+      if (tile >= kt0 + NST) asm volatile("bar.sync %0, 384;" :: "r"(10 + slot) : "memory");
+{stream}
+      uc_cp_commit();
+{stats}
+      uc_cp_wait<0>();
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      asm volatile("bar.arrive %0, 384;" :: "r"(4 + slot) : "memory");
+    }}
+    return;
+  }}
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 224;");
+"""
+    prefetch = """
+  uc_cp_commit();
+  uc_cp_wait<0>();
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  asm volatile("bar.sync 0, 256;" ::: "memory");
+"""
+    ready = '    asm volatile("bar.sync %0, 384;" :: "r"(4 + st) : "memory");'
+    release = """
+    asm volatile("bar.sync 0, 256;" ::: "memory");
+    if (kt + NST < nkt) asm volatile("bar.arrive %0, 384;" :: "r"(10 + st) : "memory");"""
+  else:
+    prefetch = f"""
+  #pragma unroll
+  for (int i = 0; i < NST - 1; i++) {{            // the first NST - 1 tiles; a group each (empty past the end)
+    if (kt0 + i < nkt) {{
+{copies("i", "(kt0 + i) * 64")}{stat("SL[i][threadIdx.x]", "SD[i][threadIdx.x]", "(kt0 + i) * 64 + threadIdx.x")}
+    }}
+    uc_cp_commit();
+  }}
+"""
+    ready = f"""
+    float nl = 0.0f, nd = 0.0f;                  // tile `ahead`'s lse and delta: stored after this tile's math
+    if (ahead < nkt) {{
+{copies("sa_", "ahead * 64")}{stat("nl", "nd", "ahead * 64 + threadIdx.x")}
+    }}
+    uc_cp_commit();                              // empty past the end: the wait below always leaves NST - 1 pending
+    uc_cp_wait<NST - 1>();
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // cp.async writes -> wgmma's (async proxy) reads
+    __syncthreads();
+"""
+    release = """    if (ahead < nkt && threadIdx.x < 64) { SL[sa_][threadIdx.x] = nl; SD[sa_][threadIdx.x] = nd; }
+    __syncthreads();                             // stage st, the dS^T tile and the dq buffer of tile kt - 1 are free"""
+  return f"""\
+  extern __shared__ __align__(1024) unsigned char uc_smem_raw[];   // attention_wgmma_bwd_smem() bytes (+1024 to align)
+  unsigned char *smem = (unsigned char *)(((unsigned long long)uc_smem_raw + 1023) & ~1023ull);
+  const unsigned sb = (unsigned)__cvta_generic_to_shared(smem);
+  constexpr int NST = {NST};
+  float (*SL)[64] = (float (*)[64])(smem + {OL}), (*SD)[64] = SL + NST;
+  {order}
+  const int lane = threadIdx.x & 31, warp = (threadIdx.x >> 5) & 3, wg = threadIdx.x >> 7, g = lane >> 2, t = lane & 3;
+  const int kw = k0 + 64 * wg, row0 = kw + warp * 16 + g;     // this warpgroup's keys; this thread's: row0, row0 + 8
+{bases}
+  const unsigned short *gq = {ptr(qid, qb)}, *gk = {ptr(kid, kb)}, *gv = {ptr(vid, vb)}, *go = {ptr(oid, ob)};
+  const int kt0 = {"k0 / 64" if p.causal else "0"}, nkt = {p.T // 64};
+{producer}
+  float acc1[8][4], acc2[8][4];                  // dK, dV of this warpgroup's 64 keys
+  #pragma unroll
+  for (int i = 0; i < 32; i++) {{ acc1[i >> 2][i & 3] = 0.0f; acc2[i >> 2][i & 3] = 0.0f; }}
+{copy(OK_, "gk", krs, "k0", 128)}
+{copy(OV, "gv", vrs, "k0", 128)}
+{prefetch}
+  const uc_u64 dk_a = uc_wdesc(sb + {OK_} + wg * 8192, 16, 1024), dv_a = uc_wdesc(sb + {OV} + wg * 8192, 16, 1024);  // K-major
+  const uc_u64 dk_b = uc_wdesc(sb + {OK_} + wg * 8192, 8192, 1024), ds_a = uc_wdesc(sb + {OS} + wg * 8192, 8192, 1024); // MN-major
+  for (int kt = kt0; kt < nkt; kt++) {{
+    const int st = (kt - kt0) % NST, s0 = kt * 64, ahead = kt + NST - 1, sa_ = (st + NST - 1) % NST;
+{ready}
+    float s[8][4], dp[8][4];                     // S^T then P^T; dP^T then dS^T (rows: keys, columns: queries)
+    {{
+      const uc_u64 dq_b = uc_wdesc(sb + {OQ} + st * 8192, 16, 1024), do_b = uc_wdesc(sb + {OO} + st * 8192, 16, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{
+        const uc_u64 da = dk_a + (uc_u64)(kk * 2), db = dq_b + (uc_u64)(kk * 2);
+        {_wgmma(64, half, 0, 0, "kk", acc("s"))}
+      }}
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{
+        const uc_u64 da = dv_a + (uc_u64)(kk * 2), db = do_b + (uc_u64)(kk * 2);
+        {_wgmma(64, half, 0, 0, "kk", acc("dp"))}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+    }}
+{softmax}
+    unsigned pa[4][4], sa[4][4];                 // P^T, dS^T as A fragments: queries 16 j .. 16 j + 15
+    #pragma unroll
+    for (int j = 0; j < 4; j++)
+      #pragma unroll
+      for (int r = 0; r < 4; r++) {{
+        pa[j][r] = {h}x2(s[2 * j + (r >> 1)][2 * (r & 1)], s[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+        sa[j][r] = {h}x2(dp[2 * j + (r >> 1)][2 * (r & 1)], dp[2 * j + (r >> 1)][2 * (r & 1) + 1]);
+      }}
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {{               // dS^T -> this warpgroup's 64 rows of shared [key][query]
+      const int mi = lane >> 3, rr = warp * 16 + 8 * (mi & 1) + (lane & 7), cc = 16 * j + 8 * (mi >> 1);
+      uc_stmatrix4(sb + {OS} + wg * 8192 + rr * 128 + (((cc >> 3) ^ (rr & 7)) << 4), sa[j]);
+    }}
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // stmatrix writes -> wgmma's reads
+    if (wg == 0) asm volatile("bar.sync 2, 128;" ::: "memory");     // this warpgroup's dS^T rows are complete
+    else asm volatile("bar.sync 3, 128;" ::: "memory");
+    float dq[8][4];                              // dS K over this warpgroup's 64 keys: 64 queries x D
+    {{
+      const uc_u64 do_m = uc_wdesc(sb + {OO} + st * 8192, 8192, 1024), dq_m = uc_wdesc(sb + {OQ} + st * 8192, 8192, 1024);
+      asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+      #pragma unroll
+      for (int kk = 0; kk < 4; kk++) {{          // dQ = dS[:, 16 kk..] K[16 kk.., :]: A = dS^T stored [key][query]
+        const uc_u64 da = ds_a + (uc_u64)(kk * 128), db = dk_b + (uc_u64)(kk * 128);
+        {_wgmma(64, half, 1, 1, "kk", acc("dq"))}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");   // dQ first, its own group
+      #pragma unroll
+      for (int j = 0; j < 4; j++) {{             // dV += P^T[:, 16 j..] dO[16 j.., :]
+        const uc_u64 db = do_m + (uc_u64)(j * 128);
+        {_wgmma_ra(64, half, 1, acc("acc2"), "pa[j]")}
+      }}
+      #pragma unroll
+      for (int j = 0; j < 4; j++) {{             // dK += dS^T[:, 16 j..] Q[16 j.., :]
+        const uc_u64 db = dq_m + (uc_u64)(j * 128);
+        {_wgmma_ra(64, half, 1, acc("acc1"), "sa[j]")}
+      }}
+      asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+      asm volatile("wgmma.wait_group.sync.aligned 1;" ::: "memory");
+    }}
+#ifdef UC_CUDA_EMU
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {{
+      float *gd = {slab} + (c * 32 + lane) * 4;
+      atomicAdd(gd, dq[c][0]); atomicAdd(gd + 1, dq[c][1]); atomicAdd(gd + 2, dq[c][2]); atomicAdd(gd + 3, dq[c][3]);
+    }}
+#else
+    {{                                           // warp w of both warpgroups holds queries 16 w .. 16 w + 15
+      float *Sq = (float *)(smem + {OB}) + ((kt - kt0) & 1) * 4096 + warp * 1024;
+      if (wg == 1) {{
+        #pragma unroll
+        for (int c = 0; c < 8; c++) *(float4 *)(Sq + (c * 32 + lane) * 4) = float4{{dq[c][0], dq[c][1], dq[c][2], dq[c][3]}};
+        asm volatile("bar.arrive 1, 256;" ::: "memory");
+      }} else {{
+        asm volatile("bar.sync 1, 256;" ::: "memory");
+        #pragma unroll
+        for (int c = 0; c < 8; c++) {{
+          float4 *o = (float4 *)(Sq + (c * 32 + lane) * 4), v = *o;
+          v.x += dq[c][0]; v.y += dq[c][1]; v.z += dq[c][2]; v.w += dq[c][3];
+          *o = v;
+        }}
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
+        if (lane == 0) {{
+          asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%0], [%1], 4096;"
+                       :: "l"({slab}), "r"(uc_smem(Sq)) : "memory");
+          asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+        }}
+      }}
+    }}
+#endif
+    asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+#ifndef UC_CUDA_EMU
+    if (wg == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");   // the buffer of tile
+#endif                                                                                          // kt - 1 is free
+{release}
+  }}
+#ifndef UC_CUDA_EMU
+  if (wg == 0 && lane == 0) asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");    // dq_acc complete before exit
+#endif
+{epi}
+"""
 
 def _attention_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
   """[dK | dV], one block per 64 keys, queries streamed: S^T = K Q^T, P^T = exp(S^T - L), dV += P^T dO,
@@ -1746,21 +3086,69 @@ def _attention_dkv(em: _Emitter, p: AttentionPlan, params) -> str:
   return src.replace("{half}", str(p.half))
 
 
-def _chunks(n: int, block: int) -> str:
+def _chunks(n: int, block: int, thread: str = "threadIdx.x") -> str:
   """The header of a loop over chunks c < n shared out among `block` threads.  When block divides n: that many
   passes, fully unrolled, c = threadIdx.x + pass * block -- the compiler then knows the trip count and folds each
   pass's address into constant offsets (the strided loop cost ~17 instructions per 16-byte copy)."""
   if n % block == 0:
-    return f"#pragma unroll\n    for (int it = 0; it < {n // block}; it++) {{ const int c = threadIdx.x + it * {block};"
-  return f"for (int c = threadIdx.x; c < {n}; c += {block}) {{"
+    return f"#pragma unroll\n    for (int it = 0; it < {n // block}; it++) {{ const int c = {thread} + it * {block};"
+  return f"for (int c = {thread}; c < {n}; c += {block}) {{"
 
 
-def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
+def _vocab_epilogue(em, p, params, threads):
+  """Apply the original projection-gradient expression to cached logits."""
+  n = p.gradient
+  stride = 1
+  em.names[n.outs[-1]] = "(i + j)"
+  for r in reversed(n.outs[:-1]):
+    em.names[r] = f"((int(blockIdx.x) / {stride}) % {r.arg[0]})"
+    stride *= r.arg[0]
+  loaded = set()
+  for u in n.val.toposort():
+    if u.op is Ops.LOAD:
+      bid = u.src[0].arg[0]
+      names = {p.x: "h[j]", p.m: "uc_sm[0]", p.s: "uc_ss[0]"}
+      em.names[u] = names.get(bid, f"{em.buf[bid]}[blockIdx.x]")
+      loaded.add(u)
+  body = em.emit(expr_stmts([n.val], params), "        ", loaded, True)
+  return f"""
+  __syncthreads();
+  unsigned short *grad = {em.buf[n.alloc.id]} + (long long)blockIdx.x * {p.C};
+  #pragma unroll
+  for (int tile = 0; tile < packs; ++tile) {{
+    const int i = (tile * {threads} + threadIdx.x) * 8;
+    if (i < {p.C}) {{
+      const unsigned short *h = (const unsigned short *)&cached[tile];
+      uint4 result;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {{
+{chr(10).join(body)}
+        ((unsigned short *)&result)[j] = {em.ref(n.val)};
+      }}
+      *(uint4 *)(grad + i) = result;
+    }}
+  }}
+"""
+
+
+def _softmax_stats(em: _Emitter, p: RowStatsPlan, params) -> str:
   """RowStatsPlan: (max, sum of exp2((x - max) c)) of one row per block, one pass.  A pair (m, s) merges with
   (m', s') as (M, s exp2((m - M) c) + s' exp2((m' - M) c)), M = max(m, m'); a side with no elements yet (m = -inf,
   s = 0) contributes 0 -- guarded, since -inf - -inf is NaN.  Each thread folds 8 elements at a time: their own max,
   then one rescale of its running sum."""
-  nw, c = ROW_STATS_BLOCK // 32, _const(dtypes.f32, p.c)
+  threads = em.block
+  header = f"for (int i = threadIdx.x * 8; i < {p.C}; i += {threads * 8}) {{"
+  cache = save = publish = epilogue = ""
+  if p.gradient is not None:
+    cache = f"constexpr int packs = {-(-p.C // (threads * 8))}; uint4 cached[packs];"
+    header = f"""#pragma unroll
+  for (int tile = 0; tile < packs; ++tile) {{
+    const int i = (tile * {threads} + threadIdx.x) * 8;
+    if (i >= {p.C}) continue;"""
+    save = "cached[tile] = u;"
+    publish = "uc_sm[0] = m; uc_ss[0] = s;"
+    epilogue = _vocab_epilogue(em, p, params, threads)
+  nw, c = threads // 32, _const(dtypes.f32, p.c)
   to_f32 = f"uc_{p.half}_to_f32"
   merge = lambda m, s, mo, so: f"""{{ const float M_ = fmaxf({m}, {mo});
       {s} = ({m} == -INFINITY ? 0.0f : {s} * exp2f(({m} - M_) * {c})) + ({mo} == -INFINITY ? 0.0f : {so} * exp2f(({mo} - M_) * {c}));
@@ -1768,8 +3156,9 @@ def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
   return f"""  const unsigned short *x = {em.buf[p.x]} + (long long)blockIdx.x * {p.C};
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   float m = -INFINITY, s = 0.0f;
-  for (int i = threadIdx.x * 8; i < {p.C}; i += {ROW_STATS_BLOCK * 8}) {{
-    uint4 u = *(const uint4 *)(x + i);
+  {cache}
+  {header}
+    uint4 u = *(const uint4 *)(x + i); {save}
     const unsigned short *h = (const unsigned short *)&u;
     float v[8], mx = -INFINITY;
     #pragma unroll
@@ -1798,9 +3187,22 @@ def _softmax_stats(em: _Emitter, p: RowStatsPlan) -> str:
       const float mo = __shfl_xor_sync(0xffffffffu, m, o), so = __shfl_xor_sync(0xffffffffu, s, o);
       {merge("m", "s", "mo", "so")}
     }}
-    if (lane == 0) {{ {em.buf[p.m]}[blockIdx.x] = m; {em.buf[p.s]}[blockIdx.x] = s; }}
+    if (lane == 0) {{ {em.buf[p.m]}[blockIdx.x] = m; {em.buf[p.s]}[blockIdx.x] = s; {publish} }}
   }}
+{epilogue}
 """
+
+
+# Programmatic dependent launch (runtime/cuda.py _PDL): a kernel is launched before the kernel ahead of it in the
+# stream has finished, so it first waits for that grid (complete, its writes visible): griddepcontrol.wait, before
+# any memory access.  Nothing calls griddepcontrol.launch_dependents, so each grid releases the next as its last
+# block exits, and the next one's launch overlaps the end of this one.  H100, GPT-2 bf16 training: 400.4k/401.0k
+# tok/s without PDL, 407.9k/409.5k with it.  Releasing the next grid earlier, at the start of every block (start) or
+# after the wait (after), let waiting blocks sit on SMs for a whole kernel: 396.7k/396.0k and 400.0k/399.2k.
+# sm_90 only; elsewhere, and in the emulator, nothing.  UC_PDL=0: off (here and in the runtime).
+PDL_PROLOGUE = ("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900\n"
+                '  asm volatile("griddepcontrol.wait;" ::: "memory");\n'
+                "#endif\n") if os.environ.get("UC_PDL", "1") != "0" else ""
 
 
 def render_launch(launch: Launch) -> str:
@@ -1811,21 +3213,25 @@ def render_launch(launch: Launch) -> str:
   elif isinstance(k.plan, AttentionPlan):
     body, tc = _attention(em, k.plan, k.params), k.plan.half != dtypes.f32
   elif isinstance(k.plan, RowStatsPlan):
-    body, tc = _softmax_stats(em, k.plan), False
+    body, tc = _softmax_stats(em, k.plan, k.params), False
   else:
     body, tc = "\n".join(em.emit(k.body, "  ", set(), False)) + "\n", False
   args = ", ".join([f"{_ctype(a.dtype)} *__restrict__ {em.buf[a.id]}" for a in k.params] +
                    [f"const __grid_constant__ uc_tmap tm{i}" for i in range(len(launch.tmaps))])
-  hopper = HOPPER_PREAMBLE if launch.tmaps else ""
+  wg_attn = isinstance(k.plan, AttentionPlan) and k.plan.wgmma
+  hopper = HOPPER_PREAMBLE if launch.tmaps or wg_attn else ""
   bounds_ = f" __launch_bounds__({launch.block}, 1)" if launch.tmaps else ""
-  if isinstance(k.plan, AttentionPlan) and k.plan.direct is not None:
+  if wg_attn:
+    minb = os.environ.get("UC_ATTN_WGMMA_BWD_MINB" if k.plan.mode == "dkv" else "UC_ATTN_WGMMA_MINB", "")
+    bounds_ = f" __launch_bounds__({launch.block}{', ' + minb if minb else ''})"
+  elif isinstance(k.plan, AttentionPlan) and k.plan.direct is not None:
     # cap registers for more blocks per SM: measured on the H100, dq 126 -> 136 TF/s at 3 blocks, the forward +2% at
     # 4; dkv is slower capped (248 registers uncapped).  UC_ATTN_MINB_<MODE>=n overrides.
     fwd_minb = "4" if k.plan.R == 1 else "2"         # R = 2: ~170 registers (two tiles' S and O)
     minb = os.environ.get(f"UC_ATTN_MINB_{k.plan.mode.upper()}", {"dq": "3", "fwd": fwd_minb, "fwdlse": fwd_minb}.get(k.plan.mode))
     if minb:
       bounds_ = f" __launch_bounds__({launch.block}, {int(minb)})"
-  src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}{hopper}\nextern "C" __global__ void{bounds_} kernel({args}) {{\n{body}}}\n'
+  src = f'{PREAMBLE}{TENSOR_CORE_PREAMBLE if tc else ""}{hopper}\nextern "C" __global__ void{bounds_} kernel({args}) {{\n{PDL_PROLOGUE}{body}}}\n'
   if int(os.environ.get("DEBUG", "0")) >= 2:
     print(f"=== DEBUG=2 CUDA {k.name}: grid {launch.grid}, block {launch.block} ===\n{src}", file=sys.stderr)
   return src

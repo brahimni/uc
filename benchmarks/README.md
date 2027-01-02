@@ -16,38 +16,62 @@ Targets for week 11 (scale `TOTAL_TOKENS`, `HBM_GBPS`, `PEAK_TFLOPS` to your GPU
 
 ## Results (H100 80GB, GPT-2 124M, B=16 x 1024, accum 2, 30 steps; CSVs in `results/`)
 
-Mean tok/s over steps 5-29.
+Mean tok/s over steps 5-29.  Latest numbers (2027-01-01, commit dada41e; job 332930, log and CSVs in
+`results/compare/`).  Each row is the mean of alternating rounds on one GPU (uc, then PyTorch, then uc, ...), so
+drift in clocks or temperature hits both sides alike.
 
-| run | tok/s | MFU | val loss @ 30 |
-|---|---|---|---|
-| uc f32 (f32 GEMMs as bf16x6 on tensor cores) | 32k | 2.7% | 7.8110 |
-| PyTorch eager f32 (TF32 off) | 53k | 4.6% | 7.8113 |
-| uc bf16 (`BF16=1`), 5 runs | 320k (sd 0.4k) | 27.6% | 7.8046-7.8161 |
-| PyTorch eager bf16 | 223k | 19.3% | 7.8162 |
-| `torch.compile` of the forward only, default mode | 314k | 27.1% | 7.8017 |
-| **`torch.compile` of the whole loss, `max-autotune-no-cudagraphs`**, 5 runs | **411k** (sd 0.9k) | **35.5%** | 7.8133-7.8162 |
+| run | rounds | tok/s (mean ± sd) | MFU | val loss @ 30 |
+|---|---|---|---|---|
+| **uc bf16** (`BF16=1`) | 5 | **419.0k ± 0.7k** | 36.2% | 7.7953-7.8155 |
+| `torch.compile` bf16, whole loss, `max-autotune-no-cudagraphs` (the strongest of four modes) | 5 | 411.2k ± 0.8k | 35.6% | 7.8040-7.8147 |
+| `torch.compile` bf16, whole loss, `max-autotune` (CUDA graphs) | 1 (12 steps) | 409.5k | 35.4% | |
+| `torch.compile` bf16, whole loss, default mode | 1 (12 steps) | 403.5k | 34.9% | |
+| `torch.compile` bf16, model forward only (the old, unfair baseline) | 1 (12 steps) | 316.7k | 27.4% | |
+| **uc f32** (f32 GEMMs as bf16x6 on tensor cores, fused f32 attention) | 3 | **59.3k ± 0.1k** | 5.1% | 7.8111 |
+| `torch.compile` f32, whole loss, `max-autotune-no-cudagraphs` (TF32 off) | 3 | 54.9k ± 0.1k | 4.7% | 7.8113-7.8114 |
+| PyTorch eager f32 (TF32 off) | 3 | 52.9k ± 0.0k | 4.6% | 7.8113-7.8114 |
 
-**uc is 22% behind a well-configured `torch.compile`** (`benchmarks/compare.sh`, job 331361). That script
-picks the strongest of four compile configurations, then alternates 5 rounds of uc and that configuration on one
-GPU; uc was behind in every round (-21.9% to -22.4%).
+**bf16: uc is 1.9% ahead of the strongest `torch.compile` configuration** (per round +1.7%, +2.0%, +2.0%,
++2.3%, +1.5%; ahead in 5 of 5).  `benchmarks/compare.sh` tries four compile configurations for 12 steps, keeps the
+fastest, then alternates 30-step rounds.  The margin is small: it is a lead on this model, batch and GPU, not a
+general claim.  **f32: uc is ahead of both PyTorch modes** (3 of 3 rounds; PyTorch with TF32 off; uc's f32 GEMMs
+split each operand into three bf16 parts and keep f32-class error).
 
-An earlier version of this table compared uc with `torch.compile` of the model's forward alone, which leaves the
-50k-wide cross-entropy eager. uc's 318k beat that baseline's 313k, but the comparison was unfair to PyTorch.
-Compiling the loss too gives 404k, and `max-autotune` 413k. The CUDA-graphs mode (`max-autotune`) failed on this
-script (parameters reused across graph replays) and was not measured, so PyTorch may go higher still.
+The val losses at step 30 are 7.815 on both sides except in rounds where one chaotic early step lands
+differently (uc rounds 2 and 4, torch round 4, about 7.795-7.804): atomics in the embedding gradient change
+summation order between runs.  `UC_DETERMINISTIC=1` makes uc bit-reproducible.
 
-uc's bf16 losses track PyTorch's to about 1e-3. uc's f32 losses match PyTorch f32 to 1e-4 at every evaluation.
+History: uc was 22% behind this baseline in job 331361, 11.5% in job 332047, 0.5-1% in the morning of
+2027-01-01; the last steps were the warp-specialized attention forward and staged-row epilogues (attention
+forward 160 -> 105 us a layer, faster than FlashAttention-2's 130; backward 450 -> 412 us vs its 383 in three
+kernels).  In isolation (CUPTI, `runs/gemm_prof.py`) uc's GEMMs at GPT-2's 11 shapes total 2733 us vs cuBLAS 2851
+us, each within -8%..+8% of cuBLAS.  An earlier version of this table compared uc with `torch.compile` of the
+model's forward alone, which leaves the 50k-wide cross-entropy eager; that comparison was unfair to PyTorch.
 
-Where uc's bf16 GPU time goes (`UC_PROFILE=1`, job 331283):
-- tensor-core GEMMs: 39%, averaging 555 TFLOP/s;
-- fused attention: 16% (forward 131 TF/s, dq 180, dkv 158);
-- layernorm/softmax/elementwise kernels: 45%, vectorized, at 2-2.4 TB/s.
+uc's bf16 losses track PyTorch's to about 1e-3; its f32 losses match PyTorch f32 to 1e-4 at every evaluation.
+Per-kernel profiling with `UC_PROFILE=1` adds event overhead; `benchmarks/uc_cupti.py` gives exact kernel times.
 
-Per-kernel profiling adds event overhead, so use the profile for proportions and tok/s as the verdict.
+## Counterbalanced results after the audit (2027-01-01, jobs 333381 and 333382)
 
-f32 GEMMs alone (`runs/f32_bench.py`): 67-86 TF/s at GPT-2's shapes, against cuBLAS SGEMM's 48-50. They are
-1.3-1.8x faster, with f32-class error (see `_gemm_f32_split` in `opt_gpu.py`). The f32 gap to PyTorch is
-elsewhere: attention in f32 still runs as SIMT GEMMs plus separate softmax kernels.
+`benchmarks/compare.py` (wrapped by `compare.sh`) runs every configuration at full length in a fresh directory,
+validates each CSV and log, picks the fastest `torch.compile` mode, then alternates which side starts each round.
+Raw data: `results/counterbalanced/`.
+
+| precision | selected torch.compile | uc tok/s | torch tok/s | paired gains |
+|---|---|---:|---:|---|
+| bf16 | `max-autotune-no-cudagraphs` | 431.1k | 416.6k | +3.69%, +3.30% (mean +3.49%) |
+| f32 | `max-autotune` (CUDA graphs) | 59.8k | 55.2k | +8.33%, +8.47% (mean +8.40%) |
+
+What changed since job 332930:
+
+* **Warp-specialized attention backward** (`UC_ATTN_WS_BWD`, default only on the measured Hopper shape): a
+  producer warp streams Q, dO and statistics through a 3-stage ring. 370.5 us vs 415 us a layer; fwd+bwd is
+  476 us vs FlashAttention-2's 516 us (`runs/green/333439.out`).
+* **Vocabulary cross-entropy** (`UC_VOCAB_CE=1`, default): reads one target logit per row and reuses the online
+  max/sum in the projection gradient. 11.21 vs 11.47 ms a microbatch (`profile_vocab.py`). Keeping logits in
+  registers (`UC_VOCAB_FUSE=1`) and pairing GEMM clusters (`UC_GEMM_CLUSTER=all`) were not faster and stay off.
+* **Training-weighted GEMM profile** (`gemm_profile.py` on a `UC_PROFILE_CSV`): 294 GEMMs an update, 36.1 ms.
+  The transformer blocks take 26.0 ms, the vocabulary projection 3.56 ms and its dX/dW 3.15/3.35 ms.
 
 ## Running a fair comparison
 
@@ -71,8 +95,10 @@ promotes to f32, so the bias adds, layernorm, GELU, residual stream and loss sta
 optimizer step (gradient clipping plus both AdamW groups) is one replayed graph, `optim.FusedStep`;
 `UC_EAGER_OPT=1` runs the old host loop instead.
 
-Set `UC_DETERMINISTIC=1` for runs you compare: uc's only nondeterministic kernel is the embedding gradient's
-float atomic scatter-add, and this makes it bit-reproducible (int64 fixed point). With tiny batches the noise
+Set `UC_DETERMINISTIC=1` for runs you compare. It makes the embedding gradient's scatter-add fixed point (int64)
+and routes attention's dQ through the separate kernel that visits keys in a fixed order, instead of the fused
+backward's unordered float reductions. `python benchmarks/check_determinism.py` trains twice for 30 steps and
+compares SHA-256 hashes of every final parameter (job 333441: both `b631b47e...`, val 7.8148). With tiny batches the noise
 matters: at `BATCH=4 GRAD_ACCUM=1`, step 19 of 20 is chaotic. The early layers' gradients there change by 2-3x
 for a 1% change in the weights, in PyTorch as well. Identical uc runs without the flag then ended between 8.17
 and 8.24 validation loss (PyTorch: 8.161-8.164 across its SDPA backends). Through step 18 both track to 1e-4.

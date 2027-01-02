@@ -239,10 +239,11 @@ def symbolic_inputs(k: Kernel, mode: str) -> dict[int, list]:
 
 def check_pair(before: Kernel, after: Kernel, budget: int = 60000, timeout_ms: int = 30000) -> tuple[str, str]:
   """('exact' | 'real' | 'refuted' | 'race' | 'skip', detail)."""
-  if after.reg_tile is not None or after.par_reduce is not None:
-    return "skip", "renderer-level plan (reg_tile / parallel_reduce) is not in the loop IR"
+  from streams import certify
+  if any(k.reg_tile or k.par_reduce for k in (before, after)):
+    return certify(before, after)
   if sum(p.size for p in before.params) > 4096:
-    return "skip", "too many input elements"
+    return certify(before, after)
   last_why = ""
   for mode in ("exact", "real"):
     try:
@@ -251,7 +252,7 @@ def check_pair(before: Kernel, after: Kernel, budget: int = 60000, timeout_ms: i
       a.run(before.body, {})
       b.run(after.body, {})
     except TooBig:
-      return "skip", "too many statements to unroll"
+      return certify(before, after)
     except Unsupported as e:
       return "skip", str(e)
     if b.races:
@@ -278,7 +279,9 @@ def check_pair(before: Kernel, after: Kernel, budget: int = 60000, timeout_ms: i
     r = s.check()
     if r == z3.unsat:
       return mode, ""
-    last_why = "counterexample" if r == z3.sat else f"unknown ({s.reason_unknown()})"
+    if r == z3.unknown:
+      return "unknown", s.reason_unknown()
+    last_why = "counterexample"
     if mode == "real" and r == z3.sat:
       return "refuted", last_why
   return "unknown", last_why
@@ -297,8 +300,11 @@ def collect_kernels(paths: list[str]) -> list[Kernel]:
     return real(k)
   opt.optimize_kernel = recording
   os.environ.setdefault("UC_THREADS", "4")
-  pytest.main(["-q", "-p", "no:cacheprovider", "-p", "no:xdist", "--rootdir", str(ROOT), *paths])
-  opt.optimize_kernel = real
+  try:
+    code = pytest.main(["-q", "-p", "no:cacheprovider", "-p", "no:xdist", "--rootdir", str(ROOT), *paths])
+  finally:
+    opt.optimize_kernel = real
+  if code: raise RuntimeError(f"kernel corpus pytest failed ({code})")
   uniq, keys = [], set()
   for k in seen:
     key = k.render()
@@ -337,15 +343,15 @@ def main():
       results[st] += 1
       if st == "skip":
         why_skip[why.split(":")[0]] += 1
-      if st in ("refuted", "race", "unknown"):
+      if st in ("refuted", "race", "unknown", "skip"):
         bad.append(f"{st}: {name} on kernel {k.name}: {why}\n--- before\n{k.render()}\n--- after\n{after.render()}")
   print(f"== optimized kernels checked ({time.time() - t0:.0f}s): " + ", ".join(f"{k} {v}" for k, v in sorted(results.items())))
-  print("   exact = same bits for all inputs; real = equal up to rounding (reassociation); skip reasons: "
-        + "; ".join(f"{k} x{v}" for k, v in why_skip.most_common()))
+  if why_skip:
+    print("skip reasons: " + ", ".join(f"{k} x{v}" for k, v in why_skip.most_common()))
   for b in bad[:10]:
     print("\n" + b[:3000])
-  print(f"== {'NO COUNTEREXAMPLES, NO RACES' if not any(s in results for s in ('refuted', 'race', 'crash')) else 'PROBLEMS FOUND'}")
-  sys.exit(1 if any(s in results for s in ("refuted", "race", "crash")) else 0)
+  print("== PROBLEMS FOUND" if bad else "== NO COUNTEREXAMPLES, RACES, SKIPS OR UNKNOWN RESULTS")
+  sys.exit(int(bool(bad)))
 
 
 if __name__ == "__main__":

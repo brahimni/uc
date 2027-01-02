@@ -221,6 +221,10 @@ class Kernel:
   # GPU: a second output written inside the kernel's one reduction, (alloc, idx, val, ranges): idx and val are over
   # the output ranges and the reduction's ranges; `ranges` lists them in the stored value's axis order (for a map).
   side: tuple = ()
+  # GPU: values of one row stored once per row by a `row` kernel, (alloc, idx, val): idx and val vary only with the
+  # row's ranges.  A layernorm's mean and variance, computed inside its normalized output's kernel, stored there for
+  # the backward (uc.schedule._row_side_reduces).
+  row_side: tuple = ()
 
   def has_parallel_loop(self) -> bool:
     if self.reg_tile is not None or self.par_reduce is not None:

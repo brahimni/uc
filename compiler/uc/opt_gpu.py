@@ -61,6 +61,11 @@ class GemmPlan:
                                 # other's mainloop (cooperative: both share each 128 x NT tile, 64 rows each)
   f32_terms: int = 1            # an f32 GEMM as bf16 terms (_gemm_f32_split): K counts them, the work does not
   promote: bool = False         # TMA: two-level accumulation, each k-tile's MMAs summed into registers by FADDs
+  # TMA: pairs of blocks (a cluster of 2) take pairs of tiles that share one operand's tile -- "b": tiles (m0, n0)
+  # and (m0 + MT, n0); "a": (m0, n0) and (m0, n0 + NT) -- and each copies half of it into both blocks' shared memory
+  # (TMA multicast): that operand crosses from L2 once per pair
+  cluster: int = 1
+  share: str = ""
 
   @property
   def flops(self) -> int: return 2 * self.B * self.M * self.N * self.K // self.f32_terms
@@ -79,6 +84,7 @@ class RowStatsPlan:
   s: int
   c: float                     # log2(e) for exp
   half: str                    # "bf16" | "f16"
+  gradient: _Nest | None = None
 
   @property
   def flops(self) -> int:
@@ -116,6 +122,22 @@ class AttentionPlan:
   # dS K into dq_acc (f32, zeroed first) with atomics, then a map stores dq from it.  dq_acc is set when mapping.
   dq_out: tuple | None = None                 # (BufferAlloc, idx(vg, vt, vd), val(acc))
   dq_acc: BufferAlloc | None = None
+  wgmma: bool = False                         # sm_90 forward: renderer_cuda._attention_wgmma (TQ = 64 per warpgroup)
+  # sm_90 fused dq: each warp stages its 16 x D dq slab in shared memory in accumulator order and adds it into dq_acc
+  # with one bulk reduce (cp.reduce.async.bulk); dq_acc is then laid out in that order (attention_dq_bulk_index)
+  dq_bulk: bool = False
+  # sm_90 forward, warp-specialized (renderer_cuda._attention_ws): a producer warpgroup copies Q once and K, V tiles
+  # with TMA into `stages` buffers; TQ / 64 consumer warpgroups share them.  tcoords: per tensor map (q, k, v), what
+  # each dimension's coordinate is -- ("d",) the column, ("t",) the row, ("g",) vg, ("h", H) vg % H, ("b", H) vg / H
+  ws: bool = False
+  stages: int = 0
+  tcoords: tuple = ()
+  overlap: bool = False                       # ws: FlashAttention-3's intra-warpgroup overlap (S_j beside P_(j-1) V)
+  # (c0, cg) when the output goes to rows alloc[c0 + cg vg + W row + col] one after another: fwdlse's f32 [O | L]
+  # (W = E + 1, row vt, col ve or E; the ws forward) or dkv's [dK | dV], f32 or cast to the buffer's half type (W =
+  # D + E, row vs, col vd or D + ve; the mma backward).  A block's rows are then one contiguous run, staged in shared
+  # memory and written by one bulk copy.
+  rows_out: tuple | None = None
 
   @property
   def flops(self) -> int:     # one T x S x width product per matmul: QK^T, PV, dO V^T, dS K, P^T dO, dS^T Q
@@ -143,6 +165,7 @@ class Launch:
   block: int
   smem: int = 0                 # dynamic shared memory, bytes
   tmaps: tuple = ()             # TensorMaps, passed after the buffers
+  cluster: int = 1              # blocks per thread block cluster (the Hopper GEMM's pairs: GemmPlan.cluster)
 
 
 @dataclass(frozen=True)
@@ -162,15 +185,20 @@ class _Nest:
   cond: UOp | None = None
   scatter: bool = False
   side: tuple = ()               # stores inside the nest's one reduction: (alloc, idx, val, cond or None), see Kernel.side
+  more: tuple = ()               # more stores beside the first, same loops and cond: (alloc, idx, val) (schedule._map_group)
 
 
 def _nest(k: Kernel) -> _Nest:
   outs, cond, body = [], None, k.body
   while True:
-    for st in body:
-      if isinstance(st, (StoreStmt, ScatterAddStmt)):
-        side = tuple((a, i, v, None) for a, i, v, _ in k.side)
-        return _Nest(tuple(outs), st.alloc, st.idx, st.val, cond, isinstance(st, ScatterAddStmt), side)
+    stores = [st for st in body if isinstance(st, (StoreStmt, ScatterAddStmt))]
+    if stores:
+      st = stores[0]
+      side = tuple((a, i, v, None) for a, i, v, _ in k.side)
+      if len(stores) > 1 and (any(isinstance(x, ScatterAddStmt) for x in stores) or side):
+        raise CompileError(f"kernel {k.name}: several stores are mapped only as plain maps")
+      more = tuple((x.alloc, x.idx, x.val) for x in stores[1:])
+      return _Nest(tuple(outs), st.alloc, st.idx, st.val, cond, isinstance(st, ScatterAddStmt), side, more)
     inner = next((st for st in body if isinstance(st, (LoopStmt, IfStmt))), None)
     if inner is None:
       raise CompileError(f"kernel {k.name} has no store to map onto the GPU")
@@ -210,10 +238,13 @@ def _subst(root: UOp, new: dict[UOp, UOp], acc_ranges: dict[UOp, tuple[UOp, ...]
   return simplify(out[root])
 
 
-def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> Kernel:
-  roots = [n.val, n.idx] + ([n.cond] if n.cond is not None else [])
+def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest, row_side: tuple = ()) -> Kernel:
+  """row_side: (alloc, idx, val) stored after the loops inside outs[0] (a `row` kernel's block: once per row)."""
+  roots = ([n.val, n.idx] + [x for _, i, v in n.more for x in (v, i)] + ([n.cond] if n.cond is not None else [])
+           + [x for _, i, v in row_side for x in (v, i)])
   side_roots = [x for (_, i, v, c) in n.side for x in (i, v) + ((c,) if c is not None else ())]
-  used = {p.arg[0] for p in _nodes(roots + side_roots, Ops.PARAM)} | {n.alloc.id} | {a.id for a, *_ in n.side}
+  used = ({p.arg[0] for p in _nodes(roots + side_roots, Ops.PARAM)} | {n.alloc.id} | {a.id for a, *_ in n.side}
+          | {a.id for a, *_ in n.more} | {a.id for a, *_ in row_side})
   ctx = _KernelCtx(buf_allocs={})
   for a in params:
     if a.id in used:
@@ -224,8 +255,10 @@ def _build(name: str, params: list[BufferAlloc], outs: list[UOp], n: _Nest) -> K
   for acc in accs:
     ctx.reduces.append(_ReduceInfo(acc, acc.arg[0], UOp.const(acc.dtype, _RED_INIT[(acc.arg[0], acc.dtype)]), acc.src[1:],
                                    acc.src[0], n.side))
-  store = (ScatterAddStmt if n.scatter else StoreStmt)(n.alloc, n.idx, n.val)
-  return _build_kernel(name, tuple(outs), roots, ctx, lambda: [store if n.cond is None else IfStmt(n.cond, [store])])
+  stores = [(ScatterAddStmt if n.scatter else StoreStmt)(n.alloc, n.idx, n.val)] + [StoreStmt(a, i, v) for a, i, v in n.more]
+  tails = {0: lambda: [StoreStmt(a, i, v) for a, i, v in row_side]} if row_side else None
+  return _build_kernel(name, tuple(outs), roots, ctx, lambda: stores if n.cond is None else [IfStmt(n.cond, stores)],
+                       level_tails=tails)
 
 
 def _linear_coef(idx: UOp, r: UOp) -> int | None:
@@ -366,7 +399,8 @@ def _map_vec(k: Kernel, n: _Nest, block: int) -> GpuProgram | None:
   rl, rv = n.outs[-1], _range(V, ExecScope.SIMD)
   rh = _range(rl.arg[0] // V, ExecScope.SERIAL)
   probe = {rl: _add(_mul(rh, V), rv)}
-  if vec_rest(_subst(n.idx, probe), rv, V) is None:
+  if any(vec_rest(_subst(i, probe), rv, V) is None for i in (n.idx, *(i for _, i, _ in n.more))) or \
+     any(a.dtype.itemsize != n.alloc.dtype.itemsize for a, _, _ in n.more):
     return None
   u = MAP_UNROLL if MAP_UNROLL > 1 and total * V >= MAP_UNROLL_MIN and total % (block * MAP_UNROLL) == 0 else 1
   grid = total // (block * u)
@@ -375,7 +409,7 @@ def _map_vec(k: Kernel, n: _Nest, block: int) -> GpuProgram | None:
   m = _unravel(n.outs[:-1] + (rh,), flat)
   m = {**{r: m[r] for r in n.outs[:-1]}, rl: _add(_mul(m[rh], V), rv)}
   side = tuple((a, _subst(i, m), _subst(v, m), _subst(c, m) if c is not None else None) for a, i, v, c in n.side)
-  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), None, False, side)
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), None, False, side, _more(n, m))
   return GpuProgram([Launch(_build(k.name, k.params, [rb, rt, ru, rv], mapped), grid, block)], [])
 
 
@@ -394,7 +428,7 @@ def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
     m = _unravel(n.outs, flat)
     side = tuple((a, _subst(i, m), _subst(v, m), _subst(c, m) if c is not None else None) for a, i, v, c in n.side)
     mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(n.cond, m) if n.cond is not None else None,
-                   n.scatter, side)
+                   n.scatter, side, _more(n, m))
     return GpuProgram([Launch(_build(k.name, k.params, [rb, rt, rv], mapped), grid, block)], [])
   grid = -(-total // block)
   rb, rt = _range(grid, ExecScope.BLOCK_X), _range(block, ExecScope.THREAD_X)
@@ -406,8 +440,12 @@ def _map(k: Kernel, n: _Nest, block: int = BLOCK) -> GpuProgram:
   m = _unravel(n.outs, simplify(flat))
   side = tuple((a, _subst(i, m), _subst(v, m), _and(_subst(c, m) if c is not None else None, cond)) for a, i, v, c in n.side)
   mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m), _subst(cond, m) if cond is not None else None, n.scatter,
-                 side)
+                 side, _more(n, m))
   return GpuProgram([Launch(_build(k.name, k.params, [rb, rt], mapped), grid, block)], [])
+
+
+def _more(n: _Nest, m: dict) -> tuple:
+  return tuple((a, _subst(i, m), _subst(v, m)) for a, i, v in n.more)
 
 
 def _and(a: UOp | None, b: UOp | None) -> UOp | None:
@@ -476,9 +514,13 @@ def _row(k: Kernel, n: _Nest, row: frozenset[UOp], accs: list[UOp]) -> GpuProgra
   for a in accs:                 # each reduction becomes one flat loop, shared out among the block's threads
     acc_ranges[a], flat = flat_loop(a.src[1:])
     m.update(_unravel(a.src[1:], flat))
-  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges))
+  more = tuple((a, _subst(i, m), _subst(v, m, acc_ranges)) for a, i, v in n.more)
+  mapped = _Nest((), n.alloc, _subst(n.idx, m), _subst(n.val, m, acc_ranges), more=more)
+  # row statistics stored once per row, after the block's loops: every thread holds the reduced value, and all of
+  # them store the same word (uc.schedule._row_side_reduces)
+  row_side = tuple((a, _subst(i, m), _subst(v, m, acc_ranges)) for a, i, v in k.row_side)
   block = _threads(max(lens) // V)
-  return GpuProgram([Launch(_build(k.name, k.params, outs, mapped), grid, block)], [])
+  return GpuProgram([Launch(_build(k.name, k.params, outs, mapped, row_side), grid, block)], [])
 
 
 ROW_STATS_BLOCK = 256          # threads per row of RowStatsPlan
@@ -571,6 +613,7 @@ GEMM_TMA = os.environ.get("UC_GEMM_TMA", "1") != "0"
 GEMM_TMA_STORE = os.environ.get("UC_GEMM_TMA_STORE", "1") != "0"
 GEMM_SPLIT_K = os.environ.get("UC_GEMM_SPLIT_K", "1") != "0"
 GEMM_PINGPONG = os.environ.get("UC_GEMM_PINGPONG", "0") != "0"
+GEMM_CLUSTER = os.environ.get("UC_GEMM_CLUSTER", "1")        # 0: off; 1: by the rule in _gemm_tma; all: every legal one
 TMA_SMEM_MAX = 227 * 1024   # sm_90 opt-in limit per block
 TMA_STAGING = 2 * 64 * 72 * 4  # the epilogue's f32 staging: 64 rows x 64 columns (+8 pad) per consumer warpgroup
 GEMM_PIPE_KT = 32           # two stages of 128 x (32 + 8) halves per operand: 40 KB, under the 48 KB of static shared
@@ -704,12 +747,32 @@ def _gemm_tma(k: Kernel, n: _Nest, p: GemmPlan, sms: int, flat: tuple, allow_spl
     k = Kernel(k.name, k.params + [tmp], k.body)
   out = _out_map(p) if GEMM_TMA_STORE else None
   stages = max(s for s in range(2, 9) if tma_smem(MT, NT, s, out is not None) <= TMA_SMEM_MAX)
+  if (force_s := os.environ.get("UC_GEMM_STAGES")):                    # experiments: fewer stages than fit
+    stages = min(stages, int(force_s))
   p = replace(p, stages=stages, store_tma=out is not None)
   units = p.B * (p.M // MT) * (p.N // NT) * S
-  maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, MT), _tma_maps(p.direct[1], p.N, p.K, p.B, NT)) + ((out,) if out else ())
+  share = _gemm_share(p, S, sms)
+  if share:
+    p = replace(p, cluster=2, share=share)
+  # a shared operand contiguous along k arrives in two copies of half its rows, one from each block of the pair
+  xt = [MT // 2 if share == "a" and p.direct[0][4] == 1 else MT, NT // 2 if share == "b" and p.direct[1][4] == 1 else NT]
+  maps = (_tma_maps(p.direct[0], p.M, p.K, p.B, xt[0]), _tma_maps(p.direct[1], p.N, p.K, p.B, xt[1])) + ((out,) if out else ())
   block = 128 * (1 + (2 if pingpong else MT // 64))            # a producer warpgroup + a consumer per 64 rows
-  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), min(units, sms), block,
-                            tma_smem(MT, NT, stages, out is not None), maps)] + final, temps)
+  grid = max(p.cluster, min(units, sms) // p.cluster * p.cluster)
+  return GpuProgram([Launch(Kernel(k.name, k.params, [], plan=p), grid, block,
+                            tma_smem(MT, NT, stages, out is not None), maps, p.cluster)] + final, temps)
+
+
+def _gemm_share(p: GemmPlan, splits: int, sms: int) -> str:
+  """Which operand a pair of blocks shares (GemmPlan.share), or "": the one with the larger tile, B when the tile is
+  wider than tall, if the tiles pair up evenly along the other axis.  Pairs only pay when the operands' traffic
+  from L2 limits the GEMM: rule 1 takes them when a tile's k-loop is long (K >= 2048)."""
+  if GEMM_CLUSTER == "0" or splits > 1 or p.pingpong or p.promote or p.B * (p.M // p.MT) * (p.N // p.NT) < 2 * sms:
+    return ""
+  share = "b" if p.NT >= p.MT else "a"
+  if (p.M // p.MT) % 2 if share == "b" else (p.N // p.NT) % 2:
+    return ""
+  return share if GEMM_CLUSTER == "all" or p.K >= 2048 else ""
 
 
 def match_gemm(k: Kernel, n: _Nest, accs: list[UOp], arch: int, sms: int = 1) -> GpuProgram | None:
@@ -939,7 +1002,213 @@ def attention_bwd_smem(p) -> int:
   """Dynamic shared memory of the pipelined backward: own rows (64 x (D+8), 64 x (E+8)), two stages of the streamed
   rows, and (dkv) two stages of the 64 queries' lse and delta."""
   return 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + \
-    (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0)     # fused dq: dS^T tile
+    (16 * p.KT if p.mode == "dkv" else 0) + (2 * p.TQ * (p.KT + 8) if p.dq_out else 0) + \
+    (attention_dq_stage_pad(p) + 2 * 4 * p.KT * p.D if p.dq_bulk else 0)     # fused dq: dS^T tile, 2 dq slabs a slice
+
+
+ATTN_DQ_BULK = os.environ.get("UC_ATTN_DQ_BULK", "1") != "0"
+
+
+def attention_dq_stage_pad(p) -> int:
+  """Bytes between the end of the dS^T tile and the 128-aligned dq staging slabs (renderer_cuda._attention_bwd_pipe)."""
+  end = 2 * (p.TQ * (p.D + 8) + p.TQ * (p.E + 8) + 2 * p.KT * (p.D + 8) + 2 * p.KT * (p.E + 8)) + 16 * p.KT + \
+    2 * p.TQ * (p.KT + 8)
+  return -end % 128
+
+
+def attention_dq_bulk_ok(p, arch: int) -> bool:
+  """The bulk dq reduce applies on sm_90 when the warps split the tile's 16-query slices evenly (TQ a multiple of KT;
+  with more warps than slices, each takes a whole number of 8-column groups) and the slabs are whole 16-byte chunks."""
+  W, nq = p.TQ // 16, p.KT // 16
+  return ATTN_DQ_BULK and arch >= 90 and p.mode == "dkv" and p.direct is not None and p.half in HALVES and \
+    W % nq == 0 and p.D % (8 * (W // nq)) == 0 and p.T % 16 == 0
+
+
+def attention_dq_bulk_index(vg: UOp, vt: UOp, vd: UOp, T: int, D: int) -> UOp:
+  """Where dq[vg, vt, vd] sits in a bulk-reduced dq_acc: slabs of 16 query rows x D, each in mma accumulator order
+  ((column group of 8) x lane x 4 registers), lane = 4 (row % 8) + (col % 8) / 2, register = 2 (row / 8) + col % 2."""
+  i32 = lambda op, a, b: UOp(op, dtypes.i32, (a, b))
+  r = i32(Ops.MOD, vt, _c(16))
+  slab = i32(Ops.ADD, i32(Ops.MUL, vg, _c(T // 16)), i32(Ops.DIV, vt, _c(16)))
+  lane = i32(Ops.ADD, i32(Ops.MUL, i32(Ops.MOD, r, _c(8)), _c(4)), i32(Ops.DIV, i32(Ops.MOD, vd, _c(8)), _c(2)))
+  reg = i32(Ops.ADD, i32(Ops.MUL, i32(Ops.DIV, r, _c(8)), _c(2)), i32(Ops.MOD, vd, _c(2)))
+  frag = i32(Ops.ADD, i32(Ops.MUL, i32(Ops.ADD, i32(Ops.MUL, i32(Ops.DIV, vd, _c(8)), _c(32)), lane), _c(4)), reg)
+  return simplify(i32(Ops.ADD, i32(Ops.MUL, slab, _c(16 * D)), frag))
+ATTN_WGMMA = os.environ.get("UC_ATTN_WGMMA", "1") != "0"
+ATTN_WGMMA_TQ = int(os.environ.get("UC_ATTN_WGMMA_TQ", "64"))     # queries per block: 64 per warpgroup
+ATTN_WGMMA_KT = int(os.environ.get("UC_ATTN_WGMMA_KT", "128"))    # keys per tile (64 or 128)
+
+
+def attention_wgmma_plan(p: "AttentionPlan", arch: int) -> "AttentionPlan | None":
+  """The wgmma forward for plan p, or None: sm_90, q/k/v straight from half buffers, D = E = 64 (one 128-byte
+  swizzled row), whole query and key tiles."""
+  if not (ATTN_WGMMA and arch >= 90 and p.direct is not None and p.mode in ("fwd", "lse", "fwdlse")
+          and p.half in HALVES and p.D == 64 and p.E == 64):
+    return None
+  tq, kt = ATTN_WGMMA_TQ, ATTN_WGMMA_KT
+  if p.T % tq or p.S % kt:
+    tq, kt = 64, 64
+  if p.T % tq or p.S % kt:
+    return None
+  return replace(p, wgmma=True, TQ=tq, KT=kt, R=1)
+
+
+ATTN_WS = os.environ.get("UC_ATTN_WS", "1") != "0"
+ATTN_WS_KT = int(os.environ.get("UC_ATTN_WS_KT", "128"))       # keys per tile
+ATTN_WS_STAGES = int(os.environ.get("UC_ATTN_WS_STAGES", "3"))
+ATTN_WS_OVERLAP = os.environ.get("UC_ATTN_WS_OVERLAP", "1") != "0"
+ATTN_WS_ROWS = os.environ.get("UC_ATTN_WS_ROWS", "1") != "0"
+ATTN_BWD_ROWS = os.environ.get("UC_ATTN_BWD_ROWS", "1") != "0"    # the mma dkv kernel's staged [dK | dV] rows
+
+
+def _attention_tmap(d: tuple, vg: UOp, G: int, rows: int, box_rows: int) -> tuple | None:
+  """A TMA map over one of q, k, v read straight from a half buffer (AttentionPlan.direct: param, base(vg), row
+  stride), and the coordinate of each of its dimensions (AttentionPlan.tcoords), or None.  The base must be
+  c0 + cg vg, or c0 + cb (vg / H) + ch (vg % H) (GPT-2's q, k, v: heads side by side in the qkv GEMM's rows).  The
+  64 columns are the innermost dimension; the others are ordered by stride."""
+  pid, base, rs = d
+  c0, terms = 0, {}
+  for t in _flatten_add(simplify(base)):
+    if t.op is Ops.CONST:
+      c0 += t.arg
+      continue
+    x, c = (t.src[0], t.src[1].arg) if t.op is Ops.MUL and t.src[1].op is Ops.CONST else (t, 1)
+    if x is vg:
+      kind = ("g",)
+    elif x.op in (Ops.DIV, Ops.MOD) and x.src[0] is vg and x.src[1].op is Ops.CONST:
+      kind = ("b" if x.op is Ops.DIV else "h", x.src[1].arg)
+    else:
+      return None
+    if kind[0] in terms:
+      return None
+    terms[kind[0]] = (kind, c)
+  dims = [(("t",), rows, rs)]
+  if set(terms) == {"g"}:
+    dims.append((("g",), G, terms["g"][1]))
+  elif set(terms) == {"b", "h"}:
+    H = terms["h"][0][1]
+    if terms["b"][0][1] != H or G % H:
+      return None
+    dims += [(("h", H), H, terms["h"][1]), (("b", H), G // H, terms["b"][1])]
+  elif terms or G != 1:
+    return None
+  dims.sort(key=lambda x: x[2])
+  if c0 * 2 % 16 or any(s * 2 % 16 or s < 64 for _, _, s in dims):
+    return None
+  tm = TensorMap(pid, c0, (64,) + tuple(n for _, n, _ in dims), tuple(2 * s for _, _, s in dims),
+                 (64,) + tuple(box_rows if k == ("t",) else 1 for k, _, _ in dims))
+  return tm, (("d",),) + tuple(k for k, _, _ in dims)
+
+
+def _affine_terms(e: UOp, vars_: tuple) -> tuple[int, dict] | None:
+  """e = c0 + sum c_v v over distinct v in vars_, as (c0, {v: c_v}), or None."""
+  c0, terms = 0, {}
+  for t in _flatten_add(simplify(e)):
+    if t.op is Ops.CONST:
+      c0 += t.arg
+      continue
+    x, c = (t.src[0], t.src[1].arg) if t.op is Ops.MUL and t.src[1].op is Ops.CONST else (t, 1)
+    if x not in vars_ or x in terms:
+      return None
+    terms[x] = c
+  return c0, terms
+
+
+def _attention_rows_out(p: "AttentionPlan") -> tuple | None:
+  """AttentionPlan.rows_out for a fwdlse or dkv plan, or None."""
+  cast = p.val.op is Ops.CAST and p.val.src[0] is p.acc and p.val.dtype == p.alloc.dtype and p.alloc.dtype in HALVES
+  if p.mode not in ("fwdlse", "dkv") or p.idx2 is None or not (
+      (p.val is p.acc and p.alloc.dtype == dtypes.f32) or (p.mode == "dkv" and cast)):
+    return None
+  # fwdlse: idx = [row vt, col ve], idx2 = [vt, E]; dkv: idx = [vs, vd], idx2 = [vs, D + ve]
+  row, c1, c2v, w, off = (p.vt, p.ve, None, p.E + 1, p.E) if p.mode == "fwdlse" else (p.vs, p.vd, p.ve, p.D + p.E, p.D)
+  a, b = _affine_terms(p.idx, (p.vg, row, c1)), _affine_terms(p.idx2, (p.vg, row) + ((c2v,) if c2v is not None else ()))
+  if a is None or b is None:
+    return None
+  (c0, t1), (c2, t2) = a, b
+  cg = t1.get(p.vg, 0)
+  want2 = {k: v for k, v in t1.items() if k is not c1}
+  if c2v is not None:
+    want2[c2v] = 1
+  if t1.get(row) != w or t1.get(c1) != 1 or t2 != want2 or c2 != c0 + off:
+    return None
+  es = p.alloc.dtype.itemsize
+  if c0 * es % 16 or cg * es % 16 or p.alloc.byte_offset % 16:
+    return None
+  return c0, cg
+
+
+def attention_ws_plan(p: "AttentionPlan", arch: int) -> "tuple[AttentionPlan, tuple] | None":
+  """The warp-specialized forward (renderer_cuda._attention_ws) and its TMA maps (q, k, v), or None: sm_90, fwd or
+  fwdlse, q/k/v straight from half buffers in a layout a map covers, D = E = 64, 128-query blocks, whole key tiles."""
+  kt = ATTN_WS_KT
+  if not (ATTN_WS and ATTN_WGMMA and arch >= 90 and p.direct is not None and p.mode in ("fwd", "fwdlse")
+          and p.half in HALVES and p.D == 64 and p.E == 64 and p.T % 128 == 0 and p.S % kt == 0):
+    return None
+  maps = [_attention_tmap(d, p.vg, p.G, n, box) for d, n, box in zip(p.direct, (p.T, p.S, p.S), (128, kt, kt))]
+  if any(m is None for m in maps):
+    return None
+  return (replace(p, wgmma=True, ws=True, TQ=128, KT=kt, R=1, stages=ATTN_WS_STAGES, tcoords=tuple(c for _, c in maps),
+                   overlap=ATTN_WS_OVERLAP, rows_out=_attention_rows_out(p) if ATTN_WS_ROWS else None),
+          tuple(m for m, _ in maps))
+
+
+def attention_ws_smem(p) -> int:
+  """Two Q buffers (TQ rows), `stages` K and V tiles (KT rows), 128 bytes a row; rows_out: the staged output rows,
+  TQ x (E + 1) f32; mbarriers; 1024 to align."""
+  rows = p.TQ * (p.E + 1) * 4 if p.rows_out else 0
+  return 128 * (2 * p.TQ + 2 * p.stages * p.KT) + rows + 8 * (4 + 3 * p.stages) + 1024
+
+
+ATTN_WGMMA_BWD = os.environ.get("UC_ATTN_WGMMA_BWD", "0") == "1"    # off: slower than mma.sync so far (582 vs 481 us)
+
+
+def attention_wgmma_bwd_plan(p: "AttentionPlan", arch: int) -> "AttentionPlan | None":
+  """The wgmma fused backward (renderer_cuda._attention_wgmma_dkv) for a fused dkv plan, or None: sm_90, q/k/v/dO
+  straight from half buffers, D = E = 64, 64-row tiles."""
+  # Default only on the measured training shape. Explicit tuning still
+  # requires two complete 64-key groups and the bulk dQ path.
+  measured = (p.G == 192 and p.T == p.S == 1024 and p.half == dtypes.bf16
+              and p.causal and p.rows_out is not None and arch == 90)
+  ws = os.environ.get("UC_ATTN_WS_BWD", str(int(measured))) == "1" and p.dq_bulk and p.S % 128 == 0
+  if not (ATTN_WGMMA and (ATTN_WGMMA_BWD or ws) and arch >= 90 and p.direct is not None and p.mode == "dkv"
+          and p.dq_out is not None and p.half in HALVES and p.D == 64 and p.E == 64 and p.T % 64 == 0 and p.S % 64 == 0):
+    return None
+  # 128 keys a block, two warpgroups (renderer_cuda._attention_wgmma_dkv2): needs the bulk dq reduce
+  keys = 128 if (ws or ATTN_WGMMA_BWD2) and p.dq_bulk and p.S % 128 == 0 else 64
+  return replace(p, wgmma=True, ws=ws, stages=int(os.getenv("UC_ATTN_WS_BWD_STAGES", "3")) if ws else 0, TQ=keys, KT=64, R=1)
+
+
+ATTN_WGMMA_BWD2 = os.environ.get("UC_ATTN_WGMMA_BWD2", "0") == "1"    # off: 492 us vs 455 (one warpgroup) on the H100
+ATTN_WGMMA_BWD_STAGES = int(os.environ.get("UC_ATTN_WGMMA_BWD_STAGES", "2"))    # Q/dO tiles in flight (dkv2)
+
+
+def attention_wgmma_bwd2_layout(p) -> tuple:
+  """(stages, byte offsets of K, V, Q[NST], dO[NST], dS^T, lse/delta, the two dq buffers, the end) of
+  renderer_cuda._attention_wgmma_dkv2's shared memory, from a 1024-aligned base."""
+  nst = p.stages if p.ws else ATTN_WGMMA_BWD_STAGES
+  if not 2 <= nst <= 6: raise ValueError("backward stages must be in [2, 6]")
+  ok, ov, oq = 0, 16384, 32768
+  oo = oq + nst * 8192
+  os_ = oo + nst * 8192
+  ol = os_ + 16384
+  ob = -(-(ol + nst * 512) // 128) * 128
+  return nst, (ok, ov, oq, oo, os_, ol, ob, ob + 32768)
+
+
+def attention_wgmma_bwd_smem(p) -> int:
+  """K, V, Q[2], dO[2], dS^T (64 rows of 128 bytes each), lse/delta [2][64] f32 each, (bulk dq) four 4 KB dq
+  slabs, plus 1024 to align."""
+  if p.TQ == 128:
+    return attention_wgmma_bwd2_layout(p)[1][-1] + 1024
+  return 7 * 8192 + 4 * 64 * 4 + (4 * 4096 if p.dq_bulk else 0) + 1024
+
+
+def attention_wgmma_smem(p) -> int:
+  """Q (TQ rows) and two stages of K and V (KT rows), 128 bytes a row, plus 1024 to align the base for the swizzle."""
+  return 128 * (p.TQ + 2 * p.KT * (1 if p.mode == "lse" else 2)) + 1024
+
+
 ATTN_PIPE_KT = 64           # keys per tile: Q 64 x 72 + two stages of K and V 64 x 72 halves = 45 KB of shared
 ATTN_FWD_KT = int(os.environ.get("UC_ATTN_KT", str(ATTN_PIPE_KT)))    # the pipelined forward's (64 or 128)
 
@@ -1020,7 +1289,7 @@ def build_attention_kernel(name: str, node: UOp, out: BufferAlloc, buf_allocs: d
   return Kernel(name, list(ctx.params), [], plan=p)
 
 
-def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
+def _attention_dqkv(k: Kernel, p: AttentionPlan, arch: int = 80) -> GpuProgram:
   """The fused backward: zero dq_acc; the dkv kernel, which also adds dS K / sqrt(D) into dq_acc with atomics (each
   query row gets one add per 64-key block); then dq = val(dq_acc) into dq's own buffer.  FlashAttention-2's shape:
   S and dP are computed once per (key block, query tile), not once for dK/dV and again for dQ."""
@@ -1028,11 +1297,18 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
   acc = BufferAlloc(-next(_tmp_ids), p.G * p.T * p.D, dtypes.f32, device=dq_alloc.device)
   r = _range(p.G * p.T * p.D, ExecScope.SERIAL)
   zero = _map(Kernel(f"{k.name}_dq0", [acc], []), _Nest((r,), acc, r, UOp.const(dtypes.f32, 0.0))).launches
-  kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc))
-  main = (Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p)) if p.half == dtypes.f32 else
-          Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(p)))
+  bulk = attention_dq_bulk_ok(p, arch)         # both the mma.sync and the wgmma backward (64-key blocks)
+  rows = _attention_rows_out(p) if ATTN_BWD_ROWS and arch >= 90 and p.half != dtypes.f32 else None   # bulk copy: sm_90
+  kd = replace(k, params=k.params + [acc], plan=replace(p, dq_acc=acc, dq_bulk=bulk, rows_out=rows))
+  if (wp := attention_wgmma_bwd_plan(kd.plan, arch)) is not None:
+    main = Launch(replace(kd, plan=wp), p.G * (p.S // wp.TQ), 2 * wp.TQ + (128 if wp.ws else 0), attention_wgmma_bwd_smem(wp))
+  elif p.half == dtypes.f32:
+    main = Launch(kd, p.G * -(-p.S // 64), ATTN_F32_BLOCK, attention_f32_smem(p))
+  else:
+    main = Launch(kd, p.G * -(-p.S // p.TQ), p.TQ // 16 * 32, attention_bwd_smem(kd.plan))
   vg, vt, vd = (_range(n, ExecScope.SERIAL) for n in (p.G, p.T, p.D))
-  load = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (acc.id, acc.size)), _flat_index((vg, vt, vd), (p.G, p.T, p.D))))
+  at = attention_dq_bulk_index(vg, vt, vd, p.T, p.D) if bulk else _flat_index((vg, vt, vd), (p.G, p.T, p.D))
+  load = UOp(Ops.LOAD, dtypes.f32, (UOp(Ops.PARAM, dtypes.f32, (), (acc.id, acc.size)), at))
   val = _subst(dq_val, {p.acc: load})
   idx = _subst(dq_idx, {p.vg: vg, p.vt: vt, p.vd: vd})
   params = [acc] + [a for a in k.params if a.id == dq_alloc.id]
@@ -1046,12 +1322,23 @@ def _attention_dqkv(k: Kernel, p: AttentionPlan) -> GpuProgram:
 def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram:
   """Pick a mapping.  UC_OPT=0: always `map`.  UC_OPT_FUZZ=seed: a random legal one."""
   if isinstance(k.plan, RowStatsPlan):
+    if k.plan.gradient is not None:
+      threads = int(os.getenv("UC_VOCAB_THREADS", "1024"))
+      if threads not in (256, 512, 1024): raise ValueError("UC_VOCAB_THREADS must be 256, 512 or 1024")
+      return GpuProgram([Launch(k, k.plan.R, threads)], [], "row_stats+grad")
     return GpuProgram([Launch(k, k.plan.R, ROW_STATS_BLOCK)], [], "row_stats")
   if isinstance(k.plan, AttentionPlan):
     p = k.plan
     if p.dq_out is not None:
-      return _attention_dqkv(k, p)
+      return _attention_dqkv(k, p, arch)
     rows = p.S if p.mode == "dkv" else p.T          # dkv: one block per 64 keys
+    if (ws := attention_ws_plan(p, arch)) is not None:
+      wp, maps = ws
+      return GpuProgram([Launch(replace(k, plan=wp), min(p.G * (p.T // wp.TQ), sms), 128 * (1 + wp.TQ // 64),
+                                attention_ws_smem(wp), maps)], [], f"attention {p.mode}")
+    if (wp := attention_wgmma_plan(p, arch)) is not None:
+      return GpuProgram([Launch(replace(k, plan=wp), p.G * (p.T // wp.TQ), 2 * wp.TQ, attention_wgmma_smem(wp))], [],
+                        f"attention {p.mode}")
     if p.half == dtypes.f32:
       return GpuProgram([Launch(k, p.G * -(-rows // 64), ATTN_F32_BLOCK, attention_f32_smem(p))], [], f"attention {p.mode}")
     smem = 0 if p.direct is None else attention_bwd_smem(p) if p.mode in ("dq", "dkv") else attention_fwd_smem(p)
@@ -1059,13 +1346,18 @@ def optimize_kernel_gpu(k: Kernel, arch: int = 80, sms: int = 132) -> GpuProgram
   n = _nest(k)
   if n.scatter:
     return replace(_scatter(k, n), kind="scatter")
-  accs = _nodes([n.val], Ops.ACC)
+  accs = _nodes([n.val] + [v for _, _, v in n.more], Ops.ACC)
   if not accs or n.cond is not None or os.environ.get("UC_OPT") == "0":
     return replace(_map(k, n), kind="map" if not accs else "map+reduce")
 
   memo: dict = {}
   frees = {frozenset(r for r in free_ranges(a, memo) if r.arg[0] > 1) for a in accs}
   row = next(iter(frees)) if len(frees) == 1 and next(iter(frees)) <= set(n.outs) else None
+  # a row host (uc.schedule._row_side_reduces; map groups have no reductions): the scheduler checked its reductions
+  # share one row, and only `row` stores row values and several outputs beside them
+  if k.row_side or n.more:
+    assert row is not None and not n.side, k.name
+    return replace(_row(k, n, row, accs), kind="row")
   outs, red = _bound(n.outs), max(_bound(a.src[1:]) for a in accs)
   nested = any(_nodes([a.src[0]], Ops.ACC) for a in accs)
   legal = {"map": lambda: _map(k, n)}

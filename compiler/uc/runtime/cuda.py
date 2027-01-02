@@ -250,6 +250,7 @@ class _Device:
     self.ctx, self.arch = drv.context(self.ordinal)
     self._set_ctx = drv.lib.cuCtxSetCurrent
     self.pool: dict[int, list[int]] = {}
+    self.live_bytes = self.peak_bytes = self.reserved_bytes = 0
     self.functions: dict[str, c_void_p] = {}
     self.stream = c_void_p()
     self.activate()("cuStreamCreate", byref(self.stream), 0)
@@ -273,9 +274,11 @@ class _Device:
         for p in ptrs:
           drv("cuMemFree_v2", p)
       self.pool.clear()
+      self.reserved_bytes = self.live_bytes
       rc = drv.lib.cuMemAlloc_v2(byref(ptr), nbytes)
     if rc != 0:
       raise CudaError(f"allocating {nbytes / 1e6:.1f} MB: {drv.describe(rc)}")
+    self.reserved_bytes += nbytes
     return ptr.value
 
   def wait(self) -> None:
@@ -321,12 +324,17 @@ class CudaArray:
   def __init__(self, dev: _Device, ptr: int, size: int, dtype, owner: CudaArray | None = None):
     self.dev, self.ptr, self.size, self.dtype, self.owner = dev, ptr, size, np.dtype(dtype), owner
 
+    if owner is None:
+      dev.live_bytes += self.nbytes
+      dev.peak_bytes = max(dev.peak_bytes, dev.live_bytes)
+
   @property
   def nbytes(self) -> int:
     return self.size * self.dtype.itemsize
 
   def __del__(self):
     if self.owner is None:
+      self.dev.live_bytes -= self.nbytes
       self.dev.pool.setdefault(self.nbytes, []).append(self.ptr)
 
 
@@ -342,6 +350,18 @@ def device(name: str) -> _Device:
       _driver = _Driver()
     _devices[name] = _Device(_driver, int(name.split(":")[1]))
   return _devices[name]
+
+
+def memory_stats(name: str = "CUDA", *, reset_peak: bool = False) -> dict[str, int]:
+  """UC array storage on this device, excluding driver and external allocations.
+  Return the observed interval before optionally resetting its peak to current live bytes.
+  Arena views share their owner's allocation and do not count twice.
+  """
+  dev = device(name)
+  result = dict(live_bytes=dev.live_bytes, peak_bytes=dev.peak_bytes, reserved_bytes=dev.reserved_bytes)
+  if reset_peak:
+    dev.peak_bytes = dev.live_bytes
+  return result
 
 
 # ---------------------------------------------------------------------------

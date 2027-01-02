@@ -1042,12 +1042,44 @@ class Tensor:
     return (dev.startswith("CUDA") and os.environ.get("UC_OPT") != "0" and os.environ.get("UC_FUSED_ATTN") != "0"
             and all(t.numel() for t in ts) and width <= ATTENTION_MAX_DIM and backend_for(dev).has_tensor_cores(dev))
 
-  def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False) -> Tensor:
+  def scaled_dot_product_attention(self, k: Tensor, v: Tensor, is_causal: bool = False, *,
+                                   window_left: int = -1, query_block_size: int | None = None) -> Tensor:
+    """A causal window includes the current token and up to window_left earlier keys.
+    Finite windows align the query chunk to the end of the key sequence. -1 keeps the original mask.
+    For a finite window, query_block_size=C limits each score tile to C x (window_left + C)
+    per head. Autodiff can retain tiles, so the total score volume is O(T * (window_left + C)).
+    """
+    if type(window_left) is not int or window_left < -1:
+      raise ValueError("window_left must be -1 or a nonnegative integer")
+    if window_left >= 0 and (not is_causal or self.shape[2] > k.shape[2]):
+      raise ValueError("window_left requires causal attention with at least as many keys as queries")
+    if query_block_size is not None:
+      if type(query_block_size) is not int or query_block_size <= 0 or window_left < 0:
+        raise ValueError("query_block_size requires a positive integer and a finite window_left")
+      T, Tk = self.shape[2], k.shape[2]
+      if query_block_size < T:
+        def span(x, lo, hi):
+          b, h, _, d = x.shape
+          return x.shrink(((0, b), (0, h), (lo, hi), (0, d)))
+
+        # Each local key range ends at the last query's absolute position. The
+        # right-aligned mask below handles both the clipped prefix and cached K/V.
+        # Overlapping K/V gradients add through the shrink operations' adjoints.
+        chunks = []
+        for start in range(0, T, query_block_size):
+          end = min(start + query_block_size, T)
+          lo, hi = max(0, Tk - T + start - window_left), Tk - T + end
+          chunks.append(span(self, start, end).scaled_dot_product_attention(
+            span(k, lo, hi), span(v, lo, hi), is_causal=True, window_left=window_left))
+        return Tensor.cat(*chunks, dim=2)
     if (ac := Tensor._autocast) is not None and all(t.dtype.is_float for t in (self, k, v)):
       self, k, v = self.cast(ac), k.cast(ac), v.cast(ac)
     B, H, T, D = self.shape
     Hk = k.shape[1]
-    if self._fused_attention_ok(k, v):
+    # Fused kernels only implement full causal masks. Elide a redundant window for equal-length inputs.
+    if self.shape[2] == k.shape[2] and window_left >= T - 1:
+      window_left = -1
+    if window_left < 0 and self._fused_attention_ok(k, v):
       if Tensor._grad_enabled and any(t.requires_grad for t in (self, k, v)) and os.environ.get("UC_ATTN_FWDLSE") != "0":
         # Training: one kernel writes [O | logsumexp] in f32, so the backward does not recompute the statistic.
         E = v.shape[3]
@@ -1065,6 +1097,9 @@ class Tensor:
       Tk = k.shape[2]
       rows = Tensor.arange(T, dtype=dtypes.i32, device=self._device).reshape(1, 1, T, 1).expand(B, H, T, Tk)
       cols = Tensor.arange(Tk, dtype=dtypes.i32, device=self._device).reshape(1, 1, 1, Tk).expand(B, H, T, Tk)
+      if window_left >= 0:
+        rows = rows + (Tk - T)
+        s = (cols >= rows - min(window_left, Tk)).where(s, float("-inf"))
       mask = (cols <= rows)
       s = mask.where(s, float("-inf"))
     p = s.softmax(axis=-1)

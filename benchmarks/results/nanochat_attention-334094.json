@@ -1,0 +1,63 @@
+{
+  "job": 334094,
+  "node": "itiger03",
+  "gpu": "NVIDIA RTX 6000 Ada Generation, 8.9",
+  "command": "sbatch benchmarks/nanochat_attention.sh",
+  "repeat_per_sample": 10,
+  "measurement": "steady-state UC JIT forward, weighted sum and backward; peak live UC allocations include inputs and replay arenas, exclude driver and unused pool memory",
+  "reference": "FP32 NumPy on rounded BF16 inputs",
+  "results": [
+    {
+      "shape": [
+        1,
+        2,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "left": 512,
+      "query_block_size": null,
+      "median_ms": 0.9482546243816614,
+      "samples_ms": [
+        0.9494906757026911,
+        0.9482546243816614,
+        0.9476958774030209,
+        0.9484990034252405,
+        0.9480240754783154
+      ],
+      "peak_bytes": 12599300,
+      "rel_l2": {
+        "out": 0.006111181806772947,
+        "dq": 0.007056728936731815,
+        "dk": 0.007140933535993099,
+        "dv": 0.005968078505247831
+      }
+    },
+    {
+      "shape": [
+        1,
+        2,
+        1024,
+        128
+      ],
+      "dtype": "bf16",
+      "left": 512,
+      "query_block_size": 128,
+      "median_ms": 2.5912420824170113,
+      "samples_ms": [
+        2.5940357707440853,
+        2.590012876316905,
+        2.591298008337617,
+        2.5912420824170113,
+        2.461561979725957
+      ],
+      "peak_bytes": 10382340,
+      "rel_l2": {
+        "out": 0.006111181806772947,
+        "dq": 0.007056728936731815,
+        "dk": 0.0074904016219079494,
+        "dv": 0.006320073734968901
+      }
+    }
+  ]
+}
